@@ -49,6 +49,41 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         }
     }
 
+    let mut seen_vault_rel: HashSet<String> = HashSet::new();
+    let mut seen_vault_dst: HashSet<String> = HashSet::new();
+    for vault_entry in &manifest.vault_entries {
+        validate_safe_relative_path(&vault_entry.relative_path, "vault_entries.relative_path")?;
+        validate_safe_relative_path(&vault_entry.vault_rel_path, "vault_entries.vault_rel_path")?;
+
+        let norm_src = vault_entry
+            .relative_path
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !seen_vault_rel.insert(norm_src) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "duplicate vault_entries.relative_path in snapshot manifest: '{}'",
+                    vault_entry.relative_path
+                ),
+            ));
+        }
+
+        let norm_dst = vault_entry
+            .vault_rel_path
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !seen_vault_dst.insert(norm_dst) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "duplicate vault_entries.vault_rel_path in snapshot manifest: '{}'",
+                    vault_entry.vault_rel_path
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 

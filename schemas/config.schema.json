@@ -130,6 +130,36 @@
         "verify_checksums_on_restore": {
           "type": "boolean",
           "default": true
+        },
+        "protection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protect_hooks_rules_agents": {
+              "type": "boolean",
+              "default": true
+            },
+            "whitelist_official_marketplace": {
+              "type": "boolean",
+              "default": true
+            },
+            "vault_direct_skills": {
+              "type": "boolean",
+              "default": true
+            },
+            "protected_plugins": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true,
+              "default": []
+            },
+            "protected_servers": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true,
+              "default": []
+            }
+          }
         }
       }
     },

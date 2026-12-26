@@ -156,6 +156,34 @@ pub enum AdapterMode {
     Projection,
 }
 
+/// Protection, official marketplace whitelist, and direct skill vaulting settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterProtectionConfig {
+    #[serde(default = "default_true")]
+    pub protect_hooks_rules_agents: bool,
+    #[serde(default = "default_true")]
+    pub whitelist_official_marketplace: bool,
+    #[serde(default = "default_true")]
+    pub vault_direct_skills: bool,
+    #[serde(default)]
+    pub protected_plugins: Vec<String>,
+    #[serde(default)]
+    pub protected_servers: Vec<String>,
+}
+
+impl Default for AdapterProtectionConfig {
+    fn default() -> Self {
+        Self {
+            protect_hooks_rules_agents: true,
+            whitelist_official_marketplace: true,
+            vault_direct_skills: true,
+            protected_plugins: Vec::new(),
+            protected_servers: Vec::new(),
+        }
+    }
+}
+
 /// Non-destructive Antigravity projection adapter settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,6 +192,8 @@ pub struct AdapterConfig {
     pub snapshot_dir: String,
     #[serde(default = "default_true")]
     pub verify_checksums_on_restore: bool,
+    #[serde(default)]
+    pub protection: AdapterProtectionConfig,
 }
 
 impl Default for AdapterConfig {
@@ -172,6 +202,7 @@ impl Default for AdapterConfig {
             mode: AdapterMode::Projection,
             snapshot_dir: ".agy-lazy/snapshots".to_string(),
             verify_checksums_on_restore: true,
+            protection: AdapterProtectionConfig::default(),
         }
     }
 }

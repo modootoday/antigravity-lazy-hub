@@ -5,7 +5,8 @@ use crate::integrity::{
 use crate::projection::{render_projected_file, validate_disable_plugins};
 use agy_lazy_contracts::{
     AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory,
-    ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest, SNAPSHOT_MANIFEST_VERSION,
+    ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest, SyncDryRunReport,
+    SNAPSHOT_MANIFEST_VERSION,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -171,6 +172,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             version: SNAPSHOT_MANIFEST_VERSION,
             created_at: Utc::now(),
             entries,
+            vault_entries: Vec::new(),
         };
         validate_manifest_strict(&manifest)?;
 
@@ -206,6 +208,29 @@ impl AdapterProjectionPort for AntigravityAdapter {
             "agy-lazy sync projection complete"
         );
         Ok(manifest)
+    }
+
+    fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError> {
+        let before = plan.inventory.baseline_static_tokens;
+        Ok(SyncDryRunReport {
+            scope: plan.scope,
+            would_disable_plugins: plan.disable_plugins.clone(),
+            protected_plugins: plan.protected_plugins.clone(),
+            would_proxy_servers: plan
+                .inventory
+                .servers
+                .iter()
+                .map(|server| server.name.clone())
+                .collect(),
+            whitelisted_servers: plan.whitelisted_servers.clone(),
+            would_vault_skills: plan.vault_skill_dirs.clone(),
+            estimated_tokens_before: before,
+            estimated_tokens_after: 0,
+            estimated_tokens_saved: i64::try_from(before).unwrap_or(i64::MAX),
+            warnings: vec![
+                "dry_run_sync stub: Wave 2 protection and vaulting estimation pending".to_string(),
+            ],
+        })
     }
 
     fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError> {
@@ -351,8 +376,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
 mod tests {
     use super::*;
     use agy_lazy_contracts::{
-        AdapterMode, CatalogItem, McpServerConfig, McpToolDescriptor, McpTransportKind, PinTier,
-        SkillDescriptor, INVENTORY_SCHEMA_VERSION,
+        AdapterMode, AdapterProtectionConfig, CatalogItem, McpServerConfig, McpToolDescriptor,
+        McpTransportKind, PinTier, SkillDescriptor, INVENTORY_SCHEMA_VERSION,
     };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -373,6 +398,11 @@ mod tests {
             disable_plugins,
             meta_server,
             inventory,
+            protection: AdapterProtectionConfig::default(),
+            plugin_capabilities: Vec::new(),
+            protected_plugins: Vec::new(),
+            whitelisted_servers: Vec::new(),
+            vault_skill_dirs: Vec::new(),
         }
     }
 
@@ -385,6 +415,7 @@ mod tests {
             servers: Vec::new(),
             skills: Vec::new(),
             disabled_plugins: Vec::new(),
+            vaulted_skills: Vec::new(),
         }
     }
 
@@ -483,6 +514,7 @@ mod tests {
                 mode: AdapterMode::Projection,
                 snapshot_dir: snap_dir.to_string_lossy().to_string(),
                 verify_checksums_on_restore: true,
+                protection: AdapterProtectionConfig::default(),
             },
             scope,
         )
@@ -516,6 +548,7 @@ mod tests {
                 sample_skill("skill:lazy-hidden", "lazy-hidden", "workspace"),
             ],
             disabled_plugins: vec![],
+            vaulted_skills: vec![],
         };
         let plan = make_plan(
             ProjectionScope::Workspace,
@@ -652,6 +685,7 @@ mod tests {
             servers: vec![],
             skills: vec![],
             disabled_plugins: vec!["noisy-a".to_string(), "noisy-b".to_string()],
+            vaulted_skills: vec![],
         };
         let plan = make_plan(
             ProjectionScope::Global,
@@ -826,6 +860,7 @@ mod tests {
                     sha256: None,
                     backup_file: None,
                 }],
+                vault_entries: vec![],
             };
             let err = validate_manifest_strict(&manifest)
                 .expect_err(&format!("expected rejection for '{bad}'"));
@@ -843,6 +878,7 @@ mod tests {
                     sha256: Some("a".repeat(64)),
                     backup_file: Some(bad.to_string()),
                 }],
+                vault_entries: vec![],
             };
             let err = validate_manifest_strict(&manifest)
                 .expect_err(&format!("expected rejection for backup '{bad}'"));
@@ -866,6 +902,7 @@ mod tests {
                     backup_file: None,
                 },
             ],
+            vault_entries: vec![],
         };
         let err = validate_manifest_strict(&dup_manifest).expect_err("duplicate rejected");
         assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);

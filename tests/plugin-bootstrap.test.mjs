@@ -45,7 +45,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.1.0-rc.1");
+  assert.equal(plugin.version, "0.1.0-rc.2");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -220,16 +220,16 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
     [
       "# generated checksums",
       "",
-      `${a}  agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz`,
-      `${b} *agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+      `${a}  agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip`,
     ].join("\n"),
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz"),
+    parsed.get("agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz"),
     a,
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip"),
+    parsed.get("agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip"),
     "b".repeat(64),
   );
   assert.throws(
@@ -244,7 +244,7 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-sum-"));
   try {
     const archiveName =
-      "agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz";
+      "agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz";
     const archivePath = path.join(tmpDir, archiveName);
     const payload = Buffer.from("agy-lazy-plugin-archive-payload");
     await fsp.writeFile(archivePath, payload);
@@ -307,15 +307,15 @@ test("resolveTarget maps all 6 release targets and rejects unsupported platforms
 
 test("buildReleaseAsset and getCacheDir match release workflow naming", () => {
   const win = resolveTarget({ platform: "win32", arch: "x64" });
-  const asset = buildReleaseAsset("0.1.0-rc.1", win);
-  assert.equal(asset.tag, "v0.1.0-rc.1");
+  const asset = buildReleaseAsset("0.1.0-rc.2", win);
+  assert.equal(asset.tag, "v0.1.0-rc.2");
   assert.equal(
     asset.archiveUrl,
-    `${RELEASE_BASE_URL}/v0.1.0-rc.1/agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.2/agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip`,
   );
-  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.1/SHA256SUMS`);
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.2/SHA256SUMS`);
   assert.throws(
-    () => buildReleaseAsset("v0.1.0-rc.1", win),
+    () => buildReleaseAsset("v0.1.0-rc.2", win),
     /Invalid agy-lazy version/,
   );
 

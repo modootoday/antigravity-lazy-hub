@@ -53,6 +53,13 @@
           "const": "agy-lazy"
         }
       }
+    },
+    "vaulted_skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/vaultedSkillEntry"
+      },
+      "default": []
     }
   },
   "$defs": {
@@ -161,6 +168,48 @@
           "type": "integer",
           "minimum": 0,
           "default": 0
+        }
+      }
+    },
+    "vaultedSkillEntry": {
+      "type": "object",
+      "required": [
+        "dir_name",
+        "name",
+        "source_rel_path",
+        "vault_rel_path",
+        "file_count",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "dir_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "source_rel_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vault_rel_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     }

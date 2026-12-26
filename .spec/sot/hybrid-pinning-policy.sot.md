@@ -3,7 +3,7 @@ id: sot:agy-lazy/hybrid-pinning-policy
 title: "Hybrid Pinning Policy, Lua Sandbox Quotas, and Net Token Savings"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:38:30Z
+updated: 2026-12-27T00:00:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -63,6 +63,15 @@ Dynamic pinning/filtering rules execute inside a sandboxed Lua 5.4 runtime (`pol
     - `baseline_turns` (`integer`): configured evaluation turn window
   - Return value MUST be strictly one of the strings `"pinned"`, `"lazy"`, or `"excluded"`.
 - **Fail-Closed & Precedence:** Explicit static config `excluded` entries always win before Lua evaluation. On Lua syntax error, runtime error, instruction-limit timeout, memory-limit exhaustion, missing `classify` function, or invalid return type/value, the engine fails closed to `"lazy"` (never silently promoting to `"pinned"` or bypassing `excluded`).
+
+### 4. Adapter Protection & Whitelist Precedence (`adapter.protection`)
+
+Pinning classification governs catalog exposure; projection safety overlays non-negotiable protection rules defined in [[sot:agy-lazy/agy-adapter-contract]] (`schemas/config.schema.json`):
+- `protect_hooks_rules_agents` (default `true`): plugins declaring hooks, rules, agents, sidecars, or themes (plus `agy-lazy` itself) are never auto-disabled during `sync`.
+- `whitelist_official_marketplace` (default `true`): plugins from official marketplaces (`antigravity-plugins-official`, `antigravity-plugins-partners`) and OAuth/managed MCP servers (marked with `serverUrl`, `oauth`, or `authProviderType`) remain directly projected unless explicitly excluded by the operator.
+- `vault_direct_skills` (default `true`): non-pinned loose direct skill directories are reversibly vaulted under `<snapshot_dir>/vault/skills/<name>` with SHA-256 verification instead of being left exposed or deleted.
+- `protected_plugins` and `protected_servers` (default `[]`): explicit operator allowlists protecting named plugins and MCP servers regardless of marketplace origin or search frequency.
+- `sync --dry-run` evaluates all protection, whitelist, and vaulting rules with zero filesystem mutation and emits a `SyncDryRunReport`.
 
 ## Why
 

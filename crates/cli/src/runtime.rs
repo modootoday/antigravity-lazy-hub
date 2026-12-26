@@ -511,6 +511,7 @@ mod tests {
             servers: vec![hidden_server.clone(), self_server],
             skills: vec![hidden_skill.clone()],
             disabled_plugins: vec![],
+            vaulted_skills: vec![],
         };
 
         let discovery = AntigravityDiscovery::new(DiscoveryOptions {
