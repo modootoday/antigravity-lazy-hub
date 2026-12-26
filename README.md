@@ -2,7 +2,15 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Version: `v0.1.0-rc.1` (Phase 2 & 3 integration complete; awaiting human confirmation to tag).** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+> **Current Version: `v0.1.0-rc.1`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+
+## Install Directly in Google Antigravity (`agy`)
+
+```bash
+agy plugin install https://github.com/modootoday/antigravity-lazy-hub
+```
+
+The root plugin bundle (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `assets/logo.svg`, `scripts/agy-lazy-mcp.mjs`) self-bootstraps the checksum-verified `agy-lazy` binary from GitHub Releases on first launch (`[[sot:agy-lazy/agy-adapter-contract]]`).
 
 ## Canonical Documentation Map
 

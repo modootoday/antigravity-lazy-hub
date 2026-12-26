@@ -19,8 +19,8 @@ import {
 } from "../scripts/agy-lazy-mcp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const pluginRoot = path.resolve(__dirname, "..");
-const repoRoot = path.resolve(pluginRoot, "..", "..");
+const repoRoot = path.resolve(__dirname, "..");
+const pluginRoot = repoRoot;
 const launcherPath = path.join(pluginRoot, "scripts", "agy-lazy-mcp.mjs");
 
 test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin ID policy", () => {
@@ -32,7 +32,10 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   const workspaceVersion = versionMatch[1];
 
   const plugin = JSON.parse(
-    fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8"),
+    fs.readFileSync(
+      path.join(pluginRoot, ".antigravity-plugin", "plugin.json"),
+      "utf8",
+    ),
   );
   assert.equal(
     plugin.$schema,

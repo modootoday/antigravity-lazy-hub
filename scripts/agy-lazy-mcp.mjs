@@ -55,10 +55,21 @@ export const SUPPORTED_TARGETS = Object.freeze({
 });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, "..", "plugin.json");
+const PLUGIN_MANIFEST_CANDIDATES = [
+  path.resolve(__dirname, "..", ".antigravity-plugin", "plugin.json"),
+  path.resolve(__dirname, "..", "plugin.json"),
+];
 
 function readPluginVersion() {
-  const manifest = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_PATH, "utf8"));
+  const manifestPath = PLUGIN_MANIFEST_CANDIDATES.find((candidate) =>
+    fs.existsSync(candidate),
+  );
+  if (!manifestPath) {
+    throw new Error(
+      `Missing plugin.json manifest (checked ${PLUGIN_MANIFEST_CANDIDATES.join(", ")}).`,
+    );
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   return assertValidVersion(manifest.version);
 }
 

@@ -256,7 +256,7 @@ test("wrapper metadata enforces zero dependencies, plugin ID rule, and Cargo.tom
 
   const plugin = JSON.parse(
     fs.readFileSync(
-      path.join(repoRoot, "wrappers", "agy-plugin", "plugin.json"),
+      path.join(repoRoot, ".antigravity-plugin", "plugin.json"),
       "utf8",
     ),
   );

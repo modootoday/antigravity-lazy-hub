@@ -80,12 +80,14 @@ jobs:
               exit 1
             fi
           fi
-          if [ -f wrappers/agy-plugin/plugin.json ]; then
-            plug_ver="$(python3 -c 'import json; print(json.load(open("wrappers/agy-plugin/plugin.json")).get("version", ""))')"
-            if [ -n "$plug_ver" ] && [ "$plug_ver" != "$ws_version" ]; then
-              echo "::error::wrappers/agy-plugin/plugin.json ($plug_ver) != Cargo.toml ($ws_version)"
-              exit 1
-            fi
+          if [ ! -f .antigravity-plugin/plugin.json ]; then
+            echo "::error::Missing .antigravity-plugin/plugin.json manifest"
+            exit 1
+          fi
+          plug_ver="$(python3 -c 'import json; print(json.load(open(".antigravity-plugin/plugin.json")).get("version", ""))')"
+          if [ "$plug_ver" != "$ws_version" ]; then
+            echo "::error::.antigravity-plugin/plugin.json ($plug_ver) != Cargo.toml ($ws_version)"
+            exit 1
           fi
           grep -q "## \[${tag_version}\]" CHANGELOG.md || {
             echo "::error::CHANGELOG.md missing heading '## [${tag_version}]'"

@@ -17,7 +17,7 @@ tags: [ai-drafted]
 | **Phase 0** | Gate 0 | Org standards survey, `git`/`gh` & runner verification, Spec-First/Zero-Legacy approval | — | Completed (`[확인]`) |
 | **Phase 1** | Gate 1 | `spec.toml`, 8 SoTs, 4 ADRs, 1 Plan, 4 JSON Schemas, root entry docs, `.agents/`, `.github/` CI/Release/Rulesets promoted to `active` | — | Completed (`[확인]`) |
 | **Phase 2** | Gate 2 | Rust workspace (`contracts`, `discovery`, `registry`, `pinning`, `policy-lua`, `router`, `telemetry`, `cli`) + Lua 5.4 sandbox + unit/contract tests (Zero-Legacy) | `v0.1.0-rc.1` | Completed (`[확인]`) |
-| **Phase 3** | — | `agy-adapter` (`sync`/`restore`), thin wrappers (`agy-plugin`, `node`, `shell`), mock MCP integration tests, 5-turn net token savings evidence (`>= 30%`) | `v0.1.0-rc.1` -> `v0.1.0` | Completed for `v0.1.0-rc.1` (`[확인]`) |
+| **Phase 3** | — | `agy-adapter` (`sync`/`restore`), root Antigravity plugin (`.antigravity-plugin/` + `mcp_config.json`/`rules`/`scripts`/`assets`), thin wrappers (`node`, `shell`), mock MCP integration tests, 5-turn net token savings evidence (`>= 30%`) | `v0.1.0-rc.1` -> `v0.1.0` | Completed for `v0.1.0-rc.1` (`[확인]`) |
 | **Phase 4** | Gate 3 | Surface freeze, `v1.0.0-rc.N` -> `v1.0.0` GA release | `v1.0.0` | Pending `v0.1.0` |
 
 ## Record
