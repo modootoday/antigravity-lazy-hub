@@ -98,6 +98,9 @@ enum Command {
         /// Run live MCP `tools/list` indexing before classifying and projecting.
         #[arg(long)]
         index: bool,
+        /// Preview protection, plugin disables, server whitelisting, skill vaulting, and token savings without mutating any files.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Verify SHA-256 checksums and restore original Antigravity configs from snapshot.
@@ -215,7 +218,18 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             scope,
             config_root,
             index,
+            dry_run,
         } => {
+            if dry_run {
+                if index {
+                    tracing::warn!(
+                        "--index is skipped during --dry-run to guarantee zero mutation and zero downstream MCP spawns"
+                    );
+                }
+                let app = runtime::AppRuntime::load(workspace, cli.config)?;
+                let report = commands::run_sync_dry_run(&app, scope.into(), config_root)?;
+                return commands::write_json_stdout(&report);
+            }
             let mut app = runtime::AppRuntime::load(workspace.clone(), cli.config.clone())?;
             if index {
                 let summary = commands::run_index(&app, None, false).await?;

@@ -36,8 +36,9 @@ fn main() {
     test_live_index_find_call_cache_skip_and_sync_index();
     test_idle_reaper_reaps_without_stalling_serve();
     test_global_scope_sync_inventory_and_restore();
+    test_rc2_mixed_env_dry_run_vault_and_tamper_restore();
 
-    eprintln!("PASS: all 7 E2E integration suites succeeded");
+    eprintln!("PASS: all 8 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -1650,6 +1651,545 @@ promote_after_searches = 3
         .join("snapshots")
         .join("inventory.json")
         .exists());
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: RC.2 mixed-env `--dry-run`, protection, skill vaulting, & tamper fail-closed
+// ---------------------------------------------------------------------------
+
+fn write_plugin_skill(plugin_dir: &Path, skill_name: &str, desc: &str) {
+    let dir = plugin_dir.join("skills").join(skill_name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: {skill_name}\ndescription: {desc}\ntags: [\"rc2\"]\n---\n\n# {skill_name}\n{desc}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
+    let tmp = tempfile::tempdir().expect("create rc2 mixed-env tempdir");
+    let fake_home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let global_root = fake_home.join(".gemini").join("config");
+    let plugins_root = global_root.join("plugins");
+    let config_dir = workspace.join(".agy-lazy");
+    let spawn_log = workspace.join("rc2_spawns.log");
+
+    fs::create_dir_all(&plugins_root).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // 1. Self plugin (must never be disabled)
+    fs::create_dir_all(plugins_root.join("agy-lazy")).unwrap();
+
+    // 2. Pure skill plugin (MUST be disabled)
+    write_plugin_skill(
+        &plugins_root.join("pure-skills"),
+        "pure-helper",
+        "Pure skill plugin eligible for disabling.",
+    );
+
+    // 3. Capability-protected plugins (hooks / rules / agents / sidecars / themes)
+    let hooked = plugins_root.join("hooked-plugin");
+    write_plugin_skill(&hooked, "hooked-skill", "Plugin with hooks.");
+    fs::create_dir_all(hooked.join("hooks")).unwrap();
+    fs::write(hooked.join("hooks").join("hooks.json"), "{}\n").unwrap();
+
+    let ruled = plugins_root.join("ruled-plugin");
+    write_plugin_skill(&ruled, "ruled-skill", "Plugin with rules.");
+    fs::create_dir_all(ruled.join("rules")).unwrap();
+    fs::write(ruled.join("rules").join("style.md"), "# Rule\n").unwrap();
+
+    let agent = plugins_root.join("agent-plugin");
+    write_plugin_skill(&agent, "agent-skill", "Plugin with agents.");
+    fs::create_dir_all(agent.join("agents")).unwrap();
+    fs::write(agent.join("agents").join("reviewer.md"), "# Agent\n").unwrap();
+
+    let sidecar = plugins_root.join("sidecar-plugin");
+    write_plugin_skill(&sidecar, "sidecar-skill", "Plugin with sidecars.");
+    fs::create_dir_all(sidecar.join("sidecars").join("companion")).unwrap();
+    fs::write(
+        sidecar
+            .join("sidecars")
+            .join("companion")
+            .join("sidecar.json"),
+        "{}\n",
+    )
+    .unwrap();
+
+    let theme = plugins_root.join("theme-plugin");
+    write_plugin_skill(&theme, "theme-skill", "Plugin with themes.");
+    fs::create_dir_all(theme.join("themes")).unwrap();
+    fs::write(theme.join("themes").join("dark.json"), "{}\n").unwrap();
+
+    // 4. OAuth / serverUrl managed MCP plugin (protected + server kept natively)
+    let oauth_plugin = plugins_root.join("oauth-mcp-plugin");
+    write_plugin_skill(&oauth_plugin, "oauth-skill", "Plugin with OAuth MCP.");
+    fs::write(
+        oauth_plugin.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "oauth-remote": {
+                    "serverUrl": "http://127.0.0.1:1/mcp"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 5. Explicitly allowlisted pure skill plugin
+    write_plugin_skill(
+        &plugins_root.join("explicit-keep"),
+        "kept-skill",
+        "Explicitly allowlisted plugin.",
+    );
+
+    // 6. Loose direct skills/ directory (vaulted during live sync, still callable)
+    let loose_skill_dir = global_root.join("skills").join("loose-runbook");
+    let loose_refs_dir = loose_skill_dir.join("references");
+    fs::create_dir_all(&loose_refs_dir).unwrap();
+    let orig_loose_skill_md = b"---\nname: loose-runbook\ndescription: Loose direct global runbook vaulted on sync.\ntags: [\"rc2\", \"vault\"]\n---\n\n# Loose Runbook\nVerify vault hydration works seamlessly.\n".to_vec();
+    let orig_loose_ref_md = b"# Vaulted Reference\nExact bytes preserved.\n".to_vec();
+    fs::write(loose_skill_dir.join("SKILL.md"), &orig_loose_skill_md).unwrap();
+    fs::write(loose_refs_dir.join("notes.md"), &orig_loose_ref_md).unwrap();
+
+    // 7. Global configs (mcp_config.json, skills.json, plugins.json, config.json)
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
+    let orig_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "global-mock": {
+                "command": current_exe,
+                "args": [],
+                "env": {
+                    MOCK_ENV_FLAG: "1",
+                    MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                }
+            },
+            "pinned-keep-srv": {
+                "command": current_exe,
+                "args": [],
+                "env": {
+                    MOCK_ENV_FLAG: "1",
+                    MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                }
+            },
+            "hub": {
+                "command": "node",
+                "args": ["/plugins/agy-lazy/scripts/agy-lazy-mcp.mjs", "serve"]
+            }
+        }
+    }))
+    .unwrap();
+    let orig_skills = serde_json::to_vec_pretty(&json!({
+        "entries": [{ "path": "skills", "include_only": ["loose-runbook"] }]
+    }))
+    .unwrap();
+    let orig_plugins = serde_json::to_vec_pretty(&json!({
+        "entries": [{ "path": "plugins", "include_only": ["pure-skills", "hooked-plugin"] }]
+    }))
+    .unwrap();
+    let orig_config = serde_json::to_vec_pretty(&json!({
+        "theme": "light",
+        "plugins": {
+            "agy-lazy": { "enabled": true },
+            "pure-skills": { "enabled": true },
+            "hooked-plugin": { "enabled": true },
+            "ruled-plugin": { "enabled": true },
+            "agent-plugin": { "enabled": true },
+            "sidecar-plugin": { "enabled": true },
+            "theme-plugin": { "enabled": true },
+            "oauth-mcp-plugin": { "enabled": true },
+            "explicit-keep": { "enabled": true }
+        }
+    }))
+    .unwrap();
+    fs::write(global_root.join("mcp_config.json"), &orig_mcp).unwrap();
+    fs::write(global_root.join("skills.json"), &orig_skills).unwrap();
+    fs::write(global_root.join("plugins.json"), &orig_plugins).unwrap();
+    fs::write(global_root.join("config.json"), &orig_config).unwrap();
+
+    let config_path = config_dir.join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+schema_version = 1
+
+[discovery]
+include_workspace = true
+include_global = true
+extra_skill_dirs = []
+extra_mcp_configs = []
+schema_cache_ttl_sec = 3600
+
+[pinning]
+default_tier = "lazy"
+pinned = []
+excluded = []
+max_pinned_tokens = 2000
+max_meta_tool_tokens = 400
+
+[lua_policy]
+enabled = false
+instruction_limit = 100000
+memory_limit_bytes = 4194304
+
+[mcp_proxy]
+idle_timeout_sec = 300
+call_timeout_ms = 10000
+max_concurrent_servers = 4
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[adapter.protection]
+protect_hooks_rules_agents = true
+whitelist_official_marketplace = true
+vault_direct_skills = true
+protected_plugins = ["explicit-keep"]
+protected_servers = ["pinned-keep-srv"]
+
+[telemetry]
+enabled = true
+baseline_turns = 5
+min_net_savings_ratio = 0.30
+promote_after_searches = 3
+"#,
+    )
+    .unwrap();
+
+    let run_rc2 = |args: &[&str]| {
+        Command::new(AGY_LAZY_BIN)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .output()
+            .expect("run agy-lazy rc2")
+    };
+    let config_root_str = global_root.to_string_lossy().into_owned();
+    let snapshot_dir = global_root.join(".agy-lazy").join("snapshots");
+
+    // 1. `--dry-run` (also with `--index` to verify zero spawn & zero cache write)
+    let dry_out = run_rc2(&[
+        "sync",
+        "--scope",
+        "global",
+        "--config-root",
+        &config_root_str,
+        "--index",
+        "--dry-run",
+    ]);
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: stderr={}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&dry_out.stdout).expect("SyncDryRunReport JSON");
+    assert_eq!(report["scope"], json!("global"));
+    assert!(report["would_disable_plugins"].is_array());
+    assert!(report["protected_plugins"].is_array());
+    assert!(report["would_proxy_servers"].is_array());
+    assert!(report["whitelisted_servers"].is_array());
+    assert!(report["would_vault_skills"].is_array());
+    assert!(report["estimated_tokens_before"].is_u64());
+    assert!(report["estimated_tokens_after"].is_u64());
+    assert!(report["estimated_tokens_saved"].is_i64());
+
+    let would_disable: Vec<&str> = report["would_disable_plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        would_disable.contains(&"pure-skills"),
+        "expected pure-skills in would_disable_plugins: {report}"
+    );
+    for protected in [
+        "agy-lazy",
+        "hooked-plugin",
+        "ruled-plugin",
+        "agent-plugin",
+        "sidecar-plugin",
+        "theme-plugin",
+        "oauth-mcp-plugin",
+        "explicit-keep",
+    ] {
+        assert!(
+            !would_disable.contains(&protected),
+            "protected plugin '{protected}' must never appear in would_disable_plugins: {report}"
+        );
+    }
+
+    let would_vault: Vec<&str> = report["would_vault_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        would_vault.contains(&"loose-runbook"),
+        "expected loose-runbook in would_vault_skills: {report}"
+    );
+
+    let whitelisted: Vec<&str> = report["whitelisted_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["server_name"].as_str().unwrap())
+        .collect();
+    assert!(
+        whitelisted.contains(&"pinned-keep-srv"),
+        "expected pinned-keep-srv in whitelisted_servers: {report}"
+    );
+    assert!(
+        whitelisted.contains(&"oauth-remote"),
+        "expected oauth-remote in whitelisted_servers: {report}"
+    );
+
+    let would_proxy: Vec<&str> = report["would_proxy_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        would_proxy.contains(&"global-mock"),
+        "expected global-mock in would_proxy_servers: {report}"
+    );
+
+    // Zero mutation check after `--dry-run`
+    assert!(
+        !snapshot_dir.exists(),
+        "dry-run must not create snapshot dir"
+    );
+    assert!(
+        !workspace.join(".agy-lazy").join("cache").exists(),
+        "dry-run --index must not populate cache"
+    );
+    assert_eq!(count_spawns(&spawn_log), 0, "dry-run must not spawn MCP");
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
+    assert_eq!(
+        fs::read(global_root.join("skills.json")).unwrap(),
+        orig_skills
+    );
+    assert_eq!(
+        fs::read(global_root.join("plugins.json")).unwrap(),
+        orig_plugins
+    );
+    assert_eq!(
+        fs::read(global_root.join("config.json")).unwrap(),
+        orig_config
+    );
+    assert!(loose_skill_dir.join("SKILL.md").is_file());
+
+    // 2. Live `sync --scope global --config-root <tmp> --index`
+    let sync_out = run_rc2(&[
+        "sync",
+        "--scope",
+        "global",
+        "--config-root",
+        &config_root_str,
+        "--index",
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "rc2 live sync failed: stderr={}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&sync_out.stdout).expect("SnapshotManifest JSON");
+    let snap_schema = load_schema("snapshot.schema.json");
+    let snap_validator =
+        jsonschema::draft202012::new(&snap_schema).expect("compile snapshot schema");
+    if let Err(err) = snap_validator.validate(&manifest) {
+        panic!("rc2 snapshot manifest invalid: {err}\n{manifest}");
+    }
+
+    let proj_cfg: Value =
+        serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
+    assert_eq!(proj_cfg["plugins"]["pure-skills"]["enabled"], json!(false));
+    for protected in [
+        "agy-lazy",
+        "hooked-plugin",
+        "ruled-plugin",
+        "agent-plugin",
+        "sidecar-plugin",
+        "theme-plugin",
+        "oauth-mcp-plugin",
+        "explicit-keep",
+    ] {
+        assert_eq!(
+            proj_cfg["plugins"][protected]["enabled"],
+            json!(true),
+            "protected plugin '{protected}' must remain enabled"
+        );
+    }
+
+    let proj_mcp: Value =
+        serde_json::from_slice(&fs::read(global_root.join("mcp_config.json")).unwrap()).unwrap();
+    let mcp_servers = proj_mcp["mcpServers"].as_object().unwrap();
+    assert!(mcp_servers.contains_key("agy-lazy"));
+    assert!(mcp_servers.contains_key("pinned-keep-srv"));
+    assert!(mcp_servers.contains_key("oauth-remote"));
+    assert!(!mcp_servers.contains_key("global-mock"));
+
+    // Loose direct skill was vaulted and removed from active skills/
+    assert!(!loose_skill_dir.exists());
+    let vaulted_skill_md = snapshot_dir
+        .join("vault")
+        .join("skills")
+        .join("loose-runbook")
+        .join("SKILL.md");
+    assert!(vaulted_skill_md.is_file());
+
+    // Vaulted skill remains searchable, inspectable, and callable via CLI / MCP router
+    let found = run_rc2(&["find", "loose-runbook"]);
+    assert!(found.status.success());
+    let found_json: Value = serde_json::from_slice(&found.stdout).unwrap();
+    assert!(found_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "skill:loose-runbook"));
+
+    let inspected = run_rc2(&["inspect", "skill:loose-runbook"]);
+    assert!(inspected.status.success());
+    let inspected_json: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert!(inspected_json["skill_body"]
+        .as_str()
+        .unwrap()
+        .contains("Verify vault hydration works seamlessly."));
+
+    let called = run_rc2(&[
+        "call",
+        "skill:loose-runbook",
+        "--args",
+        r#"{"target":"rc2"}"#,
+    ]);
+    assert!(called.status.success());
+    let called_json: Value = serde_json::from_slice(&called.stdout).unwrap();
+    assert_eq!(called_json["ok"], json!(true));
+    assert_eq!(called_json["kind"], json!("skill"));
+    assert!(called_json["content"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Verify vault hydration works seamlessly."));
+
+    // Hidden global-mock MCP tool remains discoverable via ManagedInventory
+    let found_mcp = run_rc2(&["find", "live_echo"]);
+    assert!(found_mcp.status.success());
+    let found_mcp_json: Value = serde_json::from_slice(&found_mcp.stdout).unwrap();
+    assert!(found_mcp_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "mcp:global-mock:live_echo"));
+
+    // 3. Byte-for-byte `restore --scope global --config-root <tmp>`
+    let restore_out = run_rc2(&[
+        "restore",
+        "--scope",
+        "global",
+        "--config-root",
+        &config_root_str,
+    ]);
+    assert!(
+        restore_out.status.success(),
+        "rc2 restore failed: stderr={}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
+    assert_eq!(
+        fs::read(global_root.join("skills.json")).unwrap(),
+        orig_skills
+    );
+    assert_eq!(
+        fs::read(global_root.join("plugins.json")).unwrap(),
+        orig_plugins
+    );
+    assert_eq!(
+        fs::read(global_root.join("config.json")).unwrap(),
+        orig_config
+    );
+    assert_eq!(
+        fs::read(loose_skill_dir.join("SKILL.md")).unwrap(),
+        orig_loose_skill_md
+    );
+    assert_eq!(
+        fs::read(loose_refs_dir.join("notes.md")).unwrap(),
+        orig_loose_ref_md
+    );
+    assert!(!snapshot_dir.join("inventory.json").exists());
+
+    // 4. Tampered vault file SHA-256 fails closed with zero partial restore
+    let resync_out = run_rc2(&[
+        "sync",
+        "--scope",
+        "global",
+        "--config-root",
+        &config_root_str,
+    ]);
+    assert!(resync_out.status.success());
+    let projected_mcp = fs::read(global_root.join("mcp_config.json")).unwrap();
+    let projected_skills = fs::read(global_root.join("skills.json")).unwrap();
+    let projected_plugins = fs::read(global_root.join("plugins.json")).unwrap();
+    let projected_config = fs::read(global_root.join("config.json")).unwrap();
+
+    let mut tampered = fs::read(&vaulted_skill_md).unwrap();
+    tampered.push(b'!');
+    fs::write(&vaulted_skill_md, &tampered).unwrap();
+
+    let bad_restore = run_rc2(&[
+        "restore",
+        "--scope",
+        "global",
+        "--config-root",
+        &config_root_str,
+    ]);
+    assert!(
+        !bad_restore.status.success(),
+        "restore must fail closed on tampered vault skill file"
+    );
+    let stderr_text = String::from_utf8_lossy(&bad_restore.stderr);
+    assert!(
+        stderr_text.contains("AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH"),
+        "expected AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH, got: {stderr_text}"
+    );
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        projected_mcp
+    );
+    assert_eq!(
+        fs::read(global_root.join("skills.json")).unwrap(),
+        projected_skills
+    );
+    assert_eq!(
+        fs::read(global_root.join("plugins.json")).unwrap(),
+        projected_plugins
+    );
+    assert_eq!(
+        fs::read(global_root.join("config.json")).unwrap(),
+        projected_config
+    );
+    assert!(!loose_skill_dir.exists());
+    assert!(snapshot_dir.join("inventory.json").is_file());
 }
 
 fn load_schema(filename: &str) -> Value {

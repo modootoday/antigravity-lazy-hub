@@ -6,10 +6,13 @@ use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, IndexSummary,
     LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyInspectInput,
     LazyInspectOutput, ManagedInventory, McpServerConfig, McpTransportPort, PinTier,
-    ProjectionPlan, ProjectionScope, SnapshotManifest, TelemetryReport, TelemetrySinkPort,
-    INVENTORY_SCHEMA_VERSION,
+    ProjectionPlan, ProjectionScope, SnapshotManifest, SyncDryRunReport, TelemetryReport,
+    TelemetrySinkPort, INVENTORY_SCHEMA_VERSION,
 };
-use agy_lazy_discovery::{current_unix_sec, CacheLookup, SchemaCache};
+use agy_lazy_discovery::{
+    current_unix_sec, discover_direct_skill_dirs, load_agy_plugin_metadata,
+    scan_plugin_capabilities, CacheLookup, SchemaCache,
+};
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions};
 use agy_lazy_telemetry::{TelemetryCalculator, TelemetryInput};
 use chrono::Utc;
@@ -113,9 +116,57 @@ pub fn run_sync(
     scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<SnapshotManifest, AgyLazyError> {
+    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
     let config_root = app.resolve_config_root(scope, config_root_override)?;
     let adapter = app.adapter(config_root.clone(), scope);
     let prev_inventory = adapter.load_inventory()?;
+    let plan = build_projection_plan(
+        app,
+        scope,
+        &config_root,
+        prev_inventory.as_ref(),
+        use_external_meta,
+    )?;
+    adapter.sync(&plan)
+}
+
+pub fn run_sync_dry_run(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+) -> Result<SyncDryRunReport, AgyLazyError> {
+    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root.clone(), scope);
+    let prev_inventory = adapter.load_inventory()?;
+    let plan = build_projection_plan(
+        app,
+        scope,
+        &config_root,
+        prev_inventory.as_ref(),
+        use_external_meta,
+    )?;
+    adapter.dry_run_sync(&plan)
+}
+
+fn build_projection_plan(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root: &Path,
+    prev_inventory: Option<&ManagedInventory>,
+    use_external_meta: bool,
+) -> Result<ProjectionPlan, AgyLazyError> {
+    let external_meta = if use_external_meta {
+        load_agy_plugin_metadata()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let plugin_capabilities = scan_plugin_capabilities(config_root, &external_meta)?;
+    let vault_skill_dirs = if app.config.adapter.protection.vault_direct_skills {
+        discover_direct_skill_dirs(config_root)
+    } else {
+        Vec::new()
+    };
 
     let pinned_items = app.pinned_items();
     let pinned_server_names: HashSet<&str> = pinned_items
@@ -132,15 +183,10 @@ pub fn run_sync(
         .cloned()
         .collect();
 
-    let disable_plugins = collect_disabled_plugins(
-        &config_root,
-        &app.servers,
-        &pinned_items,
-        prev_inventory.as_ref(),
-    );
+    let disable_plugins =
+        collect_disabled_plugins(config_root, &app.servers, &pinned_items, prev_inventory);
 
     let baseline_static_tokens = prev_inventory
-        .as_ref()
         .map(|inv| inv.baseline_static_tokens)
         .filter(|&tokens| tokens > 0)
         .unwrap_or_else(|| {
@@ -165,7 +211,7 @@ pub fn run_sync(
         .collect();
 
     let meta_server = app.self_mcp_server_config();
-    let plan = ProjectionPlan {
+    Ok(ProjectionPlan {
         scope,
         pinned_items,
         pinned_servers,
@@ -179,15 +225,16 @@ pub fn run_sync(
             servers,
             skills: app.skills.clone(),
             disabled_plugins: disable_plugins,
-            vaulted_skills: Vec::new(),
+            vaulted_skills: prev_inventory
+                .map(|inv| inv.vaulted_skills.clone())
+                .unwrap_or_default(),
         },
         protection: app.config.adapter.protection.clone(),
-        plugin_capabilities: Vec::new(),
+        plugin_capabilities,
         protected_plugins: Vec::new(),
         whitelisted_servers: Vec::new(),
-        vault_skill_dirs: Vec::new(),
-    };
-    adapter.sync(&plan)
+        vault_skill_dirs,
+    })
 }
 
 pub fn run_restore(
