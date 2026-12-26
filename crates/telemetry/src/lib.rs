@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 #![deny(warnings, dead_code, unused_imports, deprecated)]
 
-//! Telemetry crate (scaffolded in Stage B; implemented in Stage C).
+//! Net token savings calculator, break-even estimator, token estimator, and JSONL reporter.
 
-pub const CRATE_NAME: &str = "agy-lazy-telemetry";
+mod calculator;
+mod estimator;
+mod jsonl_sink;
+
+pub use calculator::{compute_break_even_turn, TelemetryCalculator, TelemetryInput};
+pub use estimator::{estimate_json_tokens, estimate_text_tokens};
+pub use jsonl_sink::JsonlTelemetrySink;

@@ -8,3 +8,4 @@ description = "Sandboxed Lua 5.4 dynamic pinning policy engine."
 
 [dependencies]
 agy-lazy-contracts.workspace = true
+mlua.workspace = true
