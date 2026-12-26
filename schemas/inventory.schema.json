@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/inventory.schema.json",
+  "title": "agy-lazy Managed Inventory Schema",
+  "description": "Canonical Draft 2020-12 contract for <snapshot_dir>/inventory.json storing pre-sync managed servers, skills, disabled plugins, and baseline static tokens to prevent sync->serve self-recursion.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "created_at",
+    "scope",
+    "baseline_static_tokens",
+    "servers",
+    "skills",
+    "disabled_plugins"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["workspace", "global"]
+    },
+    "baseline_static_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "servers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mcpServerConfig"
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/skillDescriptor"
+      }
+    },
+    "disabled_plugins": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": {
+          "const": "agy-lazy"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stdioTransport": {
+      "type": "object",
+      "required": ["transport", "command"],
+      "additionalProperties": false,
+      "properties": {
+        "transport": {
+          "type": "string",
+          "const": "stdio"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {}
+        }
+      }
+    },
+    "streamableHttpTransport": {
+      "type": "object",
+      "required": ["transport", "url"],
+      "additionalProperties": false,
+      "properties": {
+        "transport": {
+          "type": "string",
+          "const": "streamable_http"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {}
+        }
+      }
+    },
+    "mcpServerConfig": {
+      "type": "object",
+      "required": ["name", "transport"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transport": {
+          "oneOf": [
+            { "$ref": "#/$defs/stdioTransport" },
+            { "$ref": "#/$defs/streamableHttpTransport" }
+          ]
+        },
+        "source": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "skillDescriptor": {
+      "type": "object",
+      "required": ["id", "name", "source", "summary", "description", "body"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "references": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "estimated_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      }
+    }
+  }
+}

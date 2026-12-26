@@ -1,8 +1,129 @@
+use crate::catalog::{CatalogItem, McpServerConfig, McpTransportKind, SkillDescriptor};
 use crate::error::{AgyLazyError, ErrorCode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const SNAPSHOT_MANIFEST_VERSION: u32 = 1;
+pub const INVENTORY_SCHEMA_VERSION: u32 = 1;
+
+/// Target projection scope for `sync`, `restore`, and `ManagedInventory`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionScope {
+    #[default]
+    Workspace,
+    Global,
+}
+
+impl ProjectionScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Global => "global",
+        }
+    }
+}
+
+/// Pre-sync managed inventory persisted to `<snapshot_dir>/inventory.json`.
+/// Eliminates `sync` -> `serve` self-recursion and preserves pre-sync baseline static tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedInventory {
+    pub schema_version: u32,
+    pub created_at: DateTime<Utc>,
+    pub scope: ProjectionScope,
+    pub baseline_static_tokens: u64,
+    pub servers: Vec<McpServerConfig>,
+    pub skills: Vec<SkillDescriptor>,
+    pub disabled_plugins: Vec<String>,
+}
+
+impl ManagedInventory {
+    /// Enforce schema version, descriptor validity, uniqueness, and self-plugin safety.
+    pub fn validate(&self) -> Result<(), AgyLazyError> {
+        if self.schema_version != INVENTORY_SCHEMA_VERSION {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "unsupported inventory schema_version {}; expected {}",
+                    self.schema_version, INVENTORY_SCHEMA_VERSION
+                ),
+            ));
+        }
+
+        for server in &self.servers {
+            if server.name.trim().is_empty() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "inventory server name must not be empty",
+                ));
+            }
+            match &server.transport {
+                McpTransportKind::Stdio { command, .. } if command.trim().is_empty() => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!("inventory server '{}' has empty stdio command", server.name),
+                    ));
+                }
+                McpTransportKind::StreamableHttp { url, .. } if url.trim().is_empty() => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "inventory server '{}' has empty streamable_http url",
+                            server.name
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        for skill in &self.skills {
+            if skill.id.trim().is_empty() || skill.name.trim().is_empty() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "inventory skill id and name must not be empty",
+                ));
+            }
+        }
+
+        let mut seen_plugins = HashSet::new();
+        for plugin in &self.disabled_plugins {
+            if plugin.trim().is_empty() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "inventory disabled_plugins entry must not be empty",
+                ));
+            }
+            if plugin == "agy-lazy" {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "self-plugin 'agy-lazy' must never appear in disabled_plugins",
+                ));
+            }
+            if !seen_plugins.insert(plugin.clone()) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("duplicate entry '{plugin}' in disabled_plugins"),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Complete projection plan passed to `AdapterProjectionPort::sync`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectionPlan {
+    pub scope: ProjectionScope,
+    pub pinned_items: Vec<CatalogItem>,
+    pub pinned_servers: Vec<McpServerConfig>,
+    pub disable_plugins: Vec<String>,
+    pub meta_server: McpServerConfig,
+    pub inventory: ManagedInventory,
+}
 
 /// Single target-file entry inside `snapshot.json` matching `schemas/snapshot.schema.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
