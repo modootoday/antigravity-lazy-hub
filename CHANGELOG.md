@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.0-rc.2] - 2026-12-27
 
-Wave 1 contracts, Draft 2020-12 schemas, canonical SoTs, and Shared Kernel updates for plugin protection, official marketplace OAuth/managed MCP whitelisting, reversible direct skill vaulting, resilient third-party discovery, and zero-mutation `sync --dry-run` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]]).
+Second prerelease candidate hardening real-machine global `sync`/`restore` safety with plugin capability protection, official/partner marketplace & OAuth/managed MCP whitelisting, reversible direct skill vaulting, resilient third-party discovery, and zero-mutation `sync --dry-run` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]], [[change:agy-lazy/20261226233950]], [[evidence:agy-lazy/20261226233950]]).
 
 ### Added
 - **Draft 2020-12 Schema Contracts (`schemas/`):**
@@ -16,8 +16,16 @@ Wave 1 contracts, Draft 2020-12 schemas, canonical SoTs, and Shared Kernel updat
   - `inventory.schema.json`: added `vaulted_skills` (`vaultedSkillEntry` with SHA-256 digest and relative source/vault paths).
   - `snapshot.schema.json`: added `vault_entries` with strict 64-character lowercase hex SHA-256 validation (`^[0-9a-f]{64}$`).
 - **Canonical SoTs:** updated [[sot:agy-lazy/agy-adapter-contract]] and [[sot:agy-lazy/hybrid-pinning-policy]] for official marketplace & OAuth/managed MCP whitelisting, capability protection (hooks/rules/agents/sidecars/themes + `agy-lazy`), reversible `<snapshot_dir>/vault/skills/<name>` vaulting, resilient third-party `mcp_config.json` discovery, and `sync --dry-run`.
-- **Shared Kernel (`crates/contracts`):** added `AdapterProtectionConfig`, `ProtectionReason`, `PluginCapabilitySummary`, `ProtectedPluginRecord`, `WhitelistedServerRecord`, `VaultedSkillEntry`, `VaultSnapshotEntry`, and `SyncDryRunReport`; extended `AdapterConfig`, `ManagedInventory`, `SnapshotManifest`, `ProjectionPlan`, and `AdapterProjectionPort::dry_run_sync`; tightened strict relative-path and SHA-256 validation across snapshot and vault entries.
-- **Version SSOT:** bumped workspace package, root plugin manifest, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, and bootstrap tests to `0.1.0-rc.2`.
+- **Shared Kernel (`crates/contracts`, `7` passed):** added `AdapterProtectionConfig`, `ProtectionReason`, `PluginCapabilitySummary`, `ProtectedPluginRecord`, `WhitelistedServerRecord`, `VaultedSkillEntry`, `VaultSnapshotEntry`, and `SyncDryRunReport`; extended `AdapterConfig`, `ManagedInventory`, `SnapshotManifest`, `ProjectionPlan`, and `AdapterProjectionPort::dry_run_sync`; tightened strict relative-path and SHA-256 validation across snapshot and vault entries.
+- **Resilient Discovery (`crates/discovery`, `11` passed):** added `${PLUGIN_ROOT}` expansion, `serverUrl` and unknown-key tolerance, OAuth/managed MCP marker detection, disabled `plugin.json` skipping, non-fatal malformed plugin warnings, read-only `agy plugin list --json` metadata parsing, plugin capability scanning, and symlink-safe direct skill directory discovery.
+- **Protection Engine, Skill Vault & Dry-Run (`crates/agy-adapter`, `13` passed):** added single-SSOT `evaluate_protection`, native retention of whitelisted servers in `mcp_config.json`, SHA-256 verified direct skill vaulting and byte-for-byte rollback under `<snapshot_dir>/vault/skills/<name>`, fail-closed tamper rejection, and zero-mutation `dry_run_sync`.
+- **CLI Dry-Run & Vault Hydration (`crates/cli`, `3` unit tests + `8/8` `e2e_cli` suites passed):** added `agy-lazy sync --dry-run` (skips `--index` for zero mutation and zero downstream MCP spawns), wired plugin capability/marketplace scanning and direct skill discovery into projection planning, and added `hydrate_vaulted_skills` so vaulted skills remain discoverable via `find` and `inspect` after `sync`.
+- **Version SSOT:** bumped workspace package, root plugin manifest, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap tests, wrapper test fixtures, and bug report template placeholder to `0.1.0-rc.2`.
+
+### Verified
+- **Real-machine read-only `sync --scope global --dry-run`:** `9` pure-skill plugins to disable, `32` protected plugins (`12/12` mandatory plugins protected), `9` whitelisted native MCP servers, `8` proxied servers, `1` vaulted direct skill (`stitch`), `2,086,340` -> `391,041` estimated tokens (`1,695,299` saved / `81.26%`), `0` warnings, zero filesystem mutations.
+- **Sanitized real-machine clone round-trip:** `303` pre-sync files, `19` vaulted direct-skill files, vaulted `find`/`inspect` verified (`skill:stitch`, `16` references), and `303/303` SHA-256 byte-for-byte equality on `restore`.
+- **5-turn benchmark & full suites:** `3` meta-tools (`245` estimated tokens `< 400`), `89.86%` net savings (`break_even_turn: 1`, `inversion_detected: false`), `75` Rust harnessed tests + `8/8` `e2e_cli` suites, `16/16` Node.js tests, `5/5` Draft 2020-12 schemas, and `agy plugin validate --json .` exit `0` (`0` errors).
 
 ## [0.1.0-rc.1] - 2026-12-26
 

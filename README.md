@@ -17,8 +17,8 @@ The root plugin bundle (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `r
 - **Sources of Truth (`sot`):** <!-- spec:count find type=sot -->8<!-- /spec:count --> documents (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Architecture Decisions (`adr`):** <!-- spec:count find type=adr -->4<!-- /spec:count --> records (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Roadmaps (`plan`):** <!-- spec:count find type=plan -->1<!-- /spec:count --> active plan ([[plan:agy-lazy/20261226190935]])
-- **Evidence (`evidence`):** <!-- spec:count find type=evidence -->1<!-- /spec:count --> benchmark record ([[evidence:agy-lazy/20261226200415]])
-- **Changes (`change`):** <!-- spec:count find type=change -->1<!-- /spec:count --> release record ([[change:agy-lazy/20261226200416]])
+- **Evidence (`evidence`):** <!-- spec:count find type=evidence -->2<!-- /spec:count --> benchmark records ([[evidence:agy-lazy/20261226200415]], [[evidence:agy-lazy/20261226233950]])
+- **Changes (`change`):** <!-- spec:count find type=change -->2<!-- /spec:count --> release records ([[change:agy-lazy/20261226200416]], [[change:agy-lazy/20261226233950]])
 
 | Entry Document | Canonical Source | Purpose |
 | --- | --- | --- |

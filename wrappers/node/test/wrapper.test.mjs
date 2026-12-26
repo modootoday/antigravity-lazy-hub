@@ -100,17 +100,17 @@ test("resolveTarget fails closed on unsupported platforms or invalid libc", () =
 
 test("buildReleaseAsset matches release workflow naming and rejects invalid versions", () => {
   const win = resolveTarget({ platform: "win32", arch: "x64" });
-  const asset = buildReleaseAsset("0.1.0-rc.1", win);
-  assert.equal(asset.tag, "v0.1.0-rc.1");
+  const asset = buildReleaseAsset("0.1.0-rc.2", win);
+  assert.equal(asset.tag, "v0.1.0-rc.2");
   assert.equal(
     asset.archiveName,
-    "agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip",
+    "agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip",
   );
   assert.equal(
     asset.archiveUrl,
-    `${RELEASE_BASE_URL}/v0.1.0-rc.1/agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.2/agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip`,
   );
-  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.1/SHA256SUMS`);
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.2/SHA256SUMS`);
 
   assert.throws(() => buildReleaseAsset("v0.1.0", win), /Invalid agy-lazy version/);
   assert.throws(() => buildReleaseAsset("0.1.0-alpha.1", win), /Invalid agy-lazy version/);
@@ -123,17 +123,17 @@ test("parseSha256Sums parses valid lines and rejects malformed or conflicting en
     [
       "# generated checksums",
       "",
-      `${a}  agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz`,
-      `${b} *agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+      `${a}  agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip`,
     ].join("\n"),
   );
 
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz"),
+    parsed.get("agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz"),
     a,
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip"),
+    parsed.get("agy-lazy-v0.1.0-rc.2-x86_64-pc-windows-msvc.zip"),
     "b".repeat(64),
   );
 
@@ -153,7 +153,7 @@ test("parseSha256Sums parses valid lines and rejects malformed or conflicting en
 test("verifyArchiveChecksum accepts matching digest and fails closed on mismatch or missing entry", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-lazy-sum-"));
   try {
-    const archiveName = "agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz";
+    const archiveName = "agy-lazy-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz";
     const archivePath = path.join(tmpDir, archiveName);
     const payload = Buffer.from("agy-lazy-test-archive-bytes");
     await fsp.writeFile(archivePath, payload);
