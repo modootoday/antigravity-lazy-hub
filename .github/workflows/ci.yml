@@ -57,14 +57,21 @@ jobs:
           echo "bin=$bin_path" >> "$GITHUB_OUTPUT"
 
       - name: specfold --no-local check
-        run: "${{ steps.specfold.outputs.bin }}" --no-local check
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+        run: '"$SPECFOLD_BIN" --no-local check'
 
       - name: specfold check --guards
-        run: "${{ steps.specfold.outputs.bin }}" check --guards
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+        run: '"$SPECFOLD_BIN" check --guards'
 
       - name: specfold guard over PR range
         if: github.event_name == 'pull_request'
-        run: "${{ steps.specfold.outputs.bin }}" guard --range "origin/${{ github.base_ref }}..HEAD"
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+          BASE_REF: ${{ github.base_ref }}
+        run: '"$SPECFOLD_BIN" guard --range "origin/${BASE_REF}..HEAD"'
 
   hygiene:
     name: schema & repo hygiene
