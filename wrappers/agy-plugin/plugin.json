@@ -1,7 +1,10 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-lazy",
+  "displayName": "Antigravity Lazy Hub",
   "version": "0.1.0-rc.1",
   "description": "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "modootoday",
     "url": "https://github.com/modootoday"
@@ -10,5 +13,10 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/modootoday/antigravity-lazy-hub"
-  }
+  },
+  "suggestedPrompts": [
+    "Find available skills and MCP tools for this task using lazy_find.",
+    "Inspect the schema or runbook for a discovered capability with lazy_inspect.",
+    "Invoke an MCP tool lazily via lazy_call and summarize the result."
+  ]
 }

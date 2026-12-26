@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "agy-lazy": {
-      "command": "agy-lazy",
-      "args": ["serve"]
+    "hub": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]
     }
   }
 }
