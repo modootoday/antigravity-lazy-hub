@@ -1,0 +1,198 @@
+use agy_lazy_contracts::{AgyLazyError, ErrorCode, SnapshotManifest};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Computes lowercase 64-character hex SHA-256 digest of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Validates a `SnapshotManifest` including Windows ADS safety (`:`), NUL bytes (`\0`),
+/// traversal (`..`), absolute paths, and duplicate `relative_path`/`backup_file` entries.
+pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<(), AgyLazyError> {
+    manifest.validate()?;
+
+    let mut seen_rel: HashSet<String> = HashSet::new();
+    let mut seen_backups: HashSet<String> = HashSet::new();
+
+    for entry in &manifest.entries {
+        validate_safe_relative_path(&entry.relative_path, "relative_path")?;
+
+        let norm_rel = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
+        if !seen_rel.insert(norm_rel) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "duplicate relative_path in snapshot manifest: '{}'",
+                    entry.relative_path
+                ),
+            ));
+        }
+
+        if let Some(backup) = entry.backup_file.as_deref() {
+            validate_safe_backup_filename(backup)?;
+            let norm_backup = backup.to_ascii_lowercase();
+            if !seen_backups.insert(norm_backup) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("duplicate backup_file in snapshot manifest: '{backup}'"),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Strictly validates a target relative path, rejecting traversal, absolute paths,
+/// Windows drive prefixes, Alternate Data Streams (`:`), and NUL bytes (`\0`).
+pub(crate) fn validate_safe_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
+    if path.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} must not be empty"),
+        ));
+    }
+    if path.contains('\0') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden NUL byte"),
+        ));
+    }
+    if path.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden ':' character (drive/ADS rejected): '{path}'"),
+        ));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} must be relative: '{path}'"),
+        ));
+    }
+    if path
+        .split(['/', '\\'])
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden path segment or traversal: '{path}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validates a flat backup filename inside `snapshot_dir`.
+pub(crate) fn validate_safe_backup_filename(name: &str) -> Result<(), AgyLazyError> {
+    if name.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            "backup_file must not be empty",
+        ));
+    }
+    if name.contains('\0') || name.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("backup_file contains forbidden character (':' or NUL): '{name}'"),
+        ));
+    }
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("backup_file must be a plain filename inside snapshot_dir: '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a validated relative path strictly contained within `base_dir`.
+pub(crate) fn resolve_contained_path(
+    base_dir: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, AgyLazyError> {
+    validate_safe_relative_path(relative_path, "relative_path")?;
+
+    let mut out = base_dir.to_path_buf();
+    for segment in relative_path.split(['/', '\\']) {
+        let comp_path = Path::new(segment);
+        let mut comps = comp_path.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(part)), None) => out.push(part),
+            _ => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("unsafe path component in '{relative_path}'"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a collision-free, flat, cross-OS-safe backup filename for a snapshot entry.
+pub(crate) fn make_backup_filename(index: usize, relative_path: &str) -> String {
+    let mut sanitized = String::with_capacity(relative_path.len());
+    for ch in relative_path.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    format!("{index:03}_{sanitized}.bak")
+}
+
+/// Atomically writes `bytes` to `target` via a sibling temp file + `sync_all` + `rename`.
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyLazyError> {
+    let parent = target.parent().ok_or_else(|| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "target path has no parent directory: '{}'",
+                target.display()
+            ),
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to create directory '{}': {err}", parent.display()),
+        )
+    })?;
+
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(".agy-lazy-tmp-{}-{seq}-{file_name}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("atomic write failed for '{}': {err}", target.display()),
+        ));
+    }
+
+    Ok(())
+}

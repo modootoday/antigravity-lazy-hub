@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(warnings, dead_code, unused_imports, deprecated)]
 
-//! Antigravity projection adapter crate (scaffolded in Stage B; implemented in Stage C).
+//! Non-destructive Google Antigravity projection and SHA-256 snapshot restore adapter.
 
-pub const CRATE_NAME: &str = "agy-lazy-adapter";
+pub mod adapter;
+pub mod integrity;
+pub mod projection;
+
+pub use adapter::{AntigravityAdapter, DEFAULT_TARGET_FILES, SNAPSHOT_MANIFEST_FILENAME};

@@ -1,6 +1,15 @@
 #![forbid(unsafe_code)]
 #![deny(warnings, dead_code, unused_imports, deprecated)]
 
-//! Router and lazy MCP proxy crate (scaffolded in Stage B; implemented in Stage C).
+//! Unified 3-meta-tool router and lazy Stdio / Streamable HTTP MCP proxy.
 
-pub const CRATE_NAME: &str = "agy-lazy-router";
+pub mod definitions;
+pub mod dispatcher;
+pub mod transport;
+
+pub use definitions::{
+    estimate_tokens_conservative, estimate_tokens_punct_split, meta_tool_definitions,
+    McpToolDefinition, META_TOOL_CALL, META_TOOL_FIND, META_TOOL_INSPECT,
+};
+pub use dispatcher::MetaToolRouter;
+pub use transport::LazyMcpTransport;
