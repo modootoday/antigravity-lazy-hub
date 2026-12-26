@@ -1,0 +1,10 @@
+[package]
+name = "agy-lazy-pinning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Three-tier hybrid pinning engine and token budget enforcement."
+
+[dependencies]
+agy-lazy-contracts.workspace = true

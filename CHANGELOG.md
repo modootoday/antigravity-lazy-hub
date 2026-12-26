@@ -8,3 +8,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Phase 1 Spec-First bootstrap: SpecFold canonical documents, governance, conventions, SemVer/RC/GA policy, JSON schemas, AI execution assets, and GitHub CI/Release/Ruleset definitions.
+- Gate 1 canon activation: promoted 8 SoTs, 4 ADRs, and 1 Plan to `status: active`; froze `lazy_call`, Lua `classify(item, ctx)`, and `schemas/snapshot.schema.json` contracts.
+- Phase 2 workspace foundation (`v0.1.0-rc.1`): 9-member Cargo workspace, `crates/contracts` Shared Kernel with Draft 2020-12 contract tests, and zero-warning stub crates.

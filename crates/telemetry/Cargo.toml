@@ -1,0 +1,10 @@
+[package]
+name = "agy-lazy-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Net token savings calculator, break-even estimator, and JSONL reporter."
+
+[dependencies]
+agy-lazy-contracts.workspace = true

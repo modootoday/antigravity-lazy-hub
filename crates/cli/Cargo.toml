@@ -1,0 +1,14 @@
+[package]
+name = "agy-lazy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Composition root and agy-lazy CLI binary."
+
+[[bin]]
+name = "agy-lazy"
+path = "src/main.rs"
+
+[dependencies]
+agy-lazy-contracts.workspace = true

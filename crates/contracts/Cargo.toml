@@ -1,0 +1,17 @@
+[package]
+name = "agy-lazy-contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared Kernel domain types, canonical error codes, and Hexagonal Port traits for agy-lazy."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
