@@ -8,7 +8,7 @@ owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
 rel:
-  governs: [schemas/meta-tools.schema.json]
+  governs: [schemas/meta-tools.schema.json, crates/contracts, crates/router]
 ---
 
 # Unified Meta-Tool Protocol: lazy_find, lazy_inspect, lazy_call

@@ -8,7 +8,7 @@ owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
 rel:
-  governs: [schemas/config.schema.json, schemas/telemetry-report.schema.json]
+  governs: [schemas/config.schema.json, schemas/telemetry-report.schema.json, crates/pinning, crates/policy-lua, crates/telemetry]
 ---
 
 # Hybrid Pinning Policy, Lua Sandbox Quotas, and Net Token Savings

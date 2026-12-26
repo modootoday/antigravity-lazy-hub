@@ -2,13 +2,15 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Phase: Phase 2 (Gate 1 passed — canonical specs `active`).** Implementation proceeds under bounded-context crates and thin wrappers per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+> **Current Version: `v0.1.0-rc.1` (Phase 2 & 3 integration complete; awaiting human confirmation to tag).** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
 
 ## Canonical Documentation Map
 
 - **Sources of Truth (`sot`):** <!-- spec:count find type=sot -->8<!-- /spec:count --> documents (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Architecture Decisions (`adr`):** <!-- spec:count find type=adr -->4<!-- /spec:count --> records (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Roadmaps (`plan`):** <!-- spec:count find type=plan -->1<!-- /spec:count --> active plan ([[plan:agy-lazy/20261226190935]])
+- **Evidence (`evidence`):** <!-- spec:count find type=evidence -->1<!-- /spec:count --> benchmark record ([[evidence:agy-lazy/20261226200415]])
+- **Changes (`change`):** <!-- spec:count find type=change -->1<!-- /spec:count --> release record ([[change:agy-lazy/20261226200416]])
 
 | Entry Document | Canonical Source | Purpose |
 | --- | --- | --- |

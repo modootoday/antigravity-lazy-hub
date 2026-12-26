@@ -4,6 +4,8 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 
 - **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
 - **ADR count:** <!-- spec:count find type=adr -->4<!-- /spec:count -->
+- **Evidence count:** <!-- spec:count find type=evidence -->1<!-- /spec:count -->
+- **Change count:** <!-- spec:count find type=change -->1<!-- /spec:count -->
 - **Plan count:** <!-- spec:count find type=plan -->1<!-- /spec:count -->
 
 ## 1. Canonical Sources of Truth (`.spec/sot/`)
@@ -15,9 +17,9 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[sot:agy-lazy/documentation-architecture]] | `README.md`, `SOT_INDEX.md`, `.spec` | `role:project-owner` | `specfold --no-local check` |
 | [[sot:agy-lazy/conventions]] | `CONVENTIONS.md` | `role:project-owner` | `specfold check --guards` |
 | [[sot:agy-lazy/versioning-and-release]] | `CHANGELOG.md`, `.github/workflows/release.yml`, `.github/rulesets/release-tags-protected.json` | `role:project-owner` | Release preflight |
-| [[sot:agy-lazy/meta-tool-protocol]] | `schemas/meta-tools.schema.json` | `role:project-owner` | Draft 2020-12 CI check |
-| [[sot:agy-lazy/hybrid-pinning-policy]] | `schemas/config.schema.json`, `schemas/telemetry-report.schema.json` | `role:project-owner` | Draft 2020-12 CI check |
-| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`; Planned: `crates/agy-adapter/`, `crates/discovery/`, `crates/router/`, `wrappers/agy-plugin/` | `role:project-owner` | Draft 2020-12 CI & Phase 3 integration suite |
+| [[sot:agy-lazy/meta-tool-protocol]] | `schemas/meta-tools.schema.json`, `crates/contracts/`, `crates/router/` | `role:project-owner` | Draft 2020-12 CI & workspace tests |
+| [[sot:agy-lazy/hybrid-pinning-policy]] | `schemas/config.schema.json`, `schemas/telemetry-report.schema.json`, `crates/pinning/`, `crates/policy-lua/`, `crates/telemetry/` | `role:project-owner` | Draft 2020-12 CI & Lua security tests |
+| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/` | `role:project-owner` | E2E integration suite & wrapper tests |
 
 ## 2. Architecture Decision Records (`.spec/adr/`)
 
@@ -28,11 +30,13 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[adr:agy-lazy/20261226190932]] | ADR-003: Antigravity Non-Destructive Snapshot Projection Adapter |
 | [[adr:agy-lazy/20261226190934]] | ADR-004: Governance, `git`/`gh`, Runner Switching CI, SemVer/RC/GA & Releases |
 
-## 3. Roadmaps & Plans (`.spec/plan/`)
+## 3. Roadmaps, Evidence & Changes
 
-| Plan ID | Scope |
+| ID | Scope |
 | --- | --- |
 | [[plan:agy-lazy/20261226190935]] | Phase 0–4 Roadmap: Spec-First Bootstrap to `v1.0.0` GA |
+| [[evidence:agy-lazy/20261226200415]] | `v0.1.0-rc.1` 5-Turn Token Savings & Meta-Tool Overhead Benchmark |
+| [[change:agy-lazy/20261226200416]] | `v0.1.0-rc.1` Initial Hybrid Core, Lua Sandbox, Adapter & Thin Wrappers |
 
 ## 4. Machine-Readable Contracts (`schemas/`)
 

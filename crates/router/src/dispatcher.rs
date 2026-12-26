@@ -60,7 +60,12 @@ impl MetaToolRouter {
         validate_find_input(&input)?;
 
         let mut output = self.catalog.search(&input);
+        let before = output.items.len();
         output.items.retain(|item| item.tier != PinTier::Excluded);
+        let removed = before.saturating_sub(output.items.len());
+        if removed > 0 {
+            output.total = output.total.saturating_sub(removed);
+        }
         for item in &mut output.items {
             item.summary = truncate_chars(&item.summary, MAX_SUMMARY_CHARS).0;
         }
@@ -713,6 +718,7 @@ mod tests {
             })
             .expect("find ok");
         assert_eq!(found.items.len(), 1);
+        assert_eq!(found.total, 1);
         assert!(found.items.iter().all(|i| i.tier != PinTier::Excluded));
         assert_eq!(transport.call_count(), 0);
 

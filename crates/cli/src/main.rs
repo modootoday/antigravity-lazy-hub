@@ -1,10 +1,232 @@
 #![forbid(unsafe_code)]
 #![deny(warnings, dead_code, unused_imports, deprecated)]
 
-//! Composition root binary (`agy-lazy`) scaffolded in Stage B; wired in Stage C.
+//! Composition root and `agy-lazy` CLI binary.
+//!
+//! `stdout` carries strictly MCP JSON-RPC 2.0 frames during `serve` and requested
+//! JSON outputs during CLI query commands. All logs and diagnostics go to `stderr`.
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
-        eprintln!("agy-lazy {}", env!("CARGO_PKG_VERSION"));
+mod commands;
+mod mcp_server;
+mod runtime;
+
+use agy_lazy_contracts::{
+    AgyLazyError, ErrorCode, LazyFindKind, DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT,
+    DEFAULT_INSPECT_MAX_CHARS,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agy-lazy",
+    version,
+    about = "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools"
+)]
+struct Cli {
+    /// Optional path to agy-lazy config file (TOML or JSON).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Workspace directory root (defaults to current working directory).
+    #[arg(long, global = true)]
+    workspace: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FindKindArg {
+    All,
+    Skill,
+    McpTool,
+}
+
+impl From<FindKindArg> for LazyFindKind {
+    fn from(value: FindKindArg) -> Self {
+        match value {
+            FindKindArg::All => Self::All,
+            FindKindArg::Skill => Self::Skill,
+            FindKindArg::McpTool => Self::McpTool,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the unified MCP JSON-RPC 2.0 server over stdin/stdout.
+    Serve,
+
+    /// Snapshot and project slimmed Antigravity configs (`mcp_config.json`, `skills.json`, `plugins.json`).
+    Sync {
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+    },
+
+    /// Verify SHA-256 checksums and restore original Antigravity configs from snapshot.
+    Restore {
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+    },
+
+    /// Search skills and MCP tools via `lazy_find`.
+    Find {
+        query: String,
+        #[arg(long, value_enum, default_value = "all")]
+        kind: FindKindArg,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_FIND_LIMIT)]
+        limit: u32,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+
+    /// Inspect a skill body or MCP tool schema via `lazy_inspect`.
+    Inspect {
+        id: String,
+        #[arg(long)]
+        include_examples: bool,
+        #[arg(long, default_value_t = DEFAULT_INSPECT_MAX_CHARS)]
+        max_chars: usize,
+    },
+
+    /// Execute a skill or MCP tool via `lazy_call`.
+    Call {
+        id: String,
+        /// JSON object string of arguments passed to the skill or MCP tool.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        #[arg(long, default_value_t = DEFAULT_CALL_TIMEOUT_MS)]
+        timeout_ms: u64,
+    },
+
+    /// Print telemetry JSON report conforming to `schemas/telemetry-report.schema.json`.
+    Report {
+        /// Override turn count used for static vs hybrid baseline accounting.
+        #[arg(long)]
+        turns: Option<u64>,
+    },
+
+    /// Validate config, Lua sandbox, discovery roots, meta-tool budget, and version SSOT.
+    Doctor {
+        /// Target Antigravity config directory to inspect (defaults to `<workspace>/.agents`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+    },
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_env("AGY_LAZY_LOG")
+        .or_else(|_| EnvFilter::try_from_default_env())
+        .unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_target(false)
+        .try_init();
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let envelope = err.into_envelope();
+            let serialized = serde_json::to_string(&envelope).unwrap_or_else(|_| {
+                format!(
+                    r#"{{"code":"{}","message":"serialization error","retryable":false}}"#,
+                    ErrorCode::SchemaInvalid.as_str()
+                )
+            });
+            let _ = writeln!(std::io::stderr(), "{serialized}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), AgyLazyError> {
+    let workspace = match cli.workspace {
+        Some(path) => path,
+        None => std::env::current_dir().map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to determine current working directory: {err}"),
+            )
+        })?,
+    };
+
+    match cli.command {
+        Command::Serve => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            mcp_server::serve_stdio(app).await
+        }
+        Command::Sync { config_root } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let manifest = commands::run_sync(&app, config_root)?;
+            commands::write_json_stdout(&manifest)
+        }
+        Command::Restore { config_root } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let manifest = commands::run_restore(&app, config_root)?;
+            commands::write_json_stdout(&manifest)
+        }
+        Command::Find {
+            query,
+            kind,
+            source,
+            limit,
+            cursor,
+        } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let output = commands::run_find(&app, query, kind.into(), source, limit, cursor)?;
+            commands::write_json_stdout(&output)
+        }
+        Command::Inspect {
+            id,
+            include_examples,
+            max_chars,
+        } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let output = commands::run_inspect(&app, id, include_examples, max_chars)?;
+            commands::write_json_stdout(&output)
+        }
+        Command::Call {
+            id,
+            args,
+            timeout_ms,
+        } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let output = commands::run_call(&app, id, &args, timeout_ms).await?;
+            app.shutdown_transport().await;
+            commands::write_json_stdout(&output)
+        }
+        Command::Report { turns } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let report = commands::run_report(&app, turns)?;
+            commands::write_json_stdout(&report)
+        }
+        Command::Doctor { config_root } => {
+            let report = commands::run_doctor(workspace, cli.config, config_root);
+            commands::write_json_stdout(&report)?;
+            if report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    "doctor reported one or more failed checks",
+                ))
+            }
+        }
     }
 }

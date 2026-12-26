@@ -8,14 +8,14 @@ owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
 rel:
-  governs: [schemas/snapshot.schema.json]
+  governs: [schemas/snapshot.schema.json, crates/agy-adapter, crates/discovery, crates/registry, crates/cli, wrappers/agy-plugin, wrappers/node, wrappers/shell]
 ---
 
 # Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn
 
 ## Rule
 
-Governing decision: [[adr:agy-lazy/20261226190932]]. Planned governed paths in Phase 2+: `crates/agy-adapter/`, `crates/discovery/`, `crates/router/`, `wrappers/agy-plugin/`.
+Governing decision: [[adr:agy-lazy/20261226190932]]. Governed paths: `schemas/snapshot.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/`.
 
 ### 1. Antigravity Discovery & Precedence Alignment
 

@@ -376,3 +376,48 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
         })
         .is_none());
 }
+
+#[test]
+fn search_excludes_excluded_tier_and_keeps_total_exact() {
+    let mut reg = CatalogRegistry::new();
+    reg.upsert(CatalogItem::from_mcp_tool(
+        McpToolDescriptor {
+            id: "mcp:srv:visible".to_string(),
+            server_name: "srv".to_string(),
+            name: "visible_tool".to_string(),
+            source: "workspace".to_string(),
+            summary: "shared query keyword".to_string(),
+            description: "Visible tool".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 100,
+        },
+        PinTier::Lazy,
+    ));
+    reg.upsert(CatalogItem::from_mcp_tool(
+        McpToolDescriptor {
+            id: "mcp:srv:blocked".to_string(),
+            server_name: "srv".to_string(),
+            name: "blocked_tool".to_string(),
+            source: "workspace".to_string(),
+            summary: "shared query keyword".to_string(),
+            description: "Excluded tool".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 100,
+        },
+        PinTier::Excluded,
+    ));
+
+    let out = reg.search(&LazyFindInput {
+        query: "shared query".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 5,
+        cursor: None,
+    });
+    assert_eq!(out.items.len(), 1);
+    assert_eq!(out.total, 1);
+    assert_eq!(out.items[0].id, "mcp:srv:visible");
+    assert!(reg.get("mcp:srv:blocked").is_some());
+}
