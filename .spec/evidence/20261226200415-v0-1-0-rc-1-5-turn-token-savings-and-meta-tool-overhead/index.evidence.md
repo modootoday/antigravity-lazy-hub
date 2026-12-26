@@ -3,7 +3,7 @@ id: evidence:agy-lazy/20261226200415
 title: v0.1.0-rc.1 5-Turn Token Savings and Meta-Tool Overhead Benchmark
 status: active
 created: 2026-12-26T20:04:15Z
-updated: 2026-12-26T20:04:15Z
+updated: 2026-12-26T21:48:05Z
 ---
 
 # v0.1.0-rc.1 5-Turn Token Savings and Meta-Tool Overhead Benchmark
@@ -49,9 +49,24 @@ Session workload executed over MCP `stdin`/`stdout` JSON-RPC 2.0 before reportin
 - **Cold spawn then warm reuse:** First `mcp_tool` call returned `spawned_cold: true` (`call_seq: 1`, spawn count `1`); second call returned `spawned_cold: false` (`call_seq: 2`, identical `server_pid`, spawn count `1`) (`[확인]`).
 - **SHA-256 tamper protection:** `sync` -> `restore` returned byte-for-byte identical `mcp_config.json`, `skills.json`, and `plugins.json`; tampering a backup byte caused `restore` to fail closed with `AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH` and zero partial restore (`[확인]`).
 
+### 4. Refreshed Live-Indexed E2E, Plugin Validation, and Wrapper Verification
+
+| Check | Measured Result | Gate | Status |
+| --- | --- | --- | --- |
+| Rust workspace tests (`cargo test --workspace --locked`) | `65` harnessed tests + `7/7` `e2e_cli` suites passed (`0` failed; `fmt` & `clippy -D warnings` clean) | All green | `[확인]` |
+| Live 2-page `tools/list` indexing (`e2e_cli` test 5) | `index` probed `live-mock` across 2 `nextCursor` pages (`probed_servers: 1`, `discovered_tools: 2`, self-server `agy-lazy` skipped, `failed_servers: []`); repeat `index` skipped fresh cache (`skipped_fresh: 1`, `0` extra spawns); `--force` re-probed; `sync --scope workspace --index` populated cache and served post-sync `find` via `ManagedInventory` | Live index + cache hygiene + zero self-recursion | `[확인]` |
+| Background idle reaper (`e2e_cli` test 6) | With `idle_timeout_sec = 1`, `serve` answered `ping` immediately after idle expiry and cold-spawned a new downstream PID on the next `lazy_call` (`spawned_cold: true`, `pid1 != pid2`) | Reaps idle connections without stalling `serve` | `[확인]` |
+| Global scope `sync`/`restore` (`e2e_cli` test 7) | `sync --scope global --index` emitted official `mcp_config.json` (only `agy-lazy`), `skills.json` (`entries: []`), and non-destructively merged `config.json` (preserving unrelated keys/plugin options while disabling `unused-pack`); post-sync `find` discovered `mcp:global-mock:live_echo` via global `ManagedInventory`; `restore --scope global` restored exact bytes and removed created files + `inventory.json` | Non-destructive global round-trip | `[확인]` |
+| `agy plugin validate --strict --json wrappers/agy-plugin` | Exit `0`, `name: "agy-lazy"`, `components: { mcpServers: 1, rules: 1 }`, `findings: []` | `0` errors, `0` warnings | `[확인]` |
+| Node.js wrapper tests (`node --test`) | `wrappers/node`: `7/7` passed; `wrappers/agy-plugin`: `9/9` passed (`16/16` total, `0` failed) | All green | `[확인]` |
+| JSON Schema Draft 2020-12 (`schemas/*.json`) | `5/5` valid (`config`, `inventory`, `meta-tools`, `snapshot`, `telemetry-report`) | Zero violations | `[확인]` |
+
 ## How to read it
 
 - `baseline_static_tokens` sums all `23` non-excluded catalog items per turn multiplied by `5` turns (`53920`). `hybrid_tokens` charges `pinned` (`1060`) + unified 3-meta-tool overhead (`1225`) across all `5` turns plus one-time `lazy_find` (`2750`) and `lazy_inspect` (`434`) payloads (`5469`).
 - Because the conservative `bytes / 3.5` estimator over-approximates real BPE token counts for compact JSON schemas, the real overhead of the 3 meta-tools is bounded at `245` tokens (`38.75%` below the `400`-token budget).
 - Actual savings in production sessions vary with the number of installed skills/tools and search frequency; `agy-lazy report` continuously checks `inversion_detected` and emits `pin_candidates` once `search_hits >= promote_after_searches` (`[추정]`).
-- Reproduction command: `cargo test -p agy-lazy-cli --test e2e_cli --locked -- --nocapture`.
+- Reproduction commands:
+  - `cargo test -p agy-lazy-cli --test e2e_cli --locked -- --nocapture`
+  - `node --test wrappers/node/test/*.test.mjs wrappers/agy-plugin/test/*.test.mjs`
+  - `agy plugin validate --strict --json wrappers/agy-plugin`
