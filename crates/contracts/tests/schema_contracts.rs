@@ -1,14 +1,16 @@
 use agy_lazy_contracts::{
     AgyLazyConfig, AgyLazyError, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
     LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
-    LazyInspectInput, LazyInspectOutput, PinCandidate, PinTier, SkillCallContent, SnapshotEntry,
+    LazyInspectInput, LazyInspectOutput, ManagedInventory, McpServerConfig, McpTransportKind,
+    PinCandidate, PinTier, ProjectionScope, SkillCallContent, SkillDescriptor, SnapshotEntry,
     SnapshotManifest, TelemetryBreakdown, TelemetryReport, CONFIG_SCHEMA_VERSION,
     DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
-    SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
+    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use chrono::{TimeZone, Utc};
 use jsonschema::Validator;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -323,5 +325,104 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
         &schema,
         &serde_json::to_value(&inconsistent).unwrap(),
         "inconsistent original_exists=false with sha256",
+    );
+}
+
+#[test]
+fn managed_inventory_schema_and_validation() {
+    let schema = load_schema("inventory.schema.json");
+    let inventory = ManagedInventory {
+        schema_version: INVENTORY_SCHEMA_VERSION,
+        created_at: Utc.with_ymd_and_hms(2026, 12, 26, 21, 30, 0).unwrap(),
+        scope: ProjectionScope::Global,
+        baseline_static_tokens: 4_800,
+        servers: vec![
+            McpServerConfig {
+                name: "github".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "npx".to_string(),
+                    args: vec![
+                        "-y".to_string(),
+                        "@modelcontextprotocol/server-github".to_string(),
+                    ],
+                    env: BTreeMap::new(),
+                },
+                source: "global".to_string(),
+            },
+            McpServerConfig {
+                name: "docs".to_string(),
+                transport: McpTransportKind::StreamableHttp {
+                    url: "https://example.com/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                },
+                source: "workspace".to_string(),
+            },
+        ],
+        skills: vec![SkillDescriptor {
+            id: "skill:spec-gate".to_string(),
+            name: "spec-gate".to_string(),
+            source: "workspace".to_string(),
+            summary: "Validate canonical docs".to_string(),
+            description: "Validate canonical docs".to_string(),
+            body: "# Spec Gate".to_string(),
+            references: vec!["references/checklist.md".to_string()],
+            tags: vec!["spec".to_string()],
+            estimated_tokens: 180,
+        }],
+        disabled_plugins: vec!["legacy-pack".to_string()],
+    };
+
+    inventory.validate().expect("valid inventory must pass");
+    let val = serde_json::to_value(&inventory).unwrap();
+    assert_valid(&schema, &val, "ManagedInventory");
+
+    let roundtrip: ManagedInventory = serde_json::from_value(val).unwrap();
+    assert_eq!(inventory, roundtrip);
+
+    let mut bad_version = inventory.clone();
+    bad_version.schema_version = 99;
+    assert_eq!(
+        bad_version.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&bad_version).unwrap(),
+        "inventory with invalid schema_version",
+    );
+
+    let mut disables_self = inventory.clone();
+    disables_self.disabled_plugins = vec!["agy-lazy".to_string()];
+    assert_eq!(
+        disables_self.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&disables_self).unwrap(),
+        "inventory disabling self-plugin agy-lazy",
+    );
+
+    let mut dup_plugin = inventory.clone();
+    dup_plugin.disabled_plugins = vec!["dup".to_string(), "dup".to_string()];
+    assert_eq!(
+        dup_plugin.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&dup_plugin).unwrap(),
+        "inventory with duplicate disabled_plugins",
+    );
+
+    let mut empty_cmd = inventory;
+    empty_cmd.servers[0].transport = McpTransportKind::Stdio {
+        command: "  ".to_string(),
+        args: vec![],
+        env: BTreeMap::new(),
+    };
+    assert_eq!(
+        empty_cmd.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
     );
 }

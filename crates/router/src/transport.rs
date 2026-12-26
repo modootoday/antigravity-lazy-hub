@@ -1,6 +1,6 @@
 use agy_lazy_contracts::{
-    AgyLazyError, ErrorCode, McpCallOutcome, McpProxyConfig, McpServerConfig, McpTransportKind,
-    McpTransportPort,
+    AgyLazyError, ErrorCode, McpCallOutcome, McpProxyConfig, McpServerConfig, McpToolDescriptor,
+    McpTransportKind, McpTransportPort,
 };
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -522,6 +522,17 @@ impl LazyMcpTransport {
 
 #[async_trait]
 impl McpTransportPort for LazyMcpTransport {
+    async fn list_tools(
+        &self,
+        _server: &McpServerConfig,
+        _timeout_ms: u64,
+    ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
+        Err(AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            "not yet implemented in Wave 1",
+        ))
+    }
+
     async fn call_tool(
         &self,
         server: &McpServerConfig,

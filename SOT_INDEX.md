@@ -19,7 +19,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[sot:agy-lazy/versioning-and-release]] | `CHANGELOG.md`, `.github/workflows/release.yml`, `.github/rulesets/release-tags-protected.json` | `role:project-owner` | Release preflight |
 | [[sot:agy-lazy/meta-tool-protocol]] | `schemas/meta-tools.schema.json`, `crates/contracts/`, `crates/router/` | `role:project-owner` | Draft 2020-12 CI & workspace tests |
 | [[sot:agy-lazy/hybrid-pinning-policy]] | `schemas/config.schema.json`, `schemas/telemetry-report.schema.json`, `crates/pinning/`, `crates/policy-lua/`, `crates/telemetry/` | `role:project-owner` | Draft 2020-12 CI & Lua security tests |
-| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/` | `role:project-owner` | E2E integration suite & wrapper tests |
+| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`, `schemas/inventory.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/` | `role:project-owner` | E2E integration suite & wrapper tests |
 
 ## 2. Architecture Decision Records (`.spec/adr/`)
 
@@ -46,6 +46,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | `schemas/config.schema.json` | [[sot:agy-lazy/hybrid-pinning-policy]] | Pinning tiers, Lua sandbox quotas, MCP proxy timeouts, adapter snapshot settings |
 | `schemas/telemetry-report.schema.json` | [[sot:agy-lazy/hybrid-pinning-policy]] | Net savings ratio, break-even turn, inversion flag, pin candidates |
 | `schemas/snapshot.schema.json` | [[sot:agy-lazy/agy-adapter-contract]] | `snapshot.json` manifest created by `sync` and verified by `restore` |
+| `schemas/inventory.schema.json` | [[sot:agy-lazy/agy-adapter-contract]] | `inventory.json` pre-sync managed inventory preventing `sync` -> `serve` self-recursion |
 
 ## Maintenance
 

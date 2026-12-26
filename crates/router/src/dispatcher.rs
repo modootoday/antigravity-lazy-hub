@@ -578,6 +578,14 @@ mod tests {
 
     #[async_trait]
     impl McpTransportPort for MockTransport {
+        async fn list_tools(
+            &self,
+            _server: &McpServerConfig,
+            _timeout_ms: u64,
+        ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
+            Ok(Vec::new())
+        }
+
         async fn call_tool(
             &self,
             _server: &McpServerConfig,

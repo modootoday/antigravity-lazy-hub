@@ -32,8 +32,11 @@ pub use meta_tools::{
     MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
 };
 pub use ports::{
-    AdapterProjectionPort, CatalogDiscoveryPort, CatalogIndexPort, DiscoveryBundle, McpCallOutcome,
-    McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
+    AdapterProjectionPort, CatalogDiscoveryPort, CatalogIndexPort, DiscoveryBundle, IndexSummary,
+    McpCallOutcome, McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
 };
-pub use snapshot::{SnapshotEntry, SnapshotManifest, SNAPSHOT_MANIFEST_VERSION};
+pub use snapshot::{
+    ManagedInventory, ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest,
+    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
+};
 pub use telemetry::{PinCandidate, TelemetryBreakdown, TelemetryReport, TELEMETRY_SCHEMA_VERSION};

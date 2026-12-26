@@ -3,7 +3,7 @@ id: sot:agy-lazy/meta-tool-protocol
 title: "Unified Meta-Tool Protocol: lazy_find, lazy_inspect, lazy_call"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:38:30Z
+updated: 2026-12-26T21:35:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -58,6 +58,13 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
   - `AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH` (`restore` SHA-256 verification failure)
   - `AGY_LAZY_ADAPTER_SNAPSHOT_INVALID` (missing or malformed `snapshot.json` manifest)
   - `AGY_LAZY_ADAPTER_IO_ERROR` (snapshot or projection filesystem failure)
+
+### 5. Lifecycle Commands & Background Idle Reaper
+
+- **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via `McpTransportPort::list_tools` (`tools/list`) and refreshes `SchemaCache` entries so `lazy_find` and `lazy_inspect` remain zero-spawn.
+- **`agy-lazy sync --scope <workspace|global> [--index]`** and **`agy-lazy restore --scope <workspace|global>`** follow the official Antigravity projection and `<snapshot_dir>/inventory.json` contracts in [[sot:agy-lazy/agy-adapter-contract]].
+- When running **`agy-lazy serve`**, a background `idle_timeout_sec` reaper task periodically invokes `shutdown_idle()` to reclaim idle downstream MCP servers without blocking stdio JSON-RPC framing.
+- When loaded via the self-bootstrapping plugin bundle (`wrappers/agy-plugin/`), the MCP server is exposed under key `"hub"` via `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` with `logo: "assets/logo.svg"`.
 
 ## Why
 

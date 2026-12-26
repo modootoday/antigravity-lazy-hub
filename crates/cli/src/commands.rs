@@ -3,8 +3,9 @@ use crate::runtime::{
 };
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyError, ErrorCode, LazyCallInput, LazyCallOutput, LazyFindInput,
-    LazyFindKind, LazyFindOutput, LazyInspectInput, LazyInspectOutput, SnapshotManifest,
-    TelemetryReport, TelemetrySinkPort,
+    LazyFindKind, LazyFindOutput, LazyInspectInput, LazyInspectOutput, ManagedInventory,
+    ProjectionPlan, ProjectionScope, SnapshotManifest, TelemetryReport, TelemetrySinkPort,
+    INVENTORY_SCHEMA_VERSION,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions};
 use agy_lazy_telemetry::{TelemetryCalculator, TelemetryInput};
@@ -43,9 +44,25 @@ pub fn run_sync(
 ) -> Result<SnapshotManifest, AgyLazyError> {
     let config_root = app.resolve_config_root(config_root_override);
     let adapter = app.adapter(config_root);
-    let pinned = app.pinned_items();
+    let pinned_items = app.pinned_items();
     let meta_server = app.self_mcp_server_config();
-    adapter.sync(&pinned, &meta_server)
+    let plan = ProjectionPlan {
+        scope: ProjectionScope::Workspace,
+        pinned_items,
+        pinned_servers: Vec::new(),
+        disable_plugins: Vec::new(),
+        meta_server,
+        inventory: ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Workspace,
+            baseline_static_tokens: 0,
+            servers: Vec::new(),
+            skills: Vec::new(),
+            disabled_plugins: Vec::new(),
+        },
+    };
+    adapter.sync(&plan)
 }
 
 pub fn run_restore(

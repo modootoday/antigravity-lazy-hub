@@ -4,7 +4,7 @@ use crate::catalog::{
 };
 use crate::error::AgyLazyError;
 use crate::meta_tools::{LazyFindInput, LazyFindOutput};
-use crate::snapshot::SnapshotManifest;
+use crate::snapshot::{ManagedInventory, ProjectionPlan, SnapshotManifest};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,15 @@ pub struct DiscoveryBundle {
     pub skills: Vec<SkillDescriptor>,
     pub servers: Vec<McpServerConfig>,
     pub mcp_tools: Vec<McpToolDescriptor>,
+}
+
+/// Result summary produced by live MCP `tools/list` indexing (`agy-lazy index`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSummary {
+    pub probed_servers: usize,
+    pub skipped_fresh: usize,
+    pub discovered_tools: usize,
+    pub failed_servers: Vec<String>,
 }
 
 /// Result returned by a downstream MCP tool invocation.
@@ -72,6 +81,12 @@ pub trait PolicyEnginePort: Send + Sync {
 /// Port for lazily spawning and invoking downstream MCP servers.
 #[async_trait]
 pub trait McpTransportPort: Send + Sync {
+    async fn list_tools(
+        &self,
+        server: &McpServerConfig,
+        timeout_ms: u64,
+    ) -> Result<Vec<McpToolDescriptor>, AgyLazyError>;
+
     async fn call_tool(
         &self,
         server: &McpServerConfig,
@@ -86,12 +101,8 @@ pub trait McpTransportPort: Send + Sync {
 
 /// Port for non-destructive Antigravity projection (`sync`) and rollback (`restore`).
 pub trait AdapterProjectionPort: Send + Sync {
-    fn sync(
-        &self,
-        pinned: &[CatalogItem],
-        meta_server: &McpServerConfig,
-    ) -> Result<SnapshotManifest, AgyLazyError>;
-
+    fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError>;
+    fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError>;
     fn restore(&self) -> Result<SnapshotManifest, AgyLazyError>;
 }
 

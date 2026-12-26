@@ -4,8 +4,8 @@ use crate::integrity::{
 };
 use crate::projection::render_projected_file;
 use agy_lazy_contracts::{
-    AdapterConfig, AdapterProjectionPort, AgyLazyError, CatalogItem, ErrorCode, McpServerConfig,
-    SnapshotEntry, SnapshotManifest, SNAPSHOT_MANIFEST_VERSION,
+    AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory,
+    ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest, SNAPSHOT_MANIFEST_VERSION,
 };
 use chrono::Utc;
 use std::collections::HashSet;
@@ -20,11 +20,20 @@ pub struct AntigravityAdapter {
     config_root: PathBuf,
     snapshot_dir: PathBuf,
     verify_checksums_on_restore: bool,
+    scope: ProjectionScope,
     target_files: Vec<String>,
 }
 
 impl AntigravityAdapter {
     pub fn new(config_root: PathBuf, adapter_config: &AdapterConfig) -> Self {
+        Self::new_with_scope(config_root, adapter_config, ProjectionScope::Workspace)
+    }
+
+    pub fn new_with_scope(
+        config_root: PathBuf,
+        adapter_config: &AdapterConfig,
+        scope: ProjectionScope,
+    ) -> Self {
         let configured_snapshot = PathBuf::from(&adapter_config.snapshot_dir);
         let snapshot_dir = if configured_snapshot.is_absolute() {
             configured_snapshot
@@ -35,11 +44,16 @@ impl AntigravityAdapter {
             config_root,
             snapshot_dir,
             verify_checksums_on_restore: adapter_config.verify_checksums_on_restore,
+            scope,
             target_files: DEFAULT_TARGET_FILES
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
         }
+    }
+
+    pub fn scope(&self) -> ProjectionScope {
+        self.scope
     }
 
     pub fn with_target_files(mut self, target_files: Vec<String>) -> Self {
@@ -72,12 +86,9 @@ impl AntigravityAdapter {
 }
 
 impl AdapterProjectionPort for AntigravityAdapter {
-    fn sync(
-        &self,
-        pinned: &[CatalogItem],
-        meta_server: &McpServerConfig,
-    ) -> Result<SnapshotManifest, AgyLazyError> {
+    fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError> {
         self.validate_target_files()?;
+        plan.inventory.validate()?;
 
         fs::create_dir_all(&self.snapshot_dir).map_err(|err| {
             AgyLazyError::new(
@@ -94,7 +105,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         for (idx, rel_path) in self.target_files.iter().enumerate() {
             let target_path = resolve_contained_path(&self.config_root, rel_path)?;
-            let projected_bytes = render_projected_file(rel_path, pinned, meta_server)?;
+            let projected_bytes =
+                render_projected_file(rel_path, &plan.pinned_items, &plan.meta_server)?;
             projections.push((target_path.clone(), projected_bytes));
 
             if target_path.exists() {
@@ -156,6 +168,10 @@ impl AdapterProjectionPort for AntigravityAdapter {
             "agy-lazy sync projection complete"
         );
         Ok(manifest)
+    }
+
+    fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError> {
+        Ok(None)
     }
 
     fn restore(&self) -> Result<SnapshotManifest, AgyLazyError> {
@@ -262,11 +278,31 @@ impl AdapterProjectionPort for AntigravityAdapter {
 mod tests {
     use super::*;
     use agy_lazy_contracts::{
-        AdapterMode, McpToolDescriptor, McpTransportKind, PinTier, SkillDescriptor,
+        AdapterMode, CatalogItem, McpServerConfig, McpToolDescriptor, McpTransportKind, PinTier,
+        SkillDescriptor, INVENTORY_SCHEMA_VERSION,
     };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use tempfile::TempDir;
+
+    fn make_plan(pinned_items: Vec<CatalogItem>, meta_server: McpServerConfig) -> ProjectionPlan {
+        ProjectionPlan {
+            scope: ProjectionScope::Workspace,
+            pinned_items,
+            pinned_servers: Vec::new(),
+            disable_plugins: Vec::new(),
+            meta_server,
+            inventory: ManagedInventory {
+                schema_version: INVENTORY_SCHEMA_VERSION,
+                created_at: Utc::now(),
+                scope: ProjectionScope::Workspace,
+                baseline_static_tokens: 0,
+                servers: Vec::new(),
+                skills: Vec::new(),
+                disabled_plugins: Vec::new(),
+            },
+        }
+    }
 
     fn meta_server() -> McpServerConfig {
         McpServerConfig {
@@ -338,9 +374,8 @@ mod tests {
         // plugins.json intentionally absent -> original_exists: false
 
         let adapter = make_adapter(&config_root, &snapshot_dir);
-        let manifest = adapter
-            .sync(&sample_pinned_items(), &meta_server())
-            .expect("sync ok");
+        let plan = make_plan(sample_pinned_items(), meta_server());
+        let manifest = adapter.sync(&plan).expect("sync ok");
 
         assert_eq!(manifest.version, SNAPSHOT_MANIFEST_VERSION);
         assert_eq!(manifest.entries.len(), 3);
@@ -391,7 +426,9 @@ mod tests {
         fs::write(config_root.join("skills.json"), b"{\"orig\":\"skills\"}\n").unwrap();
 
         let adapter = make_adapter(&config_root, &snapshot_dir);
-        let manifest = adapter.sync(&[], &meta_server()).expect("sync ok");
+        let manifest = adapter
+            .sync(&make_plan(vec![], meta_server()))
+            .expect("sync ok");
 
         let projected_mcp = fs::read(config_root.join("mcp_config.json")).unwrap();
         let projected_skills = fs::read(config_root.join("skills.json")).unwrap();
