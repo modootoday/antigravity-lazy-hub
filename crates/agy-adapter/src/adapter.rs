@@ -3,16 +3,27 @@ use crate::integrity::{
     validate_manifest_strict, validate_safe_relative_path,
 };
 use crate::projection::{render_projected_file, validate_disable_plugins};
+use crate::protection::{evaluate_protection, extract_source_plugin};
+use crate::vault::{
+    apply_vault_restore, prepare_vault_plans, preview_vault_skill_dirs, remove_vaulted_originals,
+    verify_vault_for_restore, write_and_verify_vault,
+};
 use agy_lazy_contracts::{
     AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory,
-    ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest, SyncDryRunReport,
-    SNAPSHOT_MANIFEST_VERSION,
+    McpServerConfig, PinTier, ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest,
+    SyncDryRunReport, SNAPSHOT_MANIFEST_VERSION,
 };
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+/// Estimated static overhead (tokens) introduced by `agy-lazy` meta-tools (`lazy_find`,
+/// `lazy_inspect`, `lazy_call`).
+const META_TOOL_OVERHEAD_TOKENS: u64 = 250;
+/// Estimated static overhead (tokens) for each retained non-meta native MCP server.
+const RETAINED_SERVER_OVERHEAD_TOKENS: u64 = 200;
 
 pub const SNAPSHOT_MANIFEST_FILENAME: &str = "snapshot.json";
 pub const INVENTORY_FILENAME: &str = "inventory.json";
@@ -108,11 +119,60 @@ fn validate_inventory_strict(inventory: &ManagedInventory) -> Result<(), AgyLazy
     Ok(())
 }
 
+fn build_effective_keep_servers(
+    meta_server_name: &str,
+    pinned_servers: &[McpServerConfig],
+    inventory_servers: &[McpServerConfig],
+    keep_server_names: &BTreeSet<String>,
+) -> Vec<McpServerConfig> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for server in pinned_servers {
+        if server.name == meta_server_name {
+            continue;
+        }
+        if seen.insert(server.name.clone()) {
+            out.push(server.clone());
+        }
+    }
+    for server in inventory_servers {
+        if server.name == meta_server_name {
+            continue;
+        }
+        if keep_server_names.contains(&server.name) && seen.insert(server.name.clone()) {
+            out.push(server.clone());
+        }
+    }
+    out
+}
+
 impl AdapterProjectionPort for AntigravityAdapter {
     fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError> {
         self.validate_target_files()?;
         validate_disable_plugins(&plan.disable_plugins)?;
         validate_inventory_strict(&plan.inventory)?;
+
+        let protection = evaluate_protection(plan);
+        let effective_keep_servers = build_effective_keep_servers(
+            &plan.meta_server.name,
+            &plan.pinned_servers,
+            &plan.inventory.servers,
+            &protection.keep_server_names,
+        );
+
+        let (vault_plans, vault_warnings) =
+            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
+                prepare_vault_plans(
+                    &self.config_root,
+                    &self.snapshot_dir,
+                    &plan.vault_skill_dirs,
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        for warning in vault_warnings {
+            eprintln!("agy-lazy: warning: {warning}");
+        }
 
         fs::create_dir_all(&self.snapshot_dir).map_err(|err| {
             AgyLazyError::new(
@@ -143,7 +203,13 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 None
             };
 
-            let projected_bytes = render_projected_file(rel_path, plan, existing_bytes.as_deref())?;
+            let projected_bytes = render_projected_file(
+                rel_path,
+                plan,
+                existing_bytes.as_deref(),
+                &effective_keep_servers,
+                &protection.disable_plugins,
+            )?;
             projections.push((target_path, projected_bytes));
 
             if let Some(original_bytes) = existing_bytes {
@@ -168,11 +234,26 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
+        // Copy and SHA-256 verify all vaulted files BEFORE writing manifests or removing originals.
+        write_and_verify_vault(&vault_plans)?;
+
+        let mut vault_entries = Vec::new();
+        let mut vaulted_skills = Vec::new();
+        for vp in &vault_plans {
+            vault_entries.extend(vp.snapshot_entries.clone());
+            vaulted_skills.push(vp.skill_entry.clone());
+        }
+
+        let mut persisted_inventory = plan.inventory.clone();
+        persisted_inventory.disabled_plugins = protection.disable_plugins.clone();
+        persisted_inventory.vaulted_skills = vaulted_skills;
+        validate_inventory_strict(&persisted_inventory)?;
+
         let manifest = SnapshotManifest {
             version: SNAPSHOT_MANIFEST_VERSION,
             created_at: Utc::now(),
             entries,
-            vault_entries: Vec::new(),
+            vault_entries,
         };
         validate_manifest_strict(&manifest)?;
 
@@ -184,18 +265,22 @@ impl AdapterProjectionPort for AntigravityAdapter {
         })?;
         manifest_bytes.push(b'\n');
 
-        let mut inventory_bytes = serde_json::to_vec_pretty(&plan.inventory).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to serialize managed inventory: {err}"),
-            )
-        })?;
+        let mut inventory_bytes =
+            serde_json::to_vec_pretty(&persisted_inventory).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to serialize managed inventory: {err}"),
+                )
+            })?;
         inventory_bytes.push(b'\n');
 
         let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
         let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
         atomic_write_bytes(&manifest_path, &manifest_bytes)?;
         atomic_write_bytes(&inventory_path, &inventory_bytes)?;
+
+        // Remove originals only AFTER vault copies and manifests are committed.
+        remove_vaulted_originals(&vault_plans)?;
 
         for (target_path, projected_bytes) in projections {
             atomic_write_bytes(&target_path, &projected_bytes)?;
@@ -205,31 +290,97 @@ impl AdapterProjectionPort for AntigravityAdapter {
             snapshot = %manifest_path.display(),
             inventory = %inventory_path.display(),
             count = manifest.entries.len(),
+            vaulted = manifest.vault_entries.len(),
             "agy-lazy sync projection complete"
         );
         Ok(manifest)
     }
 
     fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError> {
+        let protection = evaluate_protection(plan);
+        let mut warnings = Vec::new();
+
+        let would_vault_skills =
+            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
+                let (valid, vault_warnings) =
+                    preview_vault_skill_dirs(&self.config_root, &plan.vault_skill_dirs)?;
+                warnings.extend(vault_warnings);
+                valid
+            } else {
+                Vec::new()
+            };
+
+        if self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME).exists() {
+            warnings.push(
+                "existing snapshot.json detected; running sync will overwrite the current snapshot"
+                    .to_string(),
+            );
+        }
+
+        let mut proxy_set = BTreeSet::new();
+        for server in &plan.inventory.servers {
+            if !protection.keep_server_names.contains(&server.name) {
+                proxy_set.insert(server.name.clone());
+            }
+        }
+        let would_proxy_servers: Vec<String> = proxy_set.into_iter().collect();
+
+        let protected_plugin_names: BTreeSet<&str> = protection
+            .protected_plugins
+            .iter()
+            .map(|r| r.plugin_name.as_str())
+            .collect();
+
+        let mut pinned_skill_ids = BTreeSet::new();
+        let mut pinned_tokens = 0u64;
+        for item in &plan.pinned_items {
+            if item.tier == PinTier::Pinned {
+                pinned_tokens = pinned_tokens.saturating_add(item.estimated_tokens);
+                pinned_skill_ids.insert(item.id.as_str());
+            }
+        }
+
+        let mut protected_skill_tokens = 0u64;
+        for skill in &plan.inventory.skills {
+            if pinned_skill_ids.contains(skill.id.as_str()) {
+                continue;
+            }
+            if let Some(plugin_name) = extract_source_plugin(&skill.source) {
+                if protected_plugin_names.contains(plugin_name) {
+                    protected_skill_tokens =
+                        protected_skill_tokens.saturating_add(skill.estimated_tokens);
+                }
+            }
+        }
+
+        let retained_non_meta_servers = protection
+            .keep_server_names
+            .iter()
+            .filter(|name| name.as_str() != plan.meta_server.name.as_str())
+            .count() as u64;
+        let retained_server_tokens =
+            retained_non_meta_servers.saturating_mul(RETAINED_SERVER_OVERHEAD_TOKENS);
+
         let before = plan.inventory.baseline_static_tokens;
+        let after = META_TOOL_OVERHEAD_TOKENS
+            .saturating_add(pinned_tokens)
+            .saturating_add(protected_skill_tokens)
+            .saturating_add(retained_server_tokens);
+        let saved = i64::try_from(before)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(after).unwrap_or(i64::MAX));
+
         Ok(SyncDryRunReport {
             scope: plan.scope,
-            would_disable_plugins: plan.disable_plugins.clone(),
-            protected_plugins: plan.protected_plugins.clone(),
-            would_proxy_servers: plan
-                .inventory
-                .servers
-                .iter()
-                .map(|server| server.name.clone())
-                .collect(),
-            whitelisted_servers: plan.whitelisted_servers.clone(),
-            would_vault_skills: plan.vault_skill_dirs.clone(),
+            would_disable_plugins: protection.disable_plugins,
+            protected_plugins: protection.protected_plugins,
+            would_proxy_servers,
+            whitelisted_servers: protection.whitelisted_servers,
+            would_vault_skills,
             estimated_tokens_before: before,
-            estimated_tokens_after: 0,
-            estimated_tokens_saved: i64::try_from(before).unwrap_or(i64::MAX),
-            warnings: vec![
-                "dry_run_sync stub: Wave 2 protection and vaulting estimation pending".to_string(),
-            ],
+            estimated_tokens_after: after,
+            estimated_tokens_saved: saved,
+            warnings,
         })
     }
 
@@ -280,7 +431,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
             })?;
         validate_manifest_strict(&manifest)?;
 
-        // Phase 1: load and verify EVERY backup BEFORE touching any target file (fail-closed).
+        // Phase 1: load and verify EVERY backup AND EVERY vaulted file BEFORE touching any
+        // target file (fail-closed, zero partial restore).
         let mut restore_plan: Vec<(PathBuf, Option<Vec<u8>>)> =
             Vec::with_capacity(manifest.entries.len());
 
@@ -330,7 +482,15 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
-        // Phase 2: apply all verified restores and clean up files that did not exist before sync.
+        let vault_restore_plan = verify_vault_for_restore(
+            &self.config_root,
+            &self.snapshot_dir,
+            &manifest.vault_entries,
+            self.verify_checksums_on_restore,
+        )?;
+
+        // Phase 2: apply all verified restores, clean up projected files that did not exist
+        // before sync, and restore vaulted skill directories.
         for (target_path, maybe_bytes) in restore_plan {
             match maybe_bytes {
                 Some(bytes) => atomic_write_bytes(&target_path, &bytes)?,
@@ -350,6 +510,12 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
+        apply_vault_restore(
+            &self.snapshot_dir,
+            &vault_restore_plan,
+            self.verify_checksums_on_restore,
+        )?;
+
         let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
         if let Err(err) = fs::remove_file(&inventory_path) {
             if err.kind() != ErrorKind::NotFound {
@@ -366,6 +532,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
         tracing::debug!(
             snapshot = %manifest_path.display(),
             count = manifest.entries.len(),
+            vaulted = manifest.vault_entries.len(),
             "agy-lazy restore complete"
         );
         Ok(manifest)
@@ -935,5 +1102,423 @@ mod tests {
         let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Workspace);
         let err = adapter.restore().expect_err("ADS path must fail");
         assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+    }
+
+    #[test]
+    fn evaluate_protection_covers_all_reasons_and_keeps_disjoint_disable_list() {
+        use agy_lazy_contracts::{PluginCapabilitySummary, ProtectionReason};
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.servers = vec![
+            McpServerConfig {
+                name: "stitch-oauth".to_string(),
+                transport: McpTransportKind::StreamableHttp {
+                    url: "https://stitch.googleapis.com/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                },
+                source: "global:plugin:stitch".to_string(),
+            },
+            McpServerConfig {
+                name: "official-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "off".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:official-one".to_string(),
+            },
+            McpServerConfig {
+                name: "allowlisted-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "keep".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:noisy".to_string(),
+            },
+            McpServerConfig {
+                name: "noisy-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "proxy".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:noisy".to_string(),
+            },
+        ];
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![
+                "agy-lazy".to_string(),
+                "with-hooks".to_string(),
+                "with-rules".to_string(),
+                "with-agents".to_string(),
+                "with-sidecars".to_string(),
+                "with-themes".to_string(),
+                "official-one".to_string(),
+                "stitch".to_string(),
+                "explicit-plugin".to_string(),
+                "noisy".to_string(),
+                "noisy".to_string(),
+            ],
+            meta_server(),
+            inv,
+        );
+        plan.protection = AdapterProtectionConfig {
+            protect_hooks_rules_agents: true,
+            whitelist_official_marketplace: true,
+            vault_direct_skills: true,
+            protected_plugins: vec!["explicit-plugin".to_string()],
+            protected_servers: vec!["allowlisted-srv".to_string()],
+        };
+        plan.plugin_capabilities = vec![
+            PluginCapabilitySummary {
+                plugin_name: "with-hooks".to_string(),
+                has_hooks: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "with-rules".to_string(),
+                has_rules: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "with-agents".to_string(),
+                has_agents: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "with-sidecars".to_string(),
+                has_sidecars: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "with-themes".to_string(),
+                has_themes: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "official-one".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "stitch".to_string(),
+                marketplace: Some("antigravity-plugins-partners".to_string()),
+                oauth_managed_servers: vec!["stitch-oauth".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let eval = evaluate_protection(&plan);
+        assert_eq!(eval.disable_plugins, vec!["noisy"]);
+
+        let reasons_for = |name: &str| -> Vec<ProtectionReason> {
+            eval.protected_plugins
+                .iter()
+                .find(|r| r.plugin_name == name)
+                .expect("protected plugin present")
+                .reasons
+                .clone()
+        };
+        assert_eq!(reasons_for("agy-lazy"), vec![ProtectionReason::SelfPlugin]);
+        assert_eq!(reasons_for("with-hooks"), vec![ProtectionReason::HasHooks]);
+        assert_eq!(reasons_for("with-rules"), vec![ProtectionReason::HasRules]);
+        assert_eq!(
+            reasons_for("with-agents"),
+            vec![ProtectionReason::HasAgents]
+        );
+        assert_eq!(
+            reasons_for("with-sidecars"),
+            vec![ProtectionReason::HasSidecars]
+        );
+        assert_eq!(
+            reasons_for("with-themes"),
+            vec![ProtectionReason::HasThemes]
+        );
+        assert_eq!(
+            reasons_for("official-one"),
+            vec![ProtectionReason::OfficialMarketplace]
+        );
+        assert_eq!(
+            reasons_for("stitch"),
+            vec![
+                ProtectionReason::OfficialMarketplace,
+                ProtectionReason::OAuthManagedMcp
+            ]
+        );
+        assert_eq!(
+            reasons_for("explicit-plugin"),
+            vec![ProtectionReason::ExplicitPluginAllowlist]
+        );
+
+        assert!(eval.keep_server_names.contains("agy-lazy"));
+        assert!(eval.keep_server_names.contains("stitch-oauth"));
+        assert!(eval.keep_server_names.contains("official-srv"));
+        assert!(eval.keep_server_names.contains("allowlisted-srv"));
+        assert!(!eval.keep_server_names.contains("noisy-srv"));
+    }
+
+    #[test]
+    fn sync_keeps_whitelisted_servers_natively_and_protects_plugins_in_config_json() {
+        use agy_lazy_contracts::PluginCapabilitySummary;
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(&config_root).unwrap();
+        fs::write(
+            config_root.join("config.json"),
+            br#"{ "plugins": { "guard": { "enabled": true }, "noisy": { "enabled": true } } }"#,
+        )
+        .unwrap();
+
+        let oauth_srv = McpServerConfig {
+            name: "stitch".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "https://stitch.googleapis.com/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "global:plugin:stitch-plugin".to_string(),
+        };
+        let noisy_srv = McpServerConfig {
+            name: "noisy-mcp".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "npx".to_string(),
+                args: vec!["noisy".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:noisy".to_string(),
+        };
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.servers = vec![oauth_srv.clone(), noisy_srv];
+        inv.baseline_static_tokens = 3000;
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["guard".to_string(), "noisy".to_string()],
+            meta_server(),
+            inv,
+        );
+        plan.plugin_capabilities = vec![
+            PluginCapabilitySummary {
+                plugin_name: "guard".to_string(),
+                has_hooks: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "stitch-plugin".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                oauth_managed_servers: vec!["stitch".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        adapter.sync(&plan).expect("sync ok");
+
+        let mcp: Value =
+            serde_json::from_slice(&fs::read(config_root.join("mcp_config.json")).unwrap())
+                .unwrap();
+        let servers = mcp["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("agy-lazy"));
+        assert!(servers.contains_key("stitch"));
+        assert!(!servers.contains_key("noisy-mcp"));
+
+        let cfg: Value =
+            serde_json::from_slice(&fs::read(config_root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(cfg["plugins"]["guard"]["enabled"], true);
+        assert_eq!(cfg["plugins"]["noisy"]["enabled"], false);
+    }
+
+    #[test]
+    fn vault_round_trip_restores_byte_for_byte_and_tampered_vault_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let skill_dir = config_root.join("skills").join("heavy-skill");
+        let refs_dir = skill_dir.join("references");
+        fs::create_dir_all(&refs_dir).unwrap();
+
+        let skill_md_bytes =
+            b"---\r\nname: heavy-skill\r\ndescription: \"Big runbook\"\r\n---\r\n# Body\r\n";
+        let ref_bytes = b"reference data \x00\x01\x02 binary ok\n";
+        fs::write(skill_dir.join("SKILL.md"), skill_md_bytes).unwrap();
+        fs::write(refs_dir.join("notes.md"), ref_bytes).unwrap();
+        fs::write(config_root.join("mcp_config.json"), b"{\"orig\":true}\n").unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.vault_skill_dirs = vec!["heavy-skill".to_string(), "missing-skill".to_string()];
+
+        let manifest = adapter.sync(&plan).expect("sync with vault ok");
+        assert_eq!(manifest.vault_entries.len(), 2);
+        assert!(!skill_dir.exists());
+        assert!(snapshot_dir
+            .join("vault/skills/heavy-skill/SKILL.md")
+            .exists());
+        assert!(snapshot_dir
+            .join("vault/skills/heavy-skill/references/notes.md")
+            .exists());
+
+        let loaded = adapter.load_inventory().unwrap().unwrap();
+        assert_eq!(loaded.vaulted_skills.len(), 1);
+        assert_eq!(loaded.vaulted_skills[0].dir_name, "heavy-skill");
+        assert_eq!(loaded.vaulted_skills[0].name, "heavy-skill");
+        assert_eq!(loaded.vaulted_skills[0].description, "Big runbook");
+        assert_eq!(loaded.vaulted_skills[0].file_count, 2);
+
+        // Tamper with vaulted reference file -> restore must fail closed with zero partial restore.
+        let tampered_vault_file = snapshot_dir.join("vault/skills/heavy-skill/references/notes.md");
+        fs::write(&tampered_vault_file, b"CORRUPTED").unwrap();
+        let projected_mcp = fs::read(config_root.join("mcp_config.json")).unwrap();
+
+        let err = adapter.restore().expect_err("tampered vault must fail");
+        assert_eq!(err.code, ErrorCode::AdapterChecksumMismatch);
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            projected_mcp
+        );
+        assert!(!skill_dir.exists());
+        assert!(snapshot_dir.join(INVENTORY_FILENAME).exists());
+
+        // Fix vault file and verify byte-for-byte restore + vault cleanup.
+        fs::write(&tampered_vault_file, ref_bytes).unwrap();
+        adapter.restore().expect("restore ok after un-tamper");
+        assert_eq!(
+            fs::read(skill_dir.join("SKILL.md")).unwrap(),
+            skill_md_bytes
+        );
+        assert_eq!(fs::read(refs_dir.join("notes.md")).unwrap(), ref_bytes);
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            b"{\"orig\":true}\n"
+        );
+        assert!(!snapshot_dir.join("vault").exists());
+        assert!(!snapshot_dir.join(INVENTORY_FILENAME).exists());
+    }
+
+    #[test]
+    fn vault_rejects_path_traversal_dir_names() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(&config_root).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        for bad in ["..", ".", "a/b", "a\\b", "c:ads", "bad\0name", ""] {
+            let mut plan = make_plan(
+                ProjectionScope::Global,
+                vec![],
+                vec![],
+                vec![],
+                meta_server(),
+                empty_inventory(ProjectionScope::Global),
+            );
+            plan.vault_skill_dirs = vec![bad.to_string()];
+
+            let err_sync = adapter
+                .sync(&plan)
+                .expect_err(&format!("sync must reject '{bad}'"));
+            assert_eq!(err_sync.code, ErrorCode::AdapterSnapshotInvalid);
+
+            let err_dry = adapter
+                .dry_run_sync(&plan)
+                .expect_err(&format!("dry_run_sync must reject '{bad}'"));
+            assert_eq!(err_dry.code, ErrorCode::AdapterSnapshotInvalid);
+        }
+        assert!(!snapshot_dir.exists());
+    }
+
+    #[test]
+    fn dry_run_sync_is_zero_mutation_and_computes_accurate_preview() {
+        use agy_lazy_contracts::PluginCapabilitySummary;
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let skill_dir = config_root.join("skills").join("loose-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: loose-skill\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.baseline_static_tokens = 5000;
+        inv.servers = vec![
+            McpServerConfig {
+                name: "oauth-srv".to_string(),
+                transport: McpTransportKind::StreamableHttp {
+                    url: "https://stitch.googleapis.com/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                },
+                source: "global:plugin:stitch".to_string(),
+            },
+            McpServerConfig {
+                name: "heavy-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "npx".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:heavy".to_string(),
+            },
+        ];
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![CatalogItem::from_skill(
+                sample_skill("skill:pin", "pin", "global"),
+                PinTier::Pinned,
+            )],
+            vec![],
+            vec![
+                "agy-lazy".to_string(),
+                "stitch".to_string(),
+                "heavy".to_string(),
+            ],
+            meta_server(),
+            inv,
+        );
+        plan.plugin_capabilities = vec![PluginCapabilitySummary {
+            plugin_name: "stitch".to_string(),
+            marketplace: Some("antigravity-plugins-official".to_string()),
+            oauth_managed_servers: vec!["oauth-srv".to_string()],
+            ..Default::default()
+        }];
+        plan.vault_skill_dirs = vec!["loose-skill".to_string(), "absent".to_string()];
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let report = adapter.dry_run_sync(&plan).expect("dry_run_sync ok");
+
+        assert_eq!(report.would_disable_plugins, vec!["heavy"]);
+        assert_eq!(report.would_proxy_servers, vec!["heavy-srv"]);
+        assert_eq!(report.would_vault_skills, vec!["loose-skill"]);
+        assert_eq!(report.estimated_tokens_before, 5000);
+        // 250 (meta) + 100 (pinned skill) + 200 (1 retained non-meta server) = 550
+        assert_eq!(report.estimated_tokens_after, 550);
+        assert_eq!(report.estimated_tokens_saved, 4450);
+        assert!(!report.warnings.is_empty());
+
+        // Zero mutation assertions:
+        assert!(!snapshot_dir.exists());
+        assert!(!config_root.join("mcp_config.json").exists());
+        assert!(!config_root.join("config.json").exists());
+        assert!(skill_dir.join("SKILL.md").exists());
     }
 }

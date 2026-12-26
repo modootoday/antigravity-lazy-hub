@@ -1,7 +1,8 @@
 use crate::cache::{current_unix_sec, CacheLookup, SchemaCache};
+use crate::capabilities::is_plugin_manifest_disabled;
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
-    parse_mcp_config, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
+    parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
 };
 use agy_lazy_contracts::{
     AgyLazyError, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ManagedInventory,
@@ -112,8 +113,9 @@ impl AntigravityDiscovery {
                         config_path.display()
                     ))
                 })?;
-                let servers = parse_mcp_config(&raw, "extra")?;
-                for server in servers {
+                let parsed = parse_mcp_config_detailed(&raw, "extra", None)?;
+                for entry in parsed {
+                    let server = entry.config;
                     if is_self_server(&server) {
                         continue;
                     }
@@ -157,7 +159,8 @@ impl AntigravityDiscovery {
             let raw = fs::read_to_string(&mcp_path).map_err(|err| {
                 parse_err(format!("failed to read '{}': {err}", mcp_path.display()))
             })?;
-            for server in parse_mcp_config(&raw, scope_label)? {
+            for entry in parse_mcp_config_detailed(&raw, scope_label, None)? {
+                let server = entry.config;
                 if is_self_server(&server) {
                     continue;
                 }
@@ -211,6 +214,9 @@ impl AntigravityDiscovery {
             if !plugins_filter.allows(plugin_name, None) {
                 continue;
             }
+            if is_plugin_manifest_disabled(&plugin_dir) {
+                continue;
+            }
             let plugin_source = format!("{scope_label}:plugin:{plugin_name}");
 
             let plugin_skills_dir = plugin_dir.join("skills");
@@ -229,18 +235,34 @@ impl AntigravityDiscovery {
 
             let plugin_mcp_path = plugin_dir.join("mcp_config.json");
             if plugin_mcp_path.is_file() {
-                let raw = fs::read_to_string(&plugin_mcp_path).map_err(|err| {
-                    parse_err(format!(
-                        "failed to read '{}': {err}",
-                        plugin_mcp_path.display()
-                    ))
-                })?;
-                for server in parse_mcp_config(&raw, &plugin_source)? {
-                    if is_self_server(&server) {
-                        continue;
+                match fs::read_to_string(&plugin_mcp_path) {
+                    Ok(raw) => {
+                        match parse_mcp_config_detailed(&raw, &plugin_source, Some(&plugin_dir)) {
+                            Ok(entries) => {
+                                for entry in entries {
+                                    let server = entry.config;
+                                    if is_self_server(&server) {
+                                        continue;
+                                    }
+                                    if seen_servers.insert(server.name.clone()) {
+                                        bundle.servers.push(server);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "agy-lazy: warning: skipping malformed plugin MCP config '{}': {}",
+                                    plugin_mcp_path.display(),
+                                    err.message
+                                );
+                            }
+                        }
                     }
-                    if seen_servers.insert(server.name.clone()) {
-                        bundle.servers.push(server);
+                    Err(err) => {
+                        eprintln!(
+                            "agy-lazy: warning: failed to read plugin MCP config '{}': {err}",
+                            plugin_mcp_path.display()
+                        );
                     }
                 }
             }
@@ -351,11 +373,22 @@ fn scan_skill_dir_or_root(
     filter: &ManifestFilter,
 ) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
     if dir.join("SKILL.md").is_file() {
-        let skill = load_skill_from_dir(dir, source, plugin_name)?;
-        if filter.allows(&skill.name, Some(&skill.id)) {
-            return Ok(vec![skill]);
+        match load_skill_from_dir(dir, source, plugin_name) {
+            Ok(skill) => {
+                if filter.allows(&skill.name, Some(&skill.id)) {
+                    return Ok(vec![skill]);
+                }
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                eprintln!(
+                    "agy-lazy: warning: skipping malformed skill '{}': {}",
+                    dir.display(),
+                    err.message
+                );
+                return Ok(Vec::new());
+            }
         }
-        return Ok(Vec::new());
     }
     scan_skills_parent(dir, source, plugin_name, filter)
 }
@@ -371,9 +404,19 @@ fn scan_skills_parent(
         if !subdir.join("SKILL.md").is_file() {
             continue;
         }
-        let skill = load_skill_from_dir(&subdir, source, plugin_name)?;
-        if filter.allows(&skill.name, Some(&skill.id)) {
-            skills.push(skill);
+        match load_skill_from_dir(&subdir, source, plugin_name) {
+            Ok(skill) => {
+                if filter.allows(&skill.name, Some(&skill.id)) {
+                    skills.push(skill);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "agy-lazy: warning: skipping malformed skill '{}': {}",
+                    subdir.display(),
+                    err.message
+                );
+            }
         }
     }
     Ok(skills)
