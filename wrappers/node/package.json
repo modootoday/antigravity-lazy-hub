@@ -1,0 +1,27 @@
+{
+  "name": "@modootoday/agy-lazy",
+  "version": "0.1.0-rc.1",
+  "description": "Thin zero-dependency ESM bootstrapper for the agy-lazy native binary",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/modootoday/antigravity-lazy-hub",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/modootoday/antigravity-lazy-hub.git",
+    "directory": "wrappers/node"
+  },
+  "bin": {
+    "agy-lazy": "./bin/agy-lazy.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agy-lazy": {
+      "command": "agy-lazy",
+      "args": ["serve"]
+    }
+  }
+}
