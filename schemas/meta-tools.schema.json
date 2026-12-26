@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/meta-tools.schema.json",
+  "title": "agy-lazy Unified Meta-Tool Protocol",
+  "description": "Canonical Draft 2020-12 contract for the three unified meta-tools (lazy_find, lazy_inspect, lazy_call) and the standard error envelope.",
+  "type": "object",
+  "$defs": {
+    "itemKind": {
+      "type": "string",
+      "enum": ["skill", "mcp_tool"]
+    },
+    "pinTier": {
+      "type": "string",
+      "enum": ["pinned", "lazy", "excluded"]
+    },
+    "errorEnvelope": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^AGY_LAZY_[A-Z0-9]+_[A-Z0-9_]+$",
+          "description": "Namespaced canonical error code (e.g. AGY_LAZY_ROUTER_NOT_FOUND)."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "lazyFindInput": {
+      "type": "object",
+      "required": ["query"],
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["all", "skill", "mcp_tool"],
+          "default": "all"
+        },
+        "source": {
+          "type": "string",
+          "description": "Optional plugin or MCP server namespace filter."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 5
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque pagination cursor returned by a previous lazy_find response."
+        }
+      }
+    },
+    "lazyFindResultItem": {
+      "type": "object",
+      "required": ["id", "kind", "name", "summary", "tier", "score"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": { "$ref": "#/$defs/itemKind" },
+        "name": { "type": "string" },
+        "source": { "type": "string" },
+        "summary": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "tier": { "$ref": "#/$defs/pinTier" },
+        "score": {
+          "type": "number",
+          "minimum": 0
+        },
+        "estimated_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "lazyFindOutput": {
+      "type": "object",
+      "required": ["items", "total", "truncated"],
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/lazyFindResultItem" }
+        },
+        "total": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "next_cursor": { "type": "string" }
+      }
+    },
+    "lazyInspectInput": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "include_examples": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 32768,
+          "default": 8192
+        }
+      }
+    },
+    "lazyInspectOutput": {
+      "type": "object",
+      "required": ["id", "kind", "name", "description", "truncated"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "$ref": "#/$defs/itemKind" },
+        "name": { "type": "string" },
+        "source": { "type": "string" },
+        "description": { "type": "string" },
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "skill_body": { "type": "string" },
+        "references": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "truncated": { "type": "boolean" },
+        "estimated_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "lazyCallInput": {
+      "type": "object",
+      "required": ["id", "arguments"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000
+        }
+      }
+    },
+    "lazyCallOutput": {
+      "type": "object",
+      "required": ["ok", "id", "kind", "latency_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "id": { "type": "string" },
+        "kind": { "$ref": "#/$defs/itemKind" },
+        "content": {},
+        "error": { "$ref": "#/$defs/errorEnvelope" },
+        "latency_ms": { "type": "integer", "minimum": 0 },
+        "spawned_cold": { "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,144 @@
+# SpecFold configuration for antigravity-lazy-hub (agy-lazy).
+# Run `specfold explain config` for every key.
+[spec]
+schema = 1
+
+# Local tier: git-ignored personal drafts with no canonical effect.
+[local]
+path = ".spec.local"
+
+[owners]
+root = "agy-lazy"
+
+# Bounded-context Rust crates (Phase 2+, activated after Gate 1).
+[[owners.kinds]]
+pattern = "crates/*"
+id = "crate.{1}"
+manifest = false
+
+# Thin wrapper layers (Node.js ESM, Antigravity plugin, shell installers; Phase 2+).
+[[owners.kinds]]
+pattern = "wrappers/*"
+id = "wrapper.{1}"
+manifest = false
+
+# ---------------------------------------------------------------------------
+# Governance & lifecycle (sot:agy-lazy/project-governance)
+# ---------------------------------------------------------------------------
+
+# Decisions and rules become canon only with the human role that approved them (rule S6).
+[types.adr]
+require_when = { active = ["decision_makers"] }
+
+[types.sot]
+require_when = { active = ["owners"] }
+
+[check]
+d1 = "specific"
+count_paths = ["README.md", "SOT_INDEX.md"]
+
+[check.severity]
+X2 = "error"
+
+# Human docs live in .spec/, README.md, GOVERNANCE.md, CONVENTIONS.md, SOT_INDEX.md.
+# AI execution assets live in AGENTS.md, CLAUDE.md, and .agents/.
+[[assets]]
+kind = "instructions"
+path = "AGENTS.md"
+
+[[assets]]
+kind = "instructions"
+path = "CLAUDE.md"
+
+[[assets]]
+kind = "rule"
+path = ".agents/rules"
+
+[[assets]]
+kind = "skill"
+path = ".agents/skills"
+
+[[assets]]
+kind = "agent"
+path = ".agents/agents"
+
+# ---------------------------------------------------------------------------
+# Mechanical Guards (rule U1)
+# ---------------------------------------------------------------------------
+
+[[guards]]
+name = "ai-entry-size"
+about = "AGENTS.md stays within 12 KiB."
+paths = ["AGENTS.md"]
+max_file_bytes = 12288
+
+[[guards]]
+name = "ai-doc-size"
+about = "CLAUDE.md and each rule file stay within 6 KiB."
+paths = ["CLAUDE.md", ".agents/rules/*.md"]
+max_file_bytes = 6144
+
+[[guards]]
+name = "secrets-and-credentials"
+about = "No OAuth tokens, API keys, service account JSONs, or secrets in repository or commits."
+secrets = true
+commit_messages = true
+level = "error"
+
+[[guards]]
+name = "secret-file-patterns"
+about = "Block .env and credential/key files while allowing template .env.example."
+deny_files = [
+  "**/.env",
+  "**/.env.*",
+  "**/auth.json",
+  "**/credentials*.json",
+  "**/client_secret*.json",
+  "**/*token*.json",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+]
+exclude = ["**/.env.example"]
+level = "error"
+
+[[guards]]
+name = "local-tier"
+about = "Nothing under .spec.local/ is committed; it has no canonical effect."
+deny_path_regex = ['^\.spec\.local/']
+level = "error"
+
+[[guards]]
+name = "no-utils-dirs"
+about = "Forbid flat technical-layer directories (utils, helpers, common, misc)."
+deny_path_regex = ['(^|/)(crates/[^/]+/)?src/(utils|helpers|common|misc)(/|$)']
+level = "error"
+
+[[guards]]
+name = "evidence-marks"
+about = "Use only [확인], [추정], [확인필요], or [실험] in canon and AI docs."
+paths = [
+  ".spec/**/*.md",
+  "README.md",
+  "GOVERNANCE.md",
+  "CONVENTIONS.md",
+  "SOT_INDEX.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  ".agents/**/*.md",
+]
+exclude = [".spec/sot/conventions.sot.md"]
+deny_regex = ['\[검증됨\]', '\[검증 ?필요\]', '\[미검증\]', '\[미확인\]']
+level = "error"
+
+# Outside files whose [[id]] citations rule L6 checks.
+[cites]
+paths = [
+  "README.md",
+  "GOVERNANCE.md",
+  "CONVENTIONS.md",
+  "SOT_INDEX.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  ".agents/**/*.md",
+]

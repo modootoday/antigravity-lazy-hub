@@ -1,0 +1,47 @@
+# Source of Truth Index (`SOT_INDEX.md`)
+
+Central registry mapping every canonical specification, ADR, plan, and machine-readable JSON Schema in `antigravity-lazy-hub` (`agy-lazy`).
+
+- **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
+- **ADR count:** <!-- spec:count find type=adr -->4<!-- /spec:count -->
+- **Plan count:** <!-- spec:count find type=plan -->1<!-- /spec:count -->
+
+## 1. Canonical Sources of Truth (`.spec/sot/`)
+
+| Spec ID | Scope / Governed Paths | Owner | Verify |
+| --- | --- | --- | --- |
+| [[sot:agy-lazy/project-governance]] | `spec.toml`, `GOVERNANCE.md`, `.github` | `role:project-owner` | `specfold --no-local check` |
+| [[sot:agy-lazy/agent-governance]] | `AGENTS.md`, `CLAUDE.md`, `.agents` | `role:project-owner` | `specfold check --guards` |
+| [[sot:agy-lazy/documentation-architecture]] | `README.md`, `SOT_INDEX.md`, `.spec` | `role:project-owner` | `specfold --no-local check` |
+| [[sot:agy-lazy/conventions]] | `CONVENTIONS.md` | `role:project-owner` | `specfold check --guards` |
+| [[sot:agy-lazy/versioning-and-release]] | `CHANGELOG.md`, `.github/workflows/release.yml`, `.github/rulesets/release-tags-protected.json` | `role:project-owner` | Release preflight |
+| [[sot:agy-lazy/meta-tool-protocol]] | `schemas/meta-tools.schema.json` | `role:project-owner` | Draft 2020-12 CI check |
+| [[sot:agy-lazy/hybrid-pinning-policy]] | `schemas/config.schema.json`, `schemas/telemetry-report.schema.json` | `role:project-owner` | Draft 2020-12 CI check |
+| [[sot:agy-lazy/agy-adapter-contract]] | Planned: `crates/agy-adapter/`, `crates/discovery/`, `crates/router/`, `wrappers/agy-plugin/` | `role:project-owner` | Phase 3 integration suite |
+
+## 2. Architecture Decision Records (`.spec/adr/`)
+
+| ADR ID | Decision |
+| --- | --- |
+| [[adr:agy-lazy/20261226190928]] | ADR-001: Rust Core + Embedded Lua 5.4 + Thin Wrapper Strategy |
+| [[adr:agy-lazy/20261226190930]] | ADR-002: Unified Meta-Tool Protocol & Hybrid Pinning / Net Token Savings |
+| [[adr:agy-lazy/20261226190932]] | ADR-003: Antigravity Non-Destructive Snapshot Projection Adapter |
+| [[adr:agy-lazy/20261226190934]] | ADR-004: Governance, `git`/`gh`, Runner Switching CI, SemVer/RC/GA & Releases |
+
+## 3. Roadmaps & Plans (`.spec/plan/`)
+
+| Plan ID | Scope |
+| --- | --- |
+| [[plan:agy-lazy/20261226190935]] | Phase 0–4 Roadmap: Spec-First Bootstrap to `v1.0.0` GA |
+
+## 4. Machine-Readable Contracts (`schemas/`)
+
+| Schema Path | Canonical SoT | Purpose |
+| --- | --- | --- |
+| `schemas/meta-tools.schema.json` | [[sot:agy-lazy/meta-tool-protocol]] | `lazy_find`, `lazy_inspect`, `lazy_call` I/O & `AGY_LAZY_*` error envelope |
+| `schemas/config.schema.json` | [[sot:agy-lazy/hybrid-pinning-policy]] | Pinning tiers, Lua sandbox quotas, MCP proxy timeouts, adapter snapshot settings |
+| `schemas/telemetry-report.schema.json` | [[sot:agy-lazy/hybrid-pinning-policy]] | Net savings ratio, break-even turn, inversion flag, pin candidates |
+
+## Maintenance
+
+Use `specfold new`, `specfold mv`, and `specfold fix --write` to update counts and references ([[sot:agy-lazy/documentation-architecture]]).

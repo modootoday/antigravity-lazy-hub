@@ -1,0 +1,65 @@
+---
+id: sot:agy-lazy/versioning-and-release
+title: "Versioning and Release: SemVer 2.0.0, Pre-1.0 Zero-Legacy, RC-to-GA Gates, and GitHub Releases"
+status: draft
+created: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:09:20Z
+owners: [role:project-owner]
+tags: [ai-drafted]
+verify: [manual]
+rel:
+  governs: [CHANGELOG.md, .github/workflows/release.yml, .github/rulesets/release-tags-protected.json]
+---
+
+# Versioning and Release: SemVer 2.0.0, Pre-1.0 Zero-Legacy, RC-to-GA Gates, and GitHub Releases
+
+## Rule
+
+Governing decision: [[adr:agy-lazy/20261226190934]]. Applies Semantic Versioning 2.0.0 (`https://semver.org/spec/v2.0.0.html`) strictly across every release, tag, and artifact.
+
+### 1. Stage-by-Stage Lifecycle Matrix
+
+| Stage | Tag Pattern | GitHub Release Type | Legacy / Compatibility Policy | Allowed Changes |
+| --- | --- | --- | --- | --- |
+| **Pre-1.0 RC** | `v0.x.y-rc.N` | `prerelease: true` (draft first) | **Zero-Legacy mandatory** (SemVer §4: zero shims, zero `deprecated` aliases, zero old config/schema fallbacks, zero dead code; replace/delete in same PR). | Features, contract refinements, breaking changes allowed. |
+| **Pre-1.0 Stable** | `v0.x.y` | Regular pre-1.0 draft release | **Zero-Legacy retained.** Breaking changes permitted on `0.x` -> `0.(x+1)` with mandatory `CHANGELOG.md` entry. | Immutable promotion of the exact commit verified in `v0.x.y-rc.N` (no extra features). |
+| **GA Freeze RC** | `v1.0.0-rc.N` | `prerelease: true` (draft first) | **Public Surface Frozen** (meta-tool schema, config schema, CLI flags, error codes, Lua API). Zero legacy code permitted. | Bug fixes, security patches, docs, packaging fixes only. |
+| **GA & Post-1.0** | `v1.0.0`, `vX.Y.Z` | Regular `latest` draft release | **Strict SemVer 2.0.0 compatibility:** `PATCH` = fixes, `MINOR` = backwards-compatible features (deprecation notices allowed), `MAJOR` = breaking changes + removal of deprecated items. | Post-1.0 `vX.Y.Z-rc.N` required before every `MINOR` or `MAJOR` promotion. |
+
+### 2. Mandatory RC-First & Immutable Promotion
+
+1. Every `v0.x.0`, `v1.0.0`, and post-1.0 `vX.Y.0` release MUST be preceded by at least one `-rc.N` pre-release passing all CI and cross-OS smoke checks.
+2. If any defect is fixed during an RC cycle, increment to `-rc.(N+1)` and re-verify before promoting to the non-RC tag.
+3. Published `v*` tags are immutable: `.github/rulesets/release-tags-protected.json` blocks tag deletion, updates, and non-fast-forward moves. Never reuse or move a released tag; issue a new patch or RC number instead.
+
+### 3. Single Version SSOT & Fail-Closed Preflight
+
+- `Cargo.toml` `[workspace.package].version` is the single version source of truth (Phase 2+).
+- `.github/workflows/release.yml` fails closed when:
+  - `Cargo.toml` is missing (blocks accidental pre-Phase-2 releases).
+  - Tag does not match `^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$`.
+  - Tag version differs from `Cargo.toml`, `wrappers/node/package.json`, or `wrappers/agy-plugin/plugin.json`.
+  - `CHANGELOG.md` lacks a non-empty `## [<version>]` section.
+  - `specfold --no-local check` or `specfold check --guards` reports any error.
+
+### 4. Standard GitHub Releases Artifacts
+
+- Target matrix: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`.
+- Standard release assets: per-target `.tar.gz` / `.zip` archive, unified `SHA256SUMS`, and extracted `CHANGELOG.md` release notes, uploaded as a **Draft GitHub Release** (`--prerelease` for `-rc.*`).
+
+### 5. GA (`v1.0.0`) Gate 3 Checklist
+
+1. All core SoTs and ADRs are `active` with zero lingering `draft` contracts.
+2. Meta-tool, config, telemetry, Lua API, and Antigravity adapter contracts are frozen.
+3. Net token savings evidence (`>= 30%` at 5-turn baseline) committed under `.spec/evidence/`.
+4. Zero legacy shims, `deprecated` markers, or dead code paths remain.
+5. `v1.0.0-rc.N` passes full 6-target release build, `SHA256SUMS` verification, and wrapper install/restore smoke.
+
+## Why
+
+- Enforcing SemVer 2.0.0 with Zero-Legacy pre-1.0 avoids early compatibility bloat while giving users predictable stability guarantees from `v1.0.0` onward.
+
+## Verification
+
+- `.github/workflows/release.yml` enforces tag regex, SSOT version parity, `CHANGELOG.md` section extraction, and SpecFold checks before any build starts.
+- `.github/rulesets/release-tags-protected.json` enforces immutable `refs/tags/v*`.

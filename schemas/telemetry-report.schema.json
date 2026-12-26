@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/telemetry-report.schema.json",
+  "title": "agy-lazy Telemetry Report Schema",
+  "description": "Canonical schema for hybrid lazy-loading token savings, break-even turn, and token-inversion detection reports.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "turns",
+    "baseline_static_tokens",
+    "hybrid_tokens",
+    "net_savings_tokens",
+    "net_savings_ratio",
+    "inversion_detected",
+    "pin_candidates"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "turns": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "baseline_static_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hybrid_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "breakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pinned_tokens_total": { "type": "integer", "minimum": 0 },
+        "meta_tool_tokens_total": { "type": "integer", "minimum": 0 },
+        "search_turn_tokens_total": { "type": "integer", "minimum": 0 },
+        "lazy_loaded_tokens_total": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "net_savings_tokens": {
+      "type": "integer",
+      "description": "baseline_static_tokens - hybrid_tokens; negative values indicate token inversion."
+    },
+    "net_savings_ratio": {
+      "type": "number",
+      "description": "(baseline_static_tokens - hybrid_tokens) / baseline_static_tokens."
+    },
+    "break_even_turn": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "Estimated turn count where hybrid cumulative cost becomes lower than or equal to static loading."
+    },
+    "inversion_detected": {
+      "type": "boolean"
+    },
+    "pin_candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "search_hits", "estimated_tokens", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["skill", "mcp_tool"] },
+          "search_hits": { "type": "integer", "minimum": 1 },
+          "estimated_tokens": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

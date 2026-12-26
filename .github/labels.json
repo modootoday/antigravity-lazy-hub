@@ -1,0 +1,12 @@
+[
+  { "name": "spec", "color": "0e8a16", "description": "SpecFold canonical document changes (.spec/)" },
+  { "name": "governance", "color": "5319e7", "description": "Governance, roles, gates, and repository policy" },
+  { "name": "adr", "color": "1d76db", "description": "Architecture Decision Record" },
+  { "name": "protocol", "color": "0052cc", "description": "Meta-tool protocol, config, or telemetry schema contract" },
+  { "name": "ci", "color": "fbca04", "description": "GitHub Actions workflows, runners, and rulesets" },
+  { "name": "release", "color": "d93f0b", "description": "SemVer release, RC promotion, or GitHub Releases" },
+  { "name": "breaking", "color": "b60205", "description": "Breaking change (allowed pre-1.0 or MAJOR post-1.0)" },
+  { "name": "ai-drafted", "color": "c5def5", "description": "Authored or updated by an AI agent pending human review" },
+  { "name": "two-person-pending", "color": "fef2c0", "description": "Merged under solo-operator mode pending second human review" },
+  { "name": "dependencies", "color": "0366d6", "description": "Dependency or action version updates" }
+]

@@ -1,0 +1,22 @@
+# Local SpecFold draft tier (no canonical effect; guarded by spec.toml local-tier)
+.spec.local/
+
+# Build & runtime outputs (Phase 2+)
+/target/
+node_modules/
+dist/
+
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+auth.json
+credentials*.json
+client_secret*.json
+
+# OS noise
+.DS_Store
+Thumbs.db
