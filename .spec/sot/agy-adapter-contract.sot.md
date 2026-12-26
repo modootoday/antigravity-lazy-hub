@@ -1,12 +1,14 @@
 ---
 id: sot:agy-lazy/agy-adapter-contract
 title: "Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:30Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
+rel:
+  governs: [schemas/snapshot.schema.json]
 ---
 
 # Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn
@@ -30,7 +32,15 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
 - Projected Antigravity configuration exposes only:
   1. The `agy-lazy` unified MCP server (Stdio transport serving `lazy_find`, `lazy_inspect`, `lazy_call`).
   2. Items classified as `pinned` in [[sot:agy-lazy/hybrid-pinning-policy]].
-- **`agy-lazy restore`** verifies snapshot SHA-256 checksums before restoring original `mcp_config.json`, `skills.json`, and `plugins.json` bit-for-bit.
+- **`agy-lazy restore`** verifies snapshot SHA-256 checksums before restoring original `mcp_config.json`, `skills.json`, and `plugins.json` bit-for-bit. If `original_exists` was `false`, `restore` removes the projected file only after verifying the manifest structure.
+- **`snapshot.json` Manifest Contract** (`schemas/snapshot.schema.json`, JSON Schema Draft 2020-12):
+  - `version` (`integer`, `const: 1`): manifest format version.
+  - `created_at` (`string`, RFC 3339 date-time): UTC timestamp when snapshot was captured.
+  - `entries` (`array`): ordered list of backed-up target files, each containing:
+    - `relative_path` (`string`): path relative to the Antigravity config root (e.g., `mcp_config.json`, `skills.json`, `plugins.json`); path traversal (`..`) and absolute paths are forbidden.
+    - `original_exists` (`boolean`): whether the file existed before `sync`.
+    - `sha256` (`string | null`): lowercase 64-character hex SHA-256 digest of the original bytes when `original_exists` is `true`, otherwise `null`.
+    - `backup_file` (`string | null`): relative filename inside `adapter.snapshot_dir` storing the backup bytes when `original_exists` is `true`, otherwise `null`.
 
 ### 3. Schema Caching & Lazy Downstream MCP Spawn
 

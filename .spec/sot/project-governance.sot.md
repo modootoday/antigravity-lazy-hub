@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/project-governance
 title: "Project Governance: Spec-First Gates, Roles, git/gh PR Workflow, and Runners"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:28Z
 owners: [role:project-owner]
 tags: [ai-drafted, two-person-pending]
 verify: [manual]

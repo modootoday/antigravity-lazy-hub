@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/conventions
 title: "Conventions: Naming, Bounded Contexts, SRP, Zero-Legacy, and Module Boundaries"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:29Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]

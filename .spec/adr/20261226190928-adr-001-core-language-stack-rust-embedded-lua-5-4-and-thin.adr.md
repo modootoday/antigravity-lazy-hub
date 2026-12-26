@@ -1,9 +1,9 @@
 ---
 id: adr:agy-lazy/20261226190928
 title: "ADR-001: Core Language Stack (Rust + Embedded Lua 5.4) and Thin Wrapper Strategy"
-status: draft
+status: active
 created: 2026-12-26T19:09:28Z
-updated: 2026-12-26T19:09:28Z
+updated: 2026-12-26T19:38:31Z
 tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---

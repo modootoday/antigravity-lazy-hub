@@ -173,6 +173,23 @@
         }
       }
     },
+    "skillCallContent": {
+      "type": "object",
+      "required": ["instructions", "references", "arguments"],
+      "additionalProperties": false,
+      "properties": {
+        "instructions": { "type": "string" },
+        "references": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "source": { "type": "string" }
+      }
+    },
     "lazyCallOutput": {
       "type": "object",
       "required": ["ok", "id", "kind", "latency_ms"],
@@ -185,7 +202,34 @@
         "error": { "$ref": "#/$defs/errorEnvelope" },
         "latency_ms": { "type": "integer", "minimum": 0 },
         "spawned_cold": { "type": "boolean" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "ok": { "const": false } },
+            "required": ["ok"]
+          },
+          "then": {
+            "required": ["error"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "ok": { "const": true },
+              "kind": { "const": "skill" }
+            },
+            "required": ["ok", "kind"]
+          },
+          "then": {
+            "required": ["content"],
+            "properties": {
+              "content": { "$ref": "#/$defs/skillCallContent" },
+              "spawned_cold": { "const": false }
+            }
+          }
+        }
+      ]
     }
   }
 }

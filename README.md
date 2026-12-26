@@ -2,13 +2,13 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Phase: Phase 1 (Spec-First Gate 1).** Zero production code exists yet (`src/` / `crates/` are gated behind Gate 1 approval of the canonical specs below).
+> **Current Phase: Phase 2 (Gate 1 passed — canonical specs `active`).** Implementation proceeds under bounded-context crates and thin wrappers per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
 
 ## Canonical Documentation Map
 
 - **Sources of Truth (`sot`):** <!-- spec:count find type=sot -->8<!-- /spec:count --> documents (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Architecture Decisions (`adr`):** <!-- spec:count find type=adr -->4<!-- /spec:count --> records (see [SOT_INDEX.md](SOT_INDEX.md))
-- **Roadmaps (`plan`):** <!-- spec:count find type=plan -->1<!-- /spec:count --> active/draft plan ([[plan:agy-lazy/20261226190935]])
+- **Roadmaps (`plan`):** <!-- spec:count find type=plan -->1<!-- /spec:count --> active plan ([[plan:agy-lazy/20261226190935]])
 
 | Entry Document | Canonical Source | Purpose |
 | --- | --- | --- |

@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/hybrid-pinning-policy
 title: "Hybrid Pinning Policy, Lua Sandbox Quotas, and Net Token Savings"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:30Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -45,7 +45,24 @@ Dynamic pinning/filtering rules execute inside a sandboxed Lua 5.4 runtime (`pol
 - Resource quotas (configurable within `schemas/config.schema.json` bounds):
   - `instruction_limit`: default `100000` (max `10000000`)
   - `memory_limit_bytes`: default `4194304` (4 MiB, max 64 MiB)
-- Policy failures fail closed to `lazy` (never silently promote to `pinned` or bypass `excluded`).
+- **Fixed Policy Function Contract:**
+  ```lua
+  classify(item, ctx) -> "pinned" | "lazy" | "excluded"
+  ```
+  - `item` table fields (read-only snapshot per item):
+    - `id` (`string`): unique catalog identifier
+    - `kind` (`"skill" | "mcp_tool"`): catalog item kind
+    - `name` (`string`): display/tool name
+    - `source` (`string`): plugin, workspace, or MCP server namespace
+    - `estimated_tokens` (`integer`): estimated prompt token footprint
+    - `search_hits` (`integer`): observed `lazy_find` hit count
+  - `ctx` table fields (read-only evaluation context):
+    - `pinned_tokens_used` (`integer`): cumulative tokens already assigned to `pinned`
+    - `max_pinned_tokens` (`integer`): configured Tier 0 token budget cap
+    - `promote_after_searches` (`integer`): configured search-hit threshold for promotion suggestions
+    - `baseline_turns` (`integer`): configured evaluation turn window
+  - Return value MUST be strictly one of the strings `"pinned"`, `"lazy"`, or `"excluded"`.
+- **Fail-Closed & Precedence:** Explicit static config `excluded` entries always win before Lua evaluation. On Lua syntax error, runtime error, instruction-limit timeout, memory-limit exhaustion, missing `classify` function, or invalid return type/value, the engine fails closed to `"lazy"` (never silently promoting to `"pinned"` or bypassing `excluded`).
 
 ## Why
 
