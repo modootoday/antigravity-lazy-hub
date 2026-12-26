@@ -35,8 +35,9 @@ fn main() {
     test_sync_restore_and_tamper_fail_closed(&fixture);
     test_live_index_find_call_cache_skip_and_sync_index();
     test_idle_reaper_reaps_without_stalling_serve();
+    test_global_scope_sync_inventory_and_restore();
 
-    eprintln!("PASS: all 6 E2E integration suites succeeded");
+    eprintln!("PASS: all 7 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -989,15 +990,62 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
 
     let proj_skills: Value =
         serde_json::from_slice(&fs::read(fixture.agents_dir.join("skills.json")).unwrap()).unwrap();
-    let skill_ids: Vec<&str> = proj_skills["skills"]
+    let skill_entries = proj_skills["entries"]
+        .as_array()
+        .expect("official skills.json entries array");
+    let included_skills: Vec<&str> = skill_entries
+        .iter()
+        .flat_map(|e| {
+            e["include_only"]
+                .as_array()
+                .expect("include_only array")
+                .iter()
+                .map(|s| s.as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(included_skills, vec!["git-workflow"]);
+
+    let proj_plugins: Value =
+        serde_json::from_slice(&fs::read(fixture.agents_dir.join("plugins.json")).unwrap())
+            .unwrap();
+    assert!(
+        proj_plugins["entries"].is_array(),
+        "official plugins.json must use entries array"
+    );
+
+    // Post-sync `find` and `call` continue to work via persisted ManagedInventory.
+    let post_sync_find = fixture
+        .base_cmd()
+        .args(["find", "deploy_service"])
+        .output()
+        .expect("post-sync find");
+    assert!(post_sync_find.status.success());
+    let post_sync_find_json: Value =
+        serde_json::from_slice(&post_sync_find.stdout).expect("post-sync find JSON");
+    assert!(post_sync_find_json["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(skill_ids, vec!["skill:git-workflow"]);
+        .any(|i| i["id"] == "mcp:mock-ops:deploy_service"));
 
-    // restore -> byte-for-byte identical originals
+    let post_sync_call = fixture
+        .base_cmd()
+        .args([
+            "call",
+            "mcp:mock-ops:deploy_service",
+            "--args",
+            r#"{"target":"billing-api","environment":"staging"}"#,
+        ])
+        .output()
+        .expect("post-sync call");
+    assert!(post_sync_call.status.success());
+    let post_sync_call_json: Value =
+        serde_json::from_slice(&post_sync_call.stdout).expect("post-sync call JSON");
+    assert_eq!(post_sync_call_json["ok"], json!(true));
+
+    // restore -> byte-for-byte identical originals & inventory.json removed
+    let snapshot_dir = fixture.agents_dir.join(".agy-lazy").join("snapshots");
+    assert!(snapshot_dir.join("inventory.json").is_file());
     let restore_out = fixture
         .base_cmd()
         .arg("restore")
@@ -1008,6 +1056,7 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
         "restore failed: stderr={}",
         String::from_utf8_lossy(&restore_out.stderr)
     );
+    assert!(!snapshot_dir.join("inventory.json").exists());
     assert_eq!(
         fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap(),
         fixture.orig_mcp_config
@@ -1027,8 +1076,6 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
     let projected_mcp_bytes = fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap();
     let projected_skills_bytes = fs::read(fixture.agents_dir.join("skills.json")).unwrap();
     let projected_plugins_bytes = fs::read(fixture.agents_dir.join("plugins.json")).unwrap();
-
-    let snapshot_dir = fixture.agents_dir.join(".agy-lazy").join("snapshots");
     let manifest_disk: Value =
         serde_json::from_slice(&fs::read(snapshot_dir.join("snapshot.json")).unwrap()).unwrap();
     let backup_name = manifest_disk["entries"][0]["backup_file"]
@@ -1287,6 +1334,23 @@ fn test_live_index_find_call_cache_skip_and_sync_index() {
         ws2.join(".agy-lazy").join("cache").is_dir(),
         "sync --index must populate schema cache"
     );
+
+    // Post-sync `find` and `call` discover the hidden live-mock tools via ManagedInventory.
+    let post_find = Command::new(AGY_LAZY_BIN)
+        .arg("--workspace")
+        .arg(&ws2)
+        .arg("--config")
+        .arg(&cfg2)
+        .args(["find", "live_echo"])
+        .output()
+        .expect("post-sync find");
+    assert!(post_find.status.success());
+    let post_find_json: Value = serde_json::from_slice(&post_find.stdout).expect("find JSON");
+    assert!(post_find_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "mcp:live-mock:live_echo"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,6 +1484,172 @@ fn test_idle_reaper_reaps_without_stalling_serve() {
     drop(stdin);
     let status = child.wait().expect("wait serve");
     assert!(status.success(), "serve exited with {status}");
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Global scope `sync --scope global --index` -> inventory -> `restore --scope global`
+// ---------------------------------------------------------------------------
+
+fn test_global_scope_sync_inventory_and_restore() {
+    let tmp = tempfile::tempdir().expect("create global test tempdir");
+    let fake_home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let global_root = fake_home.join(".gemini").join("config");
+    let config_dir = workspace.join(".agy-lazy");
+    fs::create_dir_all(global_root.join("plugins").join("unused-pack")).unwrap();
+    fs::create_dir_all(global_root.join("plugins").join("agy-lazy")).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
+    let orig_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "global-mock": {
+                "command": current_exe,
+                "args": [],
+                "env": { MOCK_ENV_FLAG: "1" }
+            },
+            "hub": {
+                "command": "node",
+                "args": ["/plugins/agy-lazy/scripts/agy-lazy-mcp.mjs", "serve"]
+            }
+        }
+    }))
+    .unwrap();
+    let orig_config = serde_json::to_vec_pretty(&json!({
+        "theme": "dark",
+        "plugins": {
+            "agy-lazy": { "enabled": true, "keep": 1 },
+            "unused-pack": { "enabled": true, "opt": "x" }
+        }
+    }))
+    .unwrap();
+    fs::write(global_root.join("mcp_config.json"), &orig_mcp).unwrap();
+    fs::write(global_root.join("config.json"), &orig_config).unwrap();
+
+    let config_path = config_dir.join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+schema_version = 1
+
+[discovery]
+include_workspace = true
+include_global = true
+extra_skill_dirs = []
+extra_mcp_configs = []
+schema_cache_ttl_sec = 3600
+
+[pinning]
+default_tier = "lazy"
+pinned = []
+excluded = []
+max_pinned_tokens = 2000
+max_meta_tool_tokens = 400
+
+[lua_policy]
+enabled = false
+instruction_limit = 100000
+memory_limit_bytes = 4194304
+
+[mcp_proxy]
+idle_timeout_sec = 300
+call_timeout_ms = 10000
+max_concurrent_servers = 4
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[telemetry]
+enabled = true
+baseline_turns = 5
+min_net_savings_ratio = 0.30
+promote_after_searches = 3
+"#,
+    )
+    .unwrap();
+
+    let run_global = |args: &[&str]| {
+        Command::new(AGY_LAZY_BIN)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .output()
+            .expect("run agy-lazy global")
+    };
+
+    // 1. sync --scope global --index
+    let sync_out = run_global(&["sync", "--scope", "global", "--index"]);
+    assert!(
+        sync_out.status.success(),
+        "global sync --index failed: stderr={}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&sync_out.stdout).expect("manifest JSON");
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 4);
+
+    // Verify official projections & non-destructive global config.json merge.
+    let proj_mcp: Value =
+        serde_json::from_slice(&fs::read(global_root.join("mcp_config.json")).unwrap()).unwrap();
+    let mcp_keys: Vec<&String> = proj_mcp["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(mcp_keys, vec!["agy-lazy"]);
+
+    let proj_skills: Value =
+        serde_json::from_slice(&fs::read(global_root.join("skills.json")).unwrap()).unwrap();
+    assert_eq!(proj_skills["entries"], json!([]));
+
+    let proj_cfg: Value =
+        serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
+    assert_eq!(proj_cfg["theme"], json!("dark"));
+    assert_eq!(proj_cfg["plugins"]["agy-lazy"]["enabled"], json!(true));
+    assert_eq!(proj_cfg["plugins"]["agy-lazy"]["keep"], json!(1));
+    assert_eq!(proj_cfg["plugins"]["unused-pack"]["enabled"], json!(false));
+    assert_eq!(proj_cfg["plugins"]["unused-pack"]["opt"], json!("x"));
+
+    // 2. Post-sync find discovers hidden global tool via global ManagedInventory.
+    let found = run_global(&["find", "live_echo"]);
+    assert!(
+        found.status.success(),
+        "global post-sync find failed: stderr={}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let found_json: Value = serde_json::from_slice(&found.stdout).expect("find JSON");
+    assert!(found_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "mcp:global-mock:live_echo"));
+
+    // 3. restore --scope global brings back exact originals and cleans created files & inventory.json.
+    let restore_out = run_global(&["restore", "--scope", "global"]);
+    assert!(
+        restore_out.status.success(),
+        "global restore failed: stderr={}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
+    assert_eq!(
+        fs::read(global_root.join("config.json")).unwrap(),
+        orig_config
+    );
+    assert!(!global_root.join("skills.json").exists());
+    assert!(!global_root.join("plugins.json").exists());
+    assert!(!global_root
+        .join(".agy-lazy")
+        .join("snapshots")
+        .join("inventory.json")
+        .exists());
 }
 
 fn load_schema(filename: &str) -> Value {

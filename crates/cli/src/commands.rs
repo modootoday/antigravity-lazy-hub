@@ -1,5 +1,5 @@
 use crate::runtime::{
-    build_policy_engine, current_unix_sec, is_self_server, load_and_validate_config, AppRuntime,
+    build_policy_engine, is_self_server, load_and_validate_config, AppRuntime,
     DEFAULT_CONFIG_ROOT_REL,
 };
 use agy_lazy_contracts::{
@@ -9,7 +9,7 @@ use agy_lazy_contracts::{
     ProjectionPlan, ProjectionScope, SnapshotManifest, TelemetryReport, TelemetrySinkPort,
     INVENTORY_SCHEMA_VERSION,
 };
-use agy_lazy_discovery::{CacheLookup, SchemaCache};
+use agy_lazy_discovery::{current_unix_sec, CacheLookup, SchemaCache};
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions};
 use agy_lazy_telemetry::{TelemetryCalculator, TelemetryInput};
 use chrono::Utc;

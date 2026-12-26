@@ -881,7 +881,11 @@ fn map_listed_tool(
         id: format!("mcp:{}:{name}", server.name),
         server_name: server.name.clone(),
         name: name.to_string(),
-        source: server.name.clone(),
+        source: if server.source.trim().is_empty() {
+            server.name.clone()
+        } else {
+            server.source.clone()
+        },
         summary,
         description,
         input_schema,
@@ -1595,7 +1599,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].id, "mcp:idx-json:alpha_tool");
         assert_eq!(tools[0].server_name, "idx-json");
-        assert_eq!(tools[0].source, "idx-json");
+        assert_eq!(tools[0].source, "test");
         assert_eq!(tools[1].id, "mcp:idx-json:beta_tool");
         assert_eq!(transport.active_count().await, 0);
 

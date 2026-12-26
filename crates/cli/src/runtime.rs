@@ -4,17 +4,16 @@ use agy_lazy_contracts::{
     LuaPolicyConfig, McpServerConfig, McpTransportKind, McpTransportPort, PinTier, ProjectionScope,
     SkillDescriptor, CONFIG_SCHEMA_VERSION,
 };
-use agy_lazy_discovery::{AntigravityDiscovery, CacheLookup, DiscoveryOptions, SchemaCache};
+use agy_lazy_discovery::{AntigravityDiscovery, DiscoveryOptions};
 use agy_lazy_pinning::{validate_pinning_config, PinningEngine};
 use agy_lazy_policy_lua::{validate_lua_policy_config, LuaPolicyEngine};
 use agy_lazy_registry::CatalogRegistry;
 use agy_lazy_router::{LazyMcpTransport, MetaToolRouter};
 use agy_lazy_telemetry::JsonlTelemetrySink;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CONFIG_CANDIDATES: [&str; 4] = [
     ".agy-lazy/config.toml",
@@ -60,21 +59,17 @@ impl AppRuntime {
         let config_path = loaded.path;
 
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
-        let cache_ttl_sec = discovery_cfg.schema_cache_ttl_sec;
+        let include_global = discovery_cfg.include_global;
         let cache_dir = workspace.join(DEFAULT_CACHE_REL);
         let mut discovery_opts = DiscoveryOptions {
             config: discovery_cfg,
             workspace_start_dir: Some(workspace.clone()),
-            cache_dir: Some(cache_dir.clone()),
+            cache_dir: Some(cache_dir),
             ..DiscoveryOptions::default()
         };
-        if !discovery_opts.config.include_global {
+        if !include_global {
             discovery_opts.global_config_dir = None;
         }
-
-        let discovery = AntigravityDiscovery::new(discovery_opts);
-        let mut bundle = discovery.discover_sync()?;
-        bundle.servers.retain(|server| !is_self_server(server));
 
         let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
         let ws_adapter = AntigravityAdapter::new_with_scope(
@@ -82,9 +77,36 @@ impl AppRuntime {
             &config.adapter,
             ProjectionScope::Workspace,
         );
-        if let Some(inventory) = ws_adapter.load_inventory()? {
-            merge_inventory_into_bundle(&mut bundle, &inventory, &cache_dir, cache_ttl_sec);
-        }
+        let ws_inventory = ws_adapter.load_inventory()?;
+        let global_inventory = if include_global {
+            match default_global_config_dir() {
+                Some(global_root) if global_root.is_dir() => {
+                    let global_adapter = AntigravityAdapter::new_with_scope(
+                        global_root,
+                        &config.adapter,
+                        ProjectionScope::Global,
+                    );
+                    global_adapter.load_inventory()?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let discovery = AntigravityDiscovery::new(discovery_opts);
+        let combined_inventory = match (ws_inventory, global_inventory) {
+            (Some(mut ws), Some(global)) => {
+                ws.servers.extend(global.servers);
+                ws.skills.extend(global.skills);
+                Some(ws)
+            }
+            (Some(ws), None) => Some(ws),
+            (None, Some(global)) => Some(global),
+            (None, None) => None,
+        };
+        let mut bundle = discovery.discover_with_inventory(combined_inventory.as_ref())?;
+        bundle.servers.retain(|server| !is_self_server(server));
 
         let servers = bundle.servers;
         let skills = bundle.skills;
@@ -320,16 +342,12 @@ pub fn default_global_config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".gemini").join("config"))
 }
 
-pub fn current_unix_sec() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Returns `true` when `server` refers to `agy-lazy` itself so `index`, `sync`,
 /// and `serve` never recursively probe or proxy themselves.
 pub fn is_self_server(server: &McpServerConfig) -> bool {
+    if agy_lazy_discovery::is_self_server(server) {
+        return true;
+    }
     let lower_name = server.name.to_ascii_lowercase();
     if lower_name == "agy-lazy" || lower_name == "agy-lazy_hub" {
         return true;
@@ -369,57 +387,14 @@ fn file_basename_lower(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-fn merge_inventory_into_bundle(
-    bundle: &mut agy_lazy_contracts::DiscoveryBundle,
-    inventory: &agy_lazy_contracts::ManagedInventory,
-    cache_dir: &Path,
-    cache_ttl_sec: u64,
-) {
-    let mut seen_servers: BTreeSet<String> =
-        bundle.servers.iter().map(|s| s.name.clone()).collect();
-    let mut seen_skills: BTreeSet<String> = bundle.skills.iter().map(|s| s.id.clone()).collect();
-    let mut seen_tools: BTreeSet<String> = bundle.mcp_tools.iter().map(|t| t.id.clone()).collect();
-
-    let mut added_servers = Vec::new();
-    for server in &inventory.servers {
-        if is_self_server(server) {
-            continue;
-        }
-        if seen_servers.insert(server.name.clone()) {
-            bundle.servers.push(server.clone());
-            added_servers.push(server.clone());
-        }
-    }
-
-    for skill in &inventory.skills {
-        if seen_skills.insert(skill.id.clone()) {
-            bundle.skills.push(skill.clone());
-        }
-    }
-
-    if !added_servers.is_empty() {
-        let cache = SchemaCache::new(cache_dir.to_path_buf(), cache_ttl_sec);
-        let now = current_unix_sec();
-        for server in &added_servers {
-            let cached = match cache.lookup(server, now) {
-                CacheLookup::Hit(tools) | CacheLookup::Stale(tools) => tools,
-                CacheLookup::Miss => continue,
-            };
-            for tool in cached {
-                if seen_tools.insert(tool.id.clone()) {
-                    bundle.mcp_tools.push(tool);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use agy_lazy_contracts::{
-        DiscoveryBundle, ManagedInventory, McpToolDescriptor, INVENTORY_SCHEMA_VERSION,
+        DiscoveryBundle, DiscoveryConfig, ManagedInventory, McpToolDescriptor,
+        INVENTORY_SCHEMA_VERSION,
     };
+    use agy_lazy_discovery::{current_unix_sec, merge_inventory, SchemaCache};
     use chrono::Utc;
     use serde_json::json;
 
@@ -538,11 +513,27 @@ mod tests {
             disabled_plugins: vec![],
         };
 
-        let mut bundle = DiscoveryBundle::default();
-        merge_inventory_into_bundle(&mut bundle, &inventory, &cache_dir, 3600);
-
-        assert_eq!(bundle.servers, vec![hidden_server]);
-        assert_eq!(bundle.skills, vec![hidden_skill]);
+        let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+            config: DiscoveryConfig {
+                include_workspace: false,
+                include_global: false,
+                ..DiscoveryConfig::default()
+            },
+            workspace_start_dir: None,
+            global_config_dir: None,
+            cache_dir: Some(cache_dir),
+            now_unix_sec: None,
+        });
+        let bundle = discovery
+            .discover_with_inventory(Some(&inventory))
+            .expect("discover with inventory");
+        assert_eq!(bundle.servers, vec![hidden_server.clone()]);
+        assert_eq!(bundle.skills, vec![hidden_skill.clone()]);
         assert_eq!(bundle.mcp_tools, vec![cached_tool]);
+
+        let mut direct_bundle = DiscoveryBundle::default();
+        merge_inventory(&mut direct_bundle, &inventory);
+        assert_eq!(direct_bundle.servers, vec![hidden_server]);
+        assert_eq!(direct_bundle.skills, vec![hidden_skill]);
     }
 }
