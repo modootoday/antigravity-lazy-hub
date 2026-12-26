@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 #![deny(warnings, dead_code, unused_imports, deprecated)]
 
-//! Registry crate (scaffolded in Stage B; implemented in Stage C).
+//! Unified skill and MCP tool catalog index and BM25 ranked search engine.
 
-pub const CRATE_NAME: &str = "agy-lazy-registry";
+mod cursor;
+pub mod index;
+mod search;
+pub mod text;
+
+pub use index::CatalogRegistry;
+pub use text::{compact_summary, truncate_utf8_chars};

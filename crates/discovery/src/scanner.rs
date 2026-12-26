@@ -1,0 +1,455 @@
+use crate::cache::{current_unix_sec, CacheLookup, SchemaCache};
+use crate::frontmatter::{parse_err, parse_skill_markdown};
+use crate::manifest::{
+    parse_mcp_config, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
+};
+use agy_lazy_contracts::{
+    AgyLazyError, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, McpServerConfig,
+    McpToolDescriptor, SkillDescriptor, MAX_SUMMARY_CHARS,
+};
+use async_trait::async_trait;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Configuration for `AntigravityDiscovery`.
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    pub config: DiscoveryConfig,
+    pub workspace_start_dir: Option<PathBuf>,
+    pub global_config_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub now_unix_sec: Option<u64>,
+}
+
+impl Default for DiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            config: DiscoveryConfig::default(),
+            workspace_start_dir: None,
+            global_config_dir: default_global_config_dir(),
+            cache_dir: None,
+            now_unix_sec: None,
+        }
+    }
+}
+
+/// Antigravity discovery adapter honoring workspace walk-up, global config, and extra sources.
+#[derive(Debug, Clone)]
+pub struct AntigravityDiscovery {
+    options: DiscoveryOptions,
+}
+
+impl AntigravityDiscovery {
+    pub fn new(options: DiscoveryOptions) -> Self {
+        Self { options }
+    }
+
+    /// Execute discovery synchronously across configured scopes in precedence order:
+    /// workspace walk-up (nearest ancestor first) -> global (`~/.gemini/config/`) -> extras.
+    pub fn discover_sync(&self) -> Result<DiscoveryBundle, AgyLazyError> {
+        let mut bundle = DiscoveryBundle::default();
+        let mut seen_skills: BTreeSet<String> = BTreeSet::new();
+        let mut seen_servers: BTreeSet<String> = BTreeSet::new();
+
+        if self.options.config.include_workspace {
+            if let Some(ref start_dir) = self.options.workspace_start_dir {
+                for agents_dir in find_workspace_agents_dirs(start_dir) {
+                    self.scan_scope(
+                        &agents_dir,
+                        "workspace",
+                        &mut bundle,
+                        &mut seen_skills,
+                        &mut seen_servers,
+                    )?;
+                }
+            }
+        }
+
+        if self.options.config.include_global {
+            if let Some(ref global_dir) = self.options.global_config_dir {
+                if global_dir.is_dir() {
+                    self.scan_scope(
+                        global_dir,
+                        "global",
+                        &mut bundle,
+                        &mut seen_skills,
+                        &mut seen_servers,
+                    )?;
+                }
+            }
+        }
+
+        for dir_str in &self.options.config.extra_skill_dirs {
+            let dir = PathBuf::from(dir_str);
+            if dir.is_dir() {
+                let skills =
+                    scan_skill_dir_or_root(&dir, "extra", None, &ManifestFilter::default())?;
+                for skill in skills {
+                    if seen_skills.insert(skill.id.clone()) {
+                        bundle.skills.push(skill);
+                    }
+                }
+            }
+        }
+
+        for config_path_str in &self.options.config.extra_mcp_configs {
+            let config_path = PathBuf::from(config_path_str);
+            if config_path.is_file() {
+                let raw = fs::read_to_string(&config_path).map_err(|err| {
+                    parse_err(format!(
+                        "failed to read extra MCP config '{}': {err}",
+                        config_path.display()
+                    ))
+                })?;
+                let servers = parse_mcp_config(&raw, "extra")?;
+                for server in servers {
+                    if seen_servers.insert(server.name.clone()) {
+                        bundle.servers.push(server);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref cache_dir) = self.options.cache_dir {
+            let cache =
+                SchemaCache::new(cache_dir.clone(), self.options.config.schema_cache_ttl_sec);
+            let now = self.options.now_unix_sec.unwrap_or_else(current_unix_sec);
+            bundle.mcp_tools = load_cached_mcp_tools(&cache, &bundle.servers, now);
+        }
+
+        Ok(bundle)
+    }
+
+    fn scan_scope(
+        &self,
+        scope_dir: &Path,
+        scope_label: &str,
+        bundle: &mut DiscoveryBundle,
+        seen_skills: &mut BTreeSet<String>,
+        seen_servers: &mut BTreeSet<String>,
+    ) -> Result<(), AgyLazyError> {
+        let skills_filter =
+            read_optional_filter(&scope_dir.join("skills.json"), parse_skills_manifest)?;
+        let plugins_filter =
+            read_optional_filter(&scope_dir.join("plugins.json"), parse_plugins_manifest)?;
+
+        // 1. Direct scope mcp_config.json
+        let mcp_path = scope_dir.join("mcp_config.json");
+        if mcp_path.is_file() {
+            let raw = fs::read_to_string(&mcp_path).map_err(|err| {
+                parse_err(format!("failed to read '{}': {err}", mcp_path.display()))
+            })?;
+            for server in parse_mcp_config(&raw, scope_label)? {
+                if seen_servers.insert(server.name.clone()) {
+                    bundle.servers.push(server);
+                }
+            }
+        }
+
+        // 2. Direct scope skills/
+        let skills_dir = scope_dir.join("skills");
+        if skills_dir.is_dir() {
+            for skill in scan_skills_parent(&skills_dir, scope_label, None, &skills_filter)? {
+                if seen_skills.insert(skill.id.clone()) {
+                    bundle.skills.push(skill);
+                }
+            }
+        }
+
+        // Extra skill paths declared in skills.json
+        for rel_or_abs in &skills_filter.paths {
+            let target = resolve_declared_path(scope_dir, rel_or_abs);
+            if target.is_dir() {
+                for skill in scan_skill_dir_or_root(&target, scope_label, None, &skills_filter)? {
+                    if seen_skills.insert(skill.id.clone()) {
+                        bundle.skills.push(skill);
+                    }
+                }
+            }
+        }
+
+        // 3. Scope plugins/
+        let mut plugin_roots: Vec<PathBuf> = Vec::new();
+        let plugins_dir = scope_dir.join("plugins");
+        if plugins_dir.is_dir() {
+            for entry in sorted_subdirectories(&plugins_dir)? {
+                plugin_roots.push(entry);
+            }
+        }
+        for rel_or_abs in &plugins_filter.paths {
+            let target = resolve_declared_path(scope_dir, rel_or_abs);
+            if target.is_dir() {
+                plugin_roots.push(target);
+            }
+        }
+
+        for plugin_dir in plugin_roots {
+            let Some(plugin_name) = plugin_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !plugins_filter.allows(plugin_name, None) {
+                continue;
+            }
+            let plugin_source = format!("{scope_label}:plugin:{plugin_name}");
+
+            let plugin_skills_dir = plugin_dir.join("skills");
+            if plugin_skills_dir.is_dir() {
+                for skill in scan_skills_parent(
+                    &plugin_skills_dir,
+                    &plugin_source,
+                    Some(plugin_name),
+                    &skills_filter,
+                )? {
+                    if seen_skills.insert(skill.id.clone()) {
+                        bundle.skills.push(skill);
+                    }
+                }
+            }
+
+            let plugin_mcp_path = plugin_dir.join("mcp_config.json");
+            if plugin_mcp_path.is_file() {
+                let raw = fs::read_to_string(&plugin_mcp_path).map_err(|err| {
+                    parse_err(format!(
+                        "failed to read '{}': {err}",
+                        plugin_mcp_path.display()
+                    ))
+                })?;
+                for server in parse_mcp_config(&raw, &plugin_source)? {
+                    if seen_servers.insert(server.name.clone()) {
+                        bundle.servers.push(server);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CatalogDiscoveryPort for AntigravityDiscovery {
+    async fn discover(&self) -> Result<DiscoveryBundle, AgyLazyError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.discover_sync())
+            .await
+            .map_err(|err| parse_err(format!("discovery worker failed: {err}")))?
+    }
+}
+
+/// Deterministic token estimator (`ceil(chars / 4)`) for catalog items.
+pub fn estimate_tokens(text: &str) -> u64 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4) as u64
+    }
+}
+
+fn find_workspace_agents_dirs(start_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut current = Some(start_dir);
+    while let Some(dir) = current {
+        let candidate = dir.join(".agents");
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+        current = dir.parent();
+    }
+    dirs
+}
+
+fn read_optional_filter(
+    path: &Path,
+    parser: fn(&str) -> Result<ManifestFilter, AgyLazyError>,
+) -> Result<ManifestFilter, AgyLazyError> {
+    if !path.is_file() {
+        return Ok(ManifestFilter::default());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| parse_err(format!("failed to read '{}': {err}", path.display())))?;
+    parser(&raw).map_err(|err| parse_err(format!("{}: {}", path.display(), err.message)))
+}
+
+fn scan_skill_dir_or_root(
+    dir: &Path,
+    source: &str,
+    plugin_name: Option<&str>,
+    filter: &ManifestFilter,
+) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
+    if dir.join("SKILL.md").is_file() {
+        let skill = load_skill_from_dir(dir, source, plugin_name)?;
+        if filter.allows(&skill.name, Some(&skill.id)) {
+            return Ok(vec![skill]);
+        }
+        return Ok(Vec::new());
+    }
+    scan_skills_parent(dir, source, plugin_name, filter)
+}
+
+fn scan_skills_parent(
+    parent_dir: &Path,
+    source: &str,
+    plugin_name: Option<&str>,
+    filter: &ManifestFilter,
+) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
+    let mut skills = Vec::new();
+    for subdir in sorted_subdirectories(parent_dir)? {
+        if !subdir.join("SKILL.md").is_file() {
+            continue;
+        }
+        let skill = load_skill_from_dir(&subdir, source, plugin_name)?;
+        if filter.allows(&skill.name, Some(&skill.id)) {
+            skills.push(skill);
+        }
+    }
+    Ok(skills)
+}
+
+fn load_skill_from_dir(
+    skill_dir: &Path,
+    source: &str,
+    plugin_name: Option<&str>,
+) -> Result<SkillDescriptor, AgyLazyError> {
+    let skill_md_path = skill_dir.join("SKILL.md");
+    let raw = fs::read_to_string(&skill_md_path).map_err(|err| {
+        parse_err(format!(
+            "failed to read '{}': {err}",
+            skill_md_path.display()
+        ))
+    })?;
+    let fm = parse_skill_markdown(&raw)
+        .map_err(|err| parse_err(format!("{}: {}", skill_md_path.display(), err.message)))?;
+
+    let fallback_name = skill_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            parse_err(format!(
+                "invalid skill directory name '{}'",
+                skill_dir.display()
+            ))
+        })?;
+    let name = fm.name.unwrap_or_else(|| fallback_name.to_string());
+    let id = match plugin_name {
+        Some(plugin) => format!("skill:{plugin}:{name}"),
+        None => format!("skill:{name}"),
+    };
+
+    let references = list_references(skill_dir)?;
+    let summary = compact_summary(&fm.description, MAX_SUMMARY_CHARS);
+    let estimated_tokens = estimate_tokens(&fm.description) + estimate_tokens(&fm.body);
+
+    Ok(SkillDescriptor {
+        id,
+        name,
+        source: source.to_string(),
+        summary,
+        description: fm.description,
+        body: fm.body,
+        references,
+        tags: fm.tags,
+        estimated_tokens,
+    })
+}
+
+fn list_references(skill_dir: &Path) -> Result<Vec<String>, AgyLazyError> {
+    let refs_dir = skill_dir.join("references");
+    if !refs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    collect_files_recursive(&refs_dir, skill_dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn collect_files_recursive(
+    current: &Path,
+    skill_root: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), AgyLazyError> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| parse_err(format!("failed to read '{}': {err}", current.display())))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            parse_err(format!("failed to iterate '{}': {err}", current.display()))
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, skill_root, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(skill_root) {
+                let normalized = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(normalized);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sorted_subdirectories(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
+    let mut dirs = Vec::new();
+    let entries = fs::read_dir(parent)
+        .map_err(|err| parse_err(format!("failed to read '{}': {err}", parent.display())))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|err| parse_err(format!("failed to iterate '{}': {err}", parent.display())))?;
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn resolve_declared_path(base_dir: &Path, declared: &str) -> PathBuf {
+    let path = PathBuf::from(declared);
+    if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn load_cached_mcp_tools(
+    cache: &SchemaCache,
+    servers: &[McpServerConfig],
+    now_unix_sec: u64,
+) -> Vec<McpToolDescriptor> {
+    let mut tools = Vec::new();
+    for server in servers {
+        match cache.lookup(server, now_unix_sec) {
+            CacheLookup::Hit(cached) | CacheLookup::Stale(cached) => {
+                tools.extend(cached);
+            }
+            CacheLookup::Miss => {}
+        }
+    }
+    tools
+}
+
+fn compact_summary(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        return collapsed;
+    }
+    if max_chars <= 1 {
+        return collapsed.chars().take(max_chars).collect();
+    }
+    let mut out: String = collapsed.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn default_global_config_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".gemini").join("config"))
+}

@@ -8,3 +8,4 @@ description = "Unified skill and MCP tool catalog index and ranked search engine
 
 [dependencies]
 agy-lazy-contracts.workspace = true
+serde_json.workspace = true
