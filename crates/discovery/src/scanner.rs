@@ -4,8 +4,8 @@ use crate::manifest::{
     parse_mcp_config, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
 };
 use agy_lazy_contracts::{
-    AgyLazyError, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, McpServerConfig,
-    McpToolDescriptor, SkillDescriptor, MAX_SUMMARY_CHARS,
+    AgyLazyError, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ManagedInventory,
+    McpServerConfig, McpToolDescriptor, McpTransportKind, SkillDescriptor, MAX_SUMMARY_CHARS,
 };
 use async_trait::async_trait;
 use std::collections::BTreeSet;
@@ -48,6 +48,16 @@ impl AntigravityDiscovery {
     /// Execute discovery synchronously across configured scopes in precedence order:
     /// workspace walk-up (nearest ancestor first) -> global (`~/.gemini/config/`) -> extras.
     pub fn discover_sync(&self) -> Result<DiscoveryBundle, AgyLazyError> {
+        self.discover_with_inventory(None)
+    }
+
+    /// Execute discovery across configured scopes, exclude self-referential `agy-lazy` servers,
+    /// merge any managed downstream servers and skills not already present from `inventory`,
+    /// and then hydrate cached MCP tool descriptors from `SchemaCache`.
+    pub fn discover_with_inventory(
+        &self,
+        inventory: Option<&ManagedInventory>,
+    ) -> Result<DiscoveryBundle, AgyLazyError> {
         let mut bundle = DiscoveryBundle::default();
         let mut seen_skills: BTreeSet<String> = BTreeSet::new();
         let mut seen_servers: BTreeSet<String> = BTreeSet::new();
@@ -104,11 +114,18 @@ impl AntigravityDiscovery {
                 })?;
                 let servers = parse_mcp_config(&raw, "extra")?;
                 for server in servers {
+                    if is_self_server(&server) {
+                        continue;
+                    }
                     if seen_servers.insert(server.name.clone()) {
                         bundle.servers.push(server);
                     }
                 }
             }
+        }
+
+        if let Some(inv) = inventory {
+            merge_inventory(&mut bundle, inv);
         }
 
         if let Some(ref cache_dir) = self.options.cache_dir {
@@ -141,6 +158,9 @@ impl AntigravityDiscovery {
                 parse_err(format!("failed to read '{}': {err}", mcp_path.display()))
             })?;
             for server in parse_mcp_config(&raw, scope_label)? {
+                if is_self_server(&server) {
+                    continue;
+                }
                 if seen_servers.insert(server.name.clone()) {
                     bundle.servers.push(server);
                 }
@@ -216,6 +236,9 @@ impl AntigravityDiscovery {
                     ))
                 })?;
                 for server in parse_mcp_config(&raw, &plugin_source)? {
+                    if is_self_server(&server) {
+                        continue;
+                    }
                     if seen_servers.insert(server.name.clone()) {
                         bundle.servers.push(server);
                     }
@@ -244,6 +267,55 @@ pub fn estimate_tokens(text: &str) -> u64 {
         0
     } else {
         chars.div_ceil(4) as u64
+    }
+}
+
+/// Returns `true` when an MCP server entry points back to `agy-lazy` itself, preventing
+/// recursive discovery and proxying after `sync`.
+pub fn is_self_server(server: &McpServerConfig) -> bool {
+    let name = server.name.trim();
+    if matches!(name, "agy-lazy" | "agy-lazy_hub") {
+        return true;
+    }
+    if name == "hub" {
+        if let McpTransportKind::Stdio { command, args, .. } = &server.transport {
+            if invokes_agy_lazy(command) || args.iter().any(|arg| invokes_agy_lazy(arg)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn invokes_agy_lazy(token: &str) -> bool {
+    let normalized = token.replace('\\', "/").to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    base == "agy-lazy"
+        || base == "agy-lazy.exe"
+        || base == "agy-lazy-mcp.mjs"
+        || normalized.ends_with("/agy-lazy-mcp.mjs")
+}
+
+/// Merges managed downstream servers and skills from `inventory` that are not already present
+/// in `bundle`. Self-referential `agy-lazy` server entries are always skipped.
+pub fn merge_inventory(bundle: &mut DiscoveryBundle, inventory: &ManagedInventory) {
+    let mut seen_servers: BTreeSet<String> =
+        bundle.servers.iter().map(|s| s.name.clone()).collect();
+    let mut seen_skills: BTreeSet<String> = bundle.skills.iter().map(|s| s.id.clone()).collect();
+
+    for server in &inventory.servers {
+        if is_self_server(server) {
+            continue;
+        }
+        if seen_servers.insert(server.name.clone()) {
+            bundle.servers.push(server.clone());
+        }
+    }
+
+    for skill in &inventory.skills {
+        if seen_skills.insert(skill.id.clone()) {
+            bundle.skills.push(skill.clone());
+        }
     }
 }
 

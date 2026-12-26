@@ -1,10 +1,11 @@
 use agy_lazy_contracts::{
-    CatalogDiscoveryPort, DiscoveryConfig, ErrorCode, McpServerConfig, McpToolDescriptor,
-    McpTransportKind,
+    CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ErrorCode, ManagedInventory,
+    McpServerConfig, McpToolDescriptor, McpTransportKind,
 };
 use agy_lazy_discovery::{
-    estimate_tokens, parse_mcp_config, parse_plugins_manifest, parse_skill_markdown,
-    parse_skills_manifest, AntigravityDiscovery, CacheLookup, DiscoveryOptions, SchemaCache,
+    current_unix_sec, estimate_tokens, is_self_server, merge_inventory, parse_mcp_config,
+    parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest, AntigravityDiscovery,
+    CacheLookup, DiscoveryOptions, SchemaCache,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -339,4 +340,221 @@ async fn workspace_walk_up_precedence_filtering_references_and_cache() {
     // Verify cached MCP tool returned without spawning any process
     assert_eq!(bundle.mcp_tools, vec![cached_tool]);
     assert_eq!(estimate_tokens("12345"), 2);
+}
+
+#[test]
+fn excludes_self_servers_across_scopes_and_preserves_unrelated_hub() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    let global_dir = root.join("global");
+    let extra_mcp = root.join("extra-mcp.json");
+
+    write_file(
+        &repo.join(".agents/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "agy-lazy": { "command": "agy-lazy", "args": ["serve"] },
+            "agy-lazy_hub": { "url": "https://self.example/mcp" },
+            "hub": { "command": "node", "args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"] },
+            "real-server": { "command": "npx", "args": ["-y", "real-mcp"] }
+          }
+        }"#,
+    );
+    write_file(
+        &repo.join(".agents/plugins/agy-lazy/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "hub": { "command": "node", "args": ["D:\\tools\\agy-lazy-mcp.mjs", "serve"] }
+          }
+        }"#,
+    );
+    write_file(
+        &global_dir.join("mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "hub": { "command": "C:\\bin\\agy-lazy.exe", "args": ["serve"] },
+            "global-tool": { "url": "https://tool.example/mcp" }
+          }
+        }"#,
+    );
+    write_file(
+        &extra_mcp,
+        r#"{
+          "mcpServers": {
+            "hub": { "command": "node", "args": ["other-unrelated-hub.mjs"] }
+          }
+        }"#,
+    );
+
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: true,
+            include_global: true,
+            extra_skill_dirs: vec![],
+            extra_mcp_configs: vec![extra_mcp.to_string_lossy().into_owned()],
+            schema_cache_ttl_sec: 3600,
+        },
+        workspace_start_dir: Some(repo),
+        global_config_dir: Some(global_dir),
+        cache_dir: None,
+        now_unix_sec: Some(1_000),
+    });
+
+    let bundle = discovery.discover_sync().expect("discover succeeds");
+    let names: Vec<&str> = bundle.servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["real-server", "global-tool", "hub"]);
+    assert_eq!(bundle.servers[2].source, "extra");
+
+    // Sanity-check predicate directly.
+    assert!(is_self_server(&McpServerConfig {
+        name: "hub".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "cargo".to_string(),
+            args: vec![
+                "run".to_string(),
+                "--bin".to_string(),
+                "agy-lazy".to_string()
+            ],
+            env: BTreeMap::new(),
+        },
+        source: "workspace".to_string(),
+    }));
+    assert!(!is_self_server(&bundle.servers[2]));
+    assert!(current_unix_sec() > 0);
+}
+
+#[test]
+fn discover_with_inventory_merges_hidden_skills_servers_and_hydrates_cache() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    let cache_dir = root.join("cache");
+
+    // Post-sync slimmed mcp_config.json only exposes `agy-lazy`.
+    write_file(
+        &repo.join(".agents/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "agy-lazy": { "command": "agy-lazy", "args": ["serve"] }
+          }
+        }"#,
+    );
+    // Live skill present on disk should win over inventory entry with same id.
+    write_file(
+        &repo.join(".agents/skills/pinned-skill/SKILL.md"),
+        "---\nname: pinned-skill\ndescription: Live pinned version\n---\nLive body\n",
+    );
+
+    let hidden_server = McpServerConfig {
+        name: "db".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "mcp-db".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "workspace".to_string(),
+    };
+    let cached_db_tool = McpToolDescriptor {
+        id: "mcp:db:query".to_string(),
+        server_name: "db".to_string(),
+        name: "query".to_string(),
+        source: "workspace".to_string(),
+        summary: "Run SQL query".to_string(),
+        description: "Executes a read-only query.".to_string(),
+        input_schema: json!({ "type": "object" }),
+        tags: vec!["sql".to_string()],
+        estimated_tokens: 30,
+    };
+    SchemaCache::new(cache_dir.clone(), 3600)
+        .store(&hidden_server, std::slice::from_ref(&cached_db_tool), 5_000)
+        .expect("seed cache for hidden server");
+
+    let inventory: ManagedInventory = serde_json::from_value(json!({
+        "schema_version": 1,
+        "created_at": "2026-12-26T21:00:00Z",
+        "scope": "workspace",
+        "baseline_static_tokens": 2500,
+        "servers": [
+            {
+                "name": "agy-lazy",
+                "transport": { "transport": "stdio", "command": "agy-lazy", "args": ["serve"] },
+                "source": "builtin"
+            },
+            {
+                "name": "db",
+                "transport": { "transport": "stdio", "command": "mcp-db", "args": [] },
+                "source": "workspace"
+            }
+        ],
+        "skills": [
+            {
+                "id": "skill:pinned-skill",
+                "name": "pinned-skill",
+                "source": "workspace",
+                "summary": "stale inventory summary",
+                "description": "Stale inventory copy",
+                "body": "Old body"
+            },
+            {
+                "id": "skill:hidden-skill",
+                "name": "hidden-skill",
+                "source": "workspace",
+                "summary": "Hidden after sync",
+                "description": "Restored from inventory",
+                "body": "# Hidden"
+            }
+        ],
+        "disabled_plugins": []
+    }))
+    .expect("deserialize inventory");
+
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: true,
+            include_global: false,
+            extra_skill_dirs: vec![],
+            extra_mcp_configs: vec![],
+            schema_cache_ttl_sec: 3600,
+        },
+        workspace_start_dir: Some(repo),
+        global_config_dir: None,
+        cache_dir: Some(cache_dir),
+        now_unix_sec: Some(5_100),
+    });
+
+    let bundle = discovery
+        .discover_with_inventory(Some(&inventory))
+        .expect("discover_with_inventory succeeds");
+
+    // Self-server `agy-lazy` excluded; `db` restored from inventory.
+    assert_eq!(bundle.servers.len(), 1);
+    assert_eq!(bundle.servers[0].name, "db");
+
+    // Live `pinned-skill` kept without duplication; `hidden-skill` merged from inventory.
+    let pinned_matches: Vec<_> = bundle
+        .skills
+        .iter()
+        .filter(|s| s.id == "skill:pinned-skill")
+        .collect();
+    assert_eq!(pinned_matches.len(), 1);
+    assert_eq!(pinned_matches[0].description, "Live pinned version");
+    assert_eq!(
+        bundle
+            .skills
+            .iter()
+            .filter(|s| s.id == "skill:hidden-skill")
+            .count(),
+        1
+    );
+
+    // Cached MCP tool descriptor hydrated for inventory-merged `db` server.
+    assert_eq!(bundle.mcp_tools, vec![cached_db_tool]);
+
+    // Direct merge_inventory idempotency check.
+    let mut manual = DiscoveryBundle::default();
+    merge_inventory(&mut manual, &inventory);
+    merge_inventory(&mut manual, &inventory);
+    assert_eq!(manual.servers.len(), 1);
+    assert_eq!(manual.skills.len(), 2);
 }
