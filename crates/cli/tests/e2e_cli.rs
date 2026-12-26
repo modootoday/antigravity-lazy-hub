@@ -33,8 +33,11 @@ fn main() {
     test_mcp_stdio_roundtrip_and_lazy_spawn(&fixture);
     test_five_turn_token_benchmark(&fixture);
     test_sync_restore_and_tamper_fail_closed(&fixture);
+    test_live_index_find_call_cache_skip_and_sync_index();
+    test_idle_reaper_reaps_without_stalling_serve();
+    test_global_scope_sync_inventory_and_restore();
 
-    eprintln!("PASS: all 4 E2E integration suites succeeded");
+    eprintln!("PASS: all 7 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -82,6 +85,55 @@ fn run_mock_mcp_server() {
                 }
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => {
+                let cursor = msg
+                    .get("params")
+                    .and_then(|p| p.get("cursor"))
+                    .and_then(Value::as_str);
+                let result = match cursor {
+                    None => json!({
+                        "tools": [{
+                            "name": "live_ping",
+                            "description": "Ping the live mock MCP server.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string" }
+                                }
+                            }
+                        }],
+                        "nextCursor": "page-2"
+                    }),
+                    Some("page-2") => json!({
+                        "tools": [{
+                            "name": "live_echo",
+                            "description": "Echo payloads from the live mock MCP server.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "msg": { "type": "string" }
+                                }
+                            }
+                        }]
+                    }),
+                    Some(other) => {
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": format!("unknown cursor: {other}") }
+                        });
+                        let line = format!("{}\n", serde_json::to_string(&err_resp).unwrap());
+                        let _ = stdout.write_all(line.as_bytes());
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                })
+            }
             "tools/call" => {
                 call_seq += 1;
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -938,15 +990,62 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
 
     let proj_skills: Value =
         serde_json::from_slice(&fs::read(fixture.agents_dir.join("skills.json")).unwrap()).unwrap();
-    let skill_ids: Vec<&str> = proj_skills["skills"]
+    let skill_entries = proj_skills["entries"]
+        .as_array()
+        .expect("official skills.json entries array");
+    let included_skills: Vec<&str> = skill_entries
+        .iter()
+        .flat_map(|e| {
+            e["include_only"]
+                .as_array()
+                .expect("include_only array")
+                .iter()
+                .map(|s| s.as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(included_skills, vec!["git-workflow"]);
+
+    let proj_plugins: Value =
+        serde_json::from_slice(&fs::read(fixture.agents_dir.join("plugins.json")).unwrap())
+            .unwrap();
+    assert!(
+        proj_plugins["entries"].is_array(),
+        "official plugins.json must use entries array"
+    );
+
+    // Post-sync `find` and `call` continue to work via persisted ManagedInventory.
+    let post_sync_find = fixture
+        .base_cmd()
+        .args(["find", "deploy_service"])
+        .output()
+        .expect("post-sync find");
+    assert!(post_sync_find.status.success());
+    let post_sync_find_json: Value =
+        serde_json::from_slice(&post_sync_find.stdout).expect("post-sync find JSON");
+    assert!(post_sync_find_json["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(skill_ids, vec!["skill:git-workflow"]);
+        .any(|i| i["id"] == "mcp:mock-ops:deploy_service"));
 
-    // restore -> byte-for-byte identical originals
+    let post_sync_call = fixture
+        .base_cmd()
+        .args([
+            "call",
+            "mcp:mock-ops:deploy_service",
+            "--args",
+            r#"{"target":"billing-api","environment":"staging"}"#,
+        ])
+        .output()
+        .expect("post-sync call");
+    assert!(post_sync_call.status.success());
+    let post_sync_call_json: Value =
+        serde_json::from_slice(&post_sync_call.stdout).expect("post-sync call JSON");
+    assert_eq!(post_sync_call_json["ok"], json!(true));
+
+    // restore -> byte-for-byte identical originals & inventory.json removed
+    let snapshot_dir = fixture.agents_dir.join(".agy-lazy").join("snapshots");
+    assert!(snapshot_dir.join("inventory.json").is_file());
     let restore_out = fixture
         .base_cmd()
         .arg("restore")
@@ -957,6 +1056,7 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
         "restore failed: stderr={}",
         String::from_utf8_lossy(&restore_out.stderr)
     );
+    assert!(!snapshot_dir.join("inventory.json").exists());
     assert_eq!(
         fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap(),
         fixture.orig_mcp_config
@@ -976,8 +1076,6 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
     let projected_mcp_bytes = fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap();
     let projected_skills_bytes = fs::read(fixture.agents_dir.join("skills.json")).unwrap();
     let projected_plugins_bytes = fs::read(fixture.agents_dir.join("plugins.json")).unwrap();
-
-    let snapshot_dir = fixture.agents_dir.join(".agy-lazy").join("snapshots");
     let manifest_disk: Value =
         serde_json::from_slice(&fs::read(snapshot_dir.join("snapshot.json")).unwrap()).unwrap();
     let backup_name = manifest_disk["entries"][0]["backup_file"]
@@ -1014,6 +1112,544 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
         fs::read(fixture.agents_dir.join("plugins.json")).unwrap(),
         projected_plugins_bytes
     );
+}
+
+fn create_live_fixture(
+    idle_timeout_sec: u64,
+) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().expect("create live tempdir");
+    let workspace = tmp.path().to_path_buf();
+    let agents_dir = workspace.join(".agents");
+    let config_dir = workspace.join(".agy-lazy");
+    let spawn_log = workspace.join("live_spawns.log");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
+    let mcp_config = json!({
+        "mcpServers": {
+            "live-mock": {
+                "command": current_exe,
+                "args": [],
+                "env": {
+                    MOCK_ENV_FLAG: "1",
+                    MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                }
+            },
+            "agy-lazy": {
+                "command": "agy-lazy",
+                "args": ["serve"]
+            }
+        }
+    });
+    fs::write(
+        agents_dir.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&mcp_config).unwrap(),
+    )
+    .unwrap();
+
+    let config_path = config_dir.join("config.toml");
+    let config_toml = format!(
+        r#"
+schema_version = 1
+
+[discovery]
+include_workspace = true
+include_global = false
+extra_skill_dirs = []
+extra_mcp_configs = []
+schema_cache_ttl_sec = 3600
+
+[pinning]
+default_tier = "lazy"
+pinned = []
+excluded = []
+max_pinned_tokens = 2000
+max_meta_tool_tokens = 400
+
+[lua_policy]
+enabled = false
+instruction_limit = 100000
+memory_limit_bytes = 4194304
+
+[mcp_proxy]
+idle_timeout_sec = {idle_timeout_sec}
+call_timeout_ms = 10000
+max_concurrent_servers = 4
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[telemetry]
+enabled = true
+baseline_turns = 5
+min_net_savings_ratio = 0.30
+promote_after_searches = 3
+"#
+    );
+    fs::write(&config_path, config_toml).unwrap();
+    (tmp, workspace, agents_dir, config_path, spawn_log)
+}
+
+fn count_spawns(log_path: &Path) -> usize {
+    match fs::read_to_string(log_path) {
+        Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(_) => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: live `agy-lazy index`, cache skip, `--force`, `find`, `call`, `sync --index`
+// ---------------------------------------------------------------------------
+
+fn test_live_index_find_call_cache_skip_and_sync_index() {
+    let (_tmp, workspace, _agents_dir, config_path, spawn_log) = create_live_fixture(300);
+    let cache_dir = workspace.join(".agy-lazy").join("cache");
+    assert!(
+        !cache_dir.exists(),
+        "must start with zero pre-written cache"
+    );
+
+    let run = |args: &[&str]| {
+        Command::new(AGY_LAZY_BIN)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .output()
+            .expect("run agy-lazy")
+    };
+
+    // 1. Live index probes mock server across 2 nextCursor pages and skips self-server `agy-lazy`.
+    let idx1 = run(&["index"]);
+    assert!(
+        idx1.status.success(),
+        "index failed: stderr={}",
+        String::from_utf8_lossy(&idx1.stderr)
+    );
+    let summary1: Value = serde_json::from_slice(&idx1.stdout).expect("IndexSummary JSON");
+    assert_eq!(summary1["probed_servers"], json!(1));
+    assert_eq!(summary1["skipped_fresh"], json!(0));
+    assert_eq!(summary1["discovered_tools"], json!(2));
+    assert_eq!(summary1["failed_servers"], json!([]));
+    assert!(cache_dir.is_dir(), "index must populate .agy-lazy/cache");
+    let cache_files = fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert_eq!(cache_files, 1, "expected 1 cached server schema file");
+    let spawns_after_index = count_spawns(&spawn_log);
+    assert_eq!(spawns_after_index, 1);
+
+    // 2. `find` discovers live-probed tools with zero additional spawn.
+    let found = run(&["find", "live_echo"]);
+    assert!(
+        found.status.success(),
+        "find failed: stderr={}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let found_json: Value = serde_json::from_slice(&found.stdout).expect("find JSON");
+    let items = found_json["items"].as_array().expect("items");
+    assert!(
+        items.iter().any(|i| i["id"] == "mcp:live-mock:live_echo"),
+        "expected live_echo in find output: {found_json}"
+    );
+    assert_eq!(count_spawns(&spawn_log), spawns_after_index);
+
+    // 3. `call` invokes the live-probed tool.
+    let called = run(&[
+        "call",
+        "mcp:live-mock:live_echo",
+        "--args",
+        r#"{"msg":"hello-live"}"#,
+    ]);
+    assert!(
+        called.status.success(),
+        "call failed: stderr={}",
+        String::from_utf8_lossy(&called.stderr)
+    );
+    let call_json: Value = serde_json::from_slice(&called.stdout).expect("call JSON");
+    assert_eq!(call_json["ok"], json!(true));
+    assert_eq!(call_json["spawned_cold"], json!(true));
+    assert_eq!(
+        call_json["content"]["structuredContent"]["arguments"]["msg"],
+        json!("hello-live")
+    );
+    let spawns_after_call = count_spawns(&spawn_log);
+    assert_eq!(spawns_after_call, 2);
+
+    // 4. Second `index` skips fresh cache entry with zero spawns.
+    let idx2 = run(&["index"]);
+    assert!(idx2.status.success());
+    let summary2: Value = serde_json::from_slice(&idx2.stdout).expect("IndexSummary JSON 2");
+    assert_eq!(summary2["probed_servers"], json!(0));
+    assert_eq!(summary2["skipped_fresh"], json!(1));
+    assert_eq!(summary2["failed_servers"], json!([]));
+    assert_eq!(count_spawns(&spawn_log), spawns_after_call);
+
+    // 5. `index --force` re-probes despite fresh cache.
+    let idx3 = run(&["index", "--server", "live-mock", "--force"]);
+    assert!(
+        idx3.status.success(),
+        "index --force failed: stderr={}",
+        String::from_utf8_lossy(&idx3.stderr)
+    );
+    let summary3: Value = serde_json::from_slice(&idx3.stdout).expect("IndexSummary JSON 3");
+    assert_eq!(summary3["probed_servers"], json!(1));
+    assert_eq!(summary3["skipped_fresh"], json!(0));
+    assert_eq!(summary3["discovered_tools"], json!(2));
+    assert_eq!(summary3["failed_servers"], json!([]));
+    assert_eq!(count_spawns(&spawn_log), spawns_after_call + 1);
+
+    // 6. `sync --scope workspace --index` on a brand-new no-cache workspace probes live before projecting.
+    let (_tmp2, ws2, _agents2, cfg2, _log2) = create_live_fixture(300);
+    let sync_idx = Command::new(AGY_LAZY_BIN)
+        .arg("--workspace")
+        .arg(&ws2)
+        .arg("--config")
+        .arg(&cfg2)
+        .args(["sync", "--scope", "workspace", "--index"])
+        .output()
+        .expect("run sync --index");
+    assert!(
+        sync_idx.status.success(),
+        "sync --index failed: stderr={}",
+        String::from_utf8_lossy(&sync_idx.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&sync_idx.stdout).expect("manifest JSON");
+    let snap_schema = load_schema("snapshot.schema.json");
+    let snap_validator =
+        jsonschema::draft202012::new(&snap_schema).expect("compile snapshot schema");
+    if let Err(err) = snap_validator.validate(&manifest) {
+        panic!("sync --index snapshot manifest invalid: {err}\n{manifest}");
+    }
+    assert!(
+        ws2.join(".agy-lazy").join("cache").is_dir(),
+        "sync --index must populate schema cache"
+    );
+
+    // Post-sync `find` and `call` discover the hidden live-mock tools via ManagedInventory.
+    let post_find = Command::new(AGY_LAZY_BIN)
+        .arg("--workspace")
+        .arg(&ws2)
+        .arg("--config")
+        .arg(&cfg2)
+        .args(["find", "live_echo"])
+        .output()
+        .expect("post-sync find");
+    assert!(post_find.status.success());
+    let post_find_json: Value = serde_json::from_slice(&post_find.stdout).expect("find JSON");
+    assert!(post_find_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "mcp:live-mock:live_echo"));
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Background idle reaper reaps idle connection without stalling `serve`
+// ---------------------------------------------------------------------------
+
+fn test_idle_reaper_reaps_without_stalling_serve() {
+    let (_tmp, workspace, _agents_dir, config_path, spawn_log) = create_live_fixture(1);
+
+    // Populate cache via live index first (zero hand-written cache JSON).
+    let idx = Command::new(AGY_LAZY_BIN)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("index")
+        .output()
+        .expect("index for idle reaper test");
+    assert!(idx.status.success());
+    let base_spawns = count_spawns(&spawn_log);
+
+    let mut child = Command::new(AGY_LAZY_BIN)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve for idle reaper");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, frame: Value| {
+        let line = format!("{}\n", serde_json::to_string(&frame).unwrap());
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = |stdout: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).expect("read RPC line");
+        assert!(n > 0, "unexpected EOF from serve");
+        serde_json::from_str(&line).expect("JSON-RPC frame")
+    };
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "reaper-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    let _ = recv(&mut stdout);
+    send(
+        &mut stdin,
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    // First call spawns downstream child #1.
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": { "id": "mcp:live-mock:live_ping", "arguments": { "label": "one" } }
+            }
+        }),
+    );
+    let call1 = recv(&mut stdout);
+    assert_eq!(call1["result"]["isError"], json!(false));
+    assert_eq!(
+        call1["result"]["structuredContent"]["spawned_cold"],
+        json!(true)
+    );
+    let pid1 = call1["result"]["structuredContent"]["content"]["structuredContent"]["server_pid"]
+        .as_u64()
+        .expect("pid1");
+
+    // Wait longer than idle_timeout_sec (1s) + reaper tick interval (1s).
+    std::thread::sleep(std::time::Duration::from_millis(3200));
+
+    // Confirm `serve` remains responsive immediately after idle reaping.
+    send(
+        &mut stdin,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+    );
+    let ping = recv(&mut stdout);
+    assert_eq!(ping["id"], json!(3));
+
+    // Second call must cold-spawn a NEW downstream child because the idle reaper evicted child #1.
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": { "id": "mcp:live-mock:live_ping", "arguments": { "label": "two" } }
+            }
+        }),
+    );
+    let call2 = recv(&mut stdout);
+    assert_eq!(call2["result"]["isError"], json!(false));
+    assert_eq!(
+        call2["result"]["structuredContent"]["spawned_cold"],
+        json!(true),
+        "expected idle reaper to evict session before second call: {call2}"
+    );
+    let pid2 = call2["result"]["structuredContent"]["content"]["structuredContent"]["server_pid"]
+        .as_u64()
+        .expect("pid2");
+    assert_ne!(
+        pid1, pid2,
+        "expected fresh downstream process after idle reap"
+    );
+    assert_eq!(count_spawns(&spawn_log), base_spawns + 2);
+
+    drop(stdin);
+    let status = child.wait().expect("wait serve");
+    assert!(status.success(), "serve exited with {status}");
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Global scope `sync --scope global --index` -> inventory -> `restore --scope global`
+// ---------------------------------------------------------------------------
+
+fn test_global_scope_sync_inventory_and_restore() {
+    let tmp = tempfile::tempdir().expect("create global test tempdir");
+    let fake_home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let global_root = fake_home.join(".gemini").join("config");
+    let config_dir = workspace.join(".agy-lazy");
+    fs::create_dir_all(global_root.join("plugins").join("unused-pack")).unwrap();
+    fs::create_dir_all(global_root.join("plugins").join("agy-lazy")).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
+    let orig_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "global-mock": {
+                "command": current_exe,
+                "args": [],
+                "env": { MOCK_ENV_FLAG: "1" }
+            },
+            "hub": {
+                "command": "node",
+                "args": ["/plugins/agy-lazy/scripts/agy-lazy-mcp.mjs", "serve"]
+            }
+        }
+    }))
+    .unwrap();
+    let orig_config = serde_json::to_vec_pretty(&json!({
+        "theme": "dark",
+        "plugins": {
+            "agy-lazy": { "enabled": true, "keep": 1 },
+            "unused-pack": { "enabled": true, "opt": "x" }
+        }
+    }))
+    .unwrap();
+    fs::write(global_root.join("mcp_config.json"), &orig_mcp).unwrap();
+    fs::write(global_root.join("config.json"), &orig_config).unwrap();
+
+    let config_path = config_dir.join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+schema_version = 1
+
+[discovery]
+include_workspace = true
+include_global = true
+extra_skill_dirs = []
+extra_mcp_configs = []
+schema_cache_ttl_sec = 3600
+
+[pinning]
+default_tier = "lazy"
+pinned = []
+excluded = []
+max_pinned_tokens = 2000
+max_meta_tool_tokens = 400
+
+[lua_policy]
+enabled = false
+instruction_limit = 100000
+memory_limit_bytes = 4194304
+
+[mcp_proxy]
+idle_timeout_sec = 300
+call_timeout_ms = 10000
+max_concurrent_servers = 4
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[telemetry]
+enabled = true
+baseline_turns = 5
+min_net_savings_ratio = 0.30
+promote_after_searches = 3
+"#,
+    )
+    .unwrap();
+
+    let run_global = |args: &[&str]| {
+        Command::new(AGY_LAZY_BIN)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .output()
+            .expect("run agy-lazy global")
+    };
+
+    // 1. sync --scope global --index
+    let sync_out = run_global(&["sync", "--scope", "global", "--index"]);
+    assert!(
+        sync_out.status.success(),
+        "global sync --index failed: stderr={}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&sync_out.stdout).expect("manifest JSON");
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 4);
+
+    // Verify official projections & non-destructive global config.json merge.
+    let proj_mcp: Value =
+        serde_json::from_slice(&fs::read(global_root.join("mcp_config.json")).unwrap()).unwrap();
+    let mcp_keys: Vec<&String> = proj_mcp["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(mcp_keys, vec!["agy-lazy"]);
+
+    let proj_skills: Value =
+        serde_json::from_slice(&fs::read(global_root.join("skills.json")).unwrap()).unwrap();
+    assert_eq!(proj_skills["entries"], json!([]));
+
+    let proj_cfg: Value =
+        serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
+    assert_eq!(proj_cfg["theme"], json!("dark"));
+    assert_eq!(proj_cfg["plugins"]["agy-lazy"]["enabled"], json!(true));
+    assert_eq!(proj_cfg["plugins"]["agy-lazy"]["keep"], json!(1));
+    assert_eq!(proj_cfg["plugins"]["unused-pack"]["enabled"], json!(false));
+    assert_eq!(proj_cfg["plugins"]["unused-pack"]["opt"], json!("x"));
+
+    // 2. Post-sync find discovers hidden global tool via global ManagedInventory.
+    let found = run_global(&["find", "live_echo"]);
+    assert!(
+        found.status.success(),
+        "global post-sync find failed: stderr={}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    let found_json: Value = serde_json::from_slice(&found.stdout).expect("find JSON");
+    assert!(found_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "mcp:global-mock:live_echo"));
+
+    // 3. restore --scope global brings back exact originals and cleans created files & inventory.json.
+    let restore_out = run_global(&["restore", "--scope", "global"]);
+    assert!(
+        restore_out.status.success(),
+        "global restore failed: stderr={}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
+    assert_eq!(
+        fs::read(global_root.join("config.json")).unwrap(),
+        orig_config
+    );
+    assert!(!global_root.join("skills.json").exists());
+    assert!(!global_root.join("plugins.json").exists());
+    assert!(!global_root
+        .join(".agy-lazy")
+        .join("snapshots")
+        .join("inventory.json")
+        .exists());
 }
 
 fn load_schema(filename: &str) -> Value {

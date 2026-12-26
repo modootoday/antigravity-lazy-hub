@@ -1,7 +1,8 @@
 use agy_lazy_adapter::AntigravityAdapter;
 use agy_lazy_contracts::{
-    AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem, ErrorCode, LuaPolicyConfig,
-    McpServerConfig, McpTransportKind, McpTransportPort, PinTier, CONFIG_SCHEMA_VERSION,
+    AdapterProjectionPort, AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem, ErrorCode,
+    LuaPolicyConfig, McpServerConfig, McpTransportKind, McpTransportPort, PinTier, ProjectionScope,
+    SkillDescriptor, CONFIG_SCHEMA_VERSION,
 };
 use agy_lazy_discovery::{AntigravityDiscovery, DiscoveryOptions};
 use agy_lazy_pinning::{validate_pinning_config, PinningEngine};
@@ -37,6 +38,8 @@ pub struct AppRuntime {
     pub workspace: PathBuf,
     pub config: AgyLazyConfig,
     pub config_path: Option<PathBuf>,
+    pub servers: Vec<McpServerConfig>,
+    pub skills: Vec<SkillDescriptor>,
     pub catalog_items: Vec<CatalogItem>,
     pub telemetry: Arc<JsonlTelemetrySink>,
     pub transport: Arc<LazyMcpTransport>,
@@ -44,7 +47,8 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
-    /// Loads configuration, discovers skills/MCP configs, applies hybrid pinning +
+    /// Loads configuration, discovers skills/MCP configs, merges any hidden
+    /// entries from workspace `ManagedInventory`, applies hybrid pinning +
     /// optional Lua 5.4 sandbox policy, indexes the catalog, and wires the router.
     pub fn load(
         workspace: PathBuf,
@@ -55,23 +59,61 @@ impl AppRuntime {
         let config_path = loaded.path;
 
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
+        let include_global = discovery_cfg.include_global;
         let cache_dir = workspace.join(DEFAULT_CACHE_REL);
         let mut discovery_opts = DiscoveryOptions {
             config: discovery_cfg,
             workspace_start_dir: Some(workspace.clone()),
-            cache_dir: Some(cache_dir.clone()),
+            cache_dir: Some(cache_dir),
             ..DiscoveryOptions::default()
         };
-        if !discovery_opts.config.include_global {
+        if !include_global {
             discovery_opts.global_config_dir = None;
         }
 
-        let discovery = AntigravityDiscovery::new(discovery_opts);
-        let bundle = discovery.discover_sync()?;
+        let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
+        let ws_adapter = AntigravityAdapter::new_with_scope(
+            default_ws_root,
+            &config.adapter,
+            ProjectionScope::Workspace,
+        );
+        let ws_inventory = ws_adapter.load_inventory()?;
+        let global_inventory = if include_global {
+            match default_global_config_dir() {
+                Some(global_root) if global_root.is_dir() => {
+                    let global_adapter = AntigravityAdapter::new_with_scope(
+                        global_root,
+                        &config.adapter,
+                        ProjectionScope::Global,
+                    );
+                    global_adapter.load_inventory()?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
 
-        let mut raw_items = Vec::with_capacity(bundle.skills.len() + bundle.mcp_tools.len());
-        for skill in bundle.skills {
-            raw_items.push(CatalogItem::from_skill(skill, PinTier::Lazy));
+        let discovery = AntigravityDiscovery::new(discovery_opts);
+        let combined_inventory = match (ws_inventory, global_inventory) {
+            (Some(mut ws), Some(global)) => {
+                ws.servers.extend(global.servers);
+                ws.skills.extend(global.skills);
+                Some(ws)
+            }
+            (Some(ws), None) => Some(ws),
+            (None, Some(global)) => Some(global),
+            (None, None) => None,
+        };
+        let mut bundle = discovery.discover_with_inventory(combined_inventory.as_ref())?;
+        bundle.servers.retain(|server| !is_self_server(server));
+
+        let servers = bundle.servers;
+        let skills = bundle.skills;
+
+        let mut raw_items = Vec::with_capacity(skills.len() + bundle.mcp_tools.len());
+        for skill in &skills {
+            raw_items.push(CatalogItem::from_skill(skill.clone(), PinTier::Lazy));
         }
         for tool in bundle.mcp_tools {
             raw_items.push(CatalogItem::from_mcp_tool(tool, PinTier::Lazy));
@@ -97,7 +139,7 @@ impl AppRuntime {
             Arc::new(registry),
             transport.clone(),
             telemetry.clone(),
-            bundle.servers,
+            servers.clone(),
             config.mcp_proxy.call_timeout_ms,
         );
 
@@ -105,6 +147,8 @@ impl AppRuntime {
             workspace,
             config,
             config_path,
+            servers,
+            skills,
             catalog_items: outcome.items,
             telemetry,
             transport,
@@ -112,12 +156,31 @@ impl AppRuntime {
         })
     }
 
-    pub fn resolve_config_root(&self, override_root: Option<PathBuf>) -> PathBuf {
-        override_root.unwrap_or_else(|| self.workspace.join(DEFAULT_CONFIG_ROOT_REL))
+    pub fn cache_dir(&self) -> PathBuf {
+        self.workspace.join(DEFAULT_CACHE_REL)
     }
 
-    pub fn adapter(&self, config_root: PathBuf) -> AntigravityAdapter {
-        AntigravityAdapter::new(config_root, &self.config.adapter)
+    pub fn resolve_config_root(
+        &self,
+        scope: ProjectionScope,
+        override_root: Option<PathBuf>,
+    ) -> Result<PathBuf, AgyLazyError> {
+        if let Some(root) = override_root {
+            return Ok(root);
+        }
+        match scope {
+            ProjectionScope::Workspace => Ok(self.workspace.join(DEFAULT_CONFIG_ROOT_REL)),
+            ProjectionScope::Global => default_global_config_dir().ok_or_else(|| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    "cannot resolve global Antigravity config root: neither HOME nor USERPROFILE is set",
+                )
+            }),
+        }
+    }
+
+    pub fn adapter(&self, config_root: PathBuf, scope: ProjectionScope) -> AntigravityAdapter {
+        AntigravityAdapter::new_with_scope(config_root, &self.config.adapter, scope)
     }
 
     pub fn pinned_items(&self) -> Vec<CatalogItem> {
@@ -271,5 +334,206 @@ fn resolve_telemetry_path(workspace: &Path, configured: &Option<String>) -> Path
             }
         }
         None => workspace.join(DEFAULT_TELEMETRY_REL),
+    }
+}
+
+pub fn default_global_config_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".gemini").join("config"))
+}
+
+/// Returns `true` when `server` refers to `agy-lazy` itself so `index`, `sync`,
+/// and `serve` never recursively probe or proxy themselves.
+pub fn is_self_server(server: &McpServerConfig) -> bool {
+    if agy_lazy_discovery::is_self_server(server) {
+        return true;
+    }
+    let lower_name = server.name.to_ascii_lowercase();
+    if lower_name == "agy-lazy" || lower_name == "agy-lazy_hub" {
+        return true;
+    }
+
+    if let McpTransportKind::Stdio { command, args, .. } = &server.transport {
+        let cmd_base = file_basename_lower(command);
+        if matches!(
+            cmd_base.as_str(),
+            "agy-lazy" | "agy-lazy.exe" | "agy-lazy-mcp.mjs"
+        ) {
+            return true;
+        }
+        let is_js_runtime = matches!(
+            cmd_base.as_str(),
+            "node" | "node.exe" | "bun" | "bun.exe" | "deno" | "deno.exe"
+        );
+        for arg in args {
+            let arg_base = file_basename_lower(arg);
+            if arg_base == "agy-lazy-mcp.mjs" {
+                return true;
+            }
+            if is_js_runtime && matches!(arg_base.as_str(), "agy-lazy" | "agy-lazy.exe") {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn file_basename_lower(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::{
+        DiscoveryBundle, DiscoveryConfig, ManagedInventory, McpToolDescriptor,
+        INVENTORY_SCHEMA_VERSION,
+    };
+    use agy_lazy_discovery::{current_unix_sec, merge_inventory, SchemaCache};
+    use chrono::Utc;
+    use serde_json::json;
+
+    #[test]
+    fn is_self_server_matches_self_without_false_positive_on_parent_dir() {
+        let self_by_name = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "node".to_string(),
+                args: vec!["server.js".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        assert!(is_self_server(&self_by_name));
+
+        let self_hub = McpServerConfig {
+            name: "agy-lazy_hub".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "http://127.0.0.1:9999/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        assert!(is_self_server(&self_hub));
+
+        let self_wrapper = McpServerConfig {
+            name: "hub".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "node".to_string(),
+                args: vec![
+                    "/plugins/scripts/agy-lazy-mcp.mjs".to_string(),
+                    "serve".to_string(),
+                ],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        assert!(is_self_server(&self_wrapper));
+
+        let mock_inside_wt = McpServerConfig {
+            name: "live-mock".to_string(),
+            transport: McpTransportKind::Stdio {
+                command:
+                    r"D:\workspace\@modootoday\_wt\agy-lazy-index-cli\target\debug\deps\e2e_cli.exe"
+                        .to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        assert!(!is_self_server(&mock_inside_wt));
+    }
+
+    #[test]
+    fn merge_inventory_restores_hidden_servers_skills_and_cached_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let cache = SchemaCache::new(cache_dir.clone(), 3600);
+        let hidden_server = McpServerConfig {
+            name: "hidden-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "mock-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        let cached_tool = McpToolDescriptor {
+            id: "mcp:hidden-srv:ping".to_string(),
+            server_name: "hidden-srv".to_string(),
+            name: "ping".to_string(),
+            source: "hidden-srv".to_string(),
+            summary: "Ping hidden server".to_string(),
+            description: "Ping hidden server".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 20,
+        };
+        cache
+            .store(
+                &hidden_server,
+                std::slice::from_ref(&cached_tool),
+                current_unix_sec(),
+            )
+            .unwrap();
+
+        let self_server = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["serve".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "agy-lazy".to_string(),
+        };
+        let hidden_skill = SkillDescriptor {
+            id: "skill:hidden".to_string(),
+            name: "hidden".to_string(),
+            source: "workspace".to_string(),
+            summary: "hidden skill".to_string(),
+            description: "hidden skill".to_string(),
+            body: "# Hidden".to_string(),
+            references: vec![],
+            tags: vec![],
+            estimated_tokens: 10,
+        };
+
+        let inventory = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Workspace,
+            baseline_static_tokens: 1234,
+            servers: vec![hidden_server.clone(), self_server],
+            skills: vec![hidden_skill.clone()],
+            disabled_plugins: vec![],
+        };
+
+        let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+            config: DiscoveryConfig {
+                include_workspace: false,
+                include_global: false,
+                ..DiscoveryConfig::default()
+            },
+            workspace_start_dir: None,
+            global_config_dir: None,
+            cache_dir: Some(cache_dir),
+            now_unix_sec: None,
+        });
+        let bundle = discovery
+            .discover_with_inventory(Some(&inventory))
+            .expect("discover with inventory");
+        assert_eq!(bundle.servers, vec![hidden_server.clone()]);
+        assert_eq!(bundle.skills, vec![hidden_skill.clone()]);
+        assert_eq!(bundle.mcp_tools, vec![cached_tool]);
+
+        let mut direct_bundle = DiscoveryBundle::default();
+        merge_inventory(&mut direct_bundle, &inventory);
+        assert_eq!(direct_bundle.servers, vec![hidden_server]);
+        assert_eq!(direct_bundle.skills, vec![hidden_skill]);
     }
 }

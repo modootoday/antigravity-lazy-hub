@@ -1,30 +1,33 @@
 use agy_lazy_contracts::{
-    AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, McpServerConfig, McpTransportKind,
-    PinTier,
+    AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, ManagedInventory, McpServerConfig,
+    McpTransportKind, PinTier, ProjectionPlan,
 };
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Renders the slimmed JSON payload for a single projected target file.
-/// Only the unified `meta_server` entry and items classified as `PinTier::Pinned` are emitted.
+/// Renders the slimmed JSON payload for a single projected target file using official
+/// Google Antigravity schemas.
 pub(crate) fn render_projected_file(
     relative_path: &str,
-    pinned: &[CatalogItem],
-    meta_server: &McpServerConfig,
+    plan: &ProjectionPlan,
+    existing_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>, AgyLazyError> {
     let normalized = relative_path.replace('\\', "/");
     let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
 
-    let pinned_only: Vec<&CatalogItem> = pinned
+    let pinned_only: Vec<&CatalogItem> = plan
+        .pinned_items
         .iter()
         .filter(|item| item.tier == PinTier::Pinned)
         .collect();
 
     let value = match file_name {
-        "mcp_config.json" => render_mcp_config(meta_server),
-        "skills.json" => render_skills_config(&pinned_only),
-        "plugins.json" => render_plugins_config(&pinned_only, meta_server),
+        "mcp_config.json" => render_mcp_config(&plan.meta_server, &plan.pinned_servers),
+        "skills.json" => render_skills_config(&pinned_only, &plan.inventory),
+        "plugins.json" => render_plugins_config(&pinned_only, &plan.pinned_servers),
+        "config.json" => merge_global_config(existing_bytes, &plan.disable_plugins)?,
         _ => json!({
-            "managedBy": meta_server.name,
+            "managedBy": plan.meta_server.name,
             "pinned": pinned_only.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
         }),
     };
@@ -39,9 +42,44 @@ pub(crate) fn render_projected_file(
     Ok(bytes)
 }
 
-fn render_mcp_config(meta_server: &McpServerConfig) -> Value {
+/// Validates `plan.disable_plugins` entries, failing closed if `"agy-lazy"` (with or without
+/// surrounding whitespace) is targeted for disabling.
+pub(crate) fn validate_disable_plugins(disable_plugins: &[String]) -> Result<(), AgyLazyError> {
+    for plugin in disable_plugins {
+        let trimmed = plugin.trim();
+        if trimmed.is_empty() {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "disable_plugins entry must not be empty",
+            ));
+        }
+        if trimmed == "agy-lazy" {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                "self-plugin 'agy-lazy' must never be disabled",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Renders official `mcp_config.json` containing every pinned server and the unified `meta_server`.
+/// `meta_server` is inserted last so its canonical config cannot be shadowed by a pinned entry.
+fn render_mcp_config(meta_server: &McpServerConfig, pinned_servers: &[McpServerConfig]) -> Value {
+    let mut servers = Map::new();
+    for server in pinned_servers {
+        servers.insert(server.name.clone(), encode_mcp_server(server));
+    }
+    servers.insert(meta_server.name.clone(), encode_mcp_server(meta_server));
+
+    let mut root = Map::new();
+    root.insert("mcpServers".to_string(), Value::Object(servers));
+    Value::Object(root)
+}
+
+fn encode_mcp_server(server: &McpServerConfig) -> Value {
     let mut entry = Map::new();
-    match &meta_server.transport {
+    match &server.transport {
         McpTransportKind::Stdio { command, args, env } => {
             entry.insert("command".to_string(), Value::String(command.clone()));
             entry.insert(
@@ -67,39 +105,173 @@ fn render_mcp_config(meta_server: &McpServerConfig) -> Value {
             }
         }
     }
-
-    let mut servers = Map::new();
-    servers.insert(meta_server.name.clone(), Value::Object(entry));
-
-    let mut root = Map::new();
-    root.insert("mcpServers".to_string(), Value::Object(servers));
-    Value::Object(root)
+    Value::Object(entry)
 }
 
-fn render_skills_config(pinned: &[&CatalogItem]) -> Value {
-    let skills: Vec<Value> = pinned
+/// Renders official `skills.json`:
+/// `{ "entries": [{ "path": "<parent-dir>", "include_only": ["<skill-folder>", ...] }] }`
+fn render_skills_config(pinned: &[&CatalogItem], inventory: &ManagedInventory) -> Value {
+    let inventory_sources: HashMap<&str, &str> = inventory
+        .skills
         .iter()
-        .filter(|item| item.kind == CatalogItemKind::Skill)
-        .map(|item| {
+        .map(|s| (s.id.as_str(), s.source.as_str()))
+        .collect();
+
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in pinned.iter().filter(|i| i.kind == CatalogItemKind::Skill) {
+        let source = if item.source.is_empty() || item.source == "extra" {
+            inventory_sources
+                .get(item.id.as_str())
+                .copied()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(item.source.as_str())
+        } else {
+            item.source.as_str()
+        };
+        let (parent_dir, folder_name) = derive_skill_location(source, &item.name);
+        grouped.entry(parent_dir).or_default().insert(folder_name);
+    }
+
+    let entries: Vec<Value> = grouped
+        .into_iter()
+        .map(|(path, folders)| {
+            let include_only: Vec<Value> = folders.into_iter().map(Value::String).collect();
             json!({
-                "id": item.id,
-                "name": item.name,
-                "source": item.source,
-                "description": item.description
+                "path": path,
+                "include_only": include_only
             })
         })
         .collect();
-    json!({ "skills": skills })
+
+    json!({ "entries": entries })
 }
 
-fn render_plugins_config(pinned: &[&CatalogItem], meta_server: &McpServerConfig) -> Value {
-    let pinned_ids: Vec<&str> = pinned.iter().map(|i| i.id.as_str()).collect();
-    json!({
-        "plugins": [
-            {
-                "name": meta_server.name,
-                "pinned": pinned_ids
+fn derive_skill_location(source: &str, skill_name: &str) -> (String, String) {
+    let trimmed = source.trim();
+    if let Some(plugin) = trimmed
+        .strip_prefix("workspace:plugin:")
+        .or_else(|| trimmed.strip_prefix("global:plugin:"))
+    {
+        return (format!("plugins/{plugin}/skills"), skill_name.to_string());
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    if let Some(skill_dir) = normalized
+        .strip_suffix("/SKILL.md")
+        .or_else(|| normalized.strip_suffix("/skill.md"))
+    {
+        let skill_dir = skill_dir.trim_end_matches('/');
+        if let Some((parent, folder)) = skill_dir.rsplit_once('/') {
+            let parent = if parent.is_empty() { "/" } else { parent };
+            let folder = if folder.is_empty() {
+                skill_name
+            } else {
+                folder
+            };
+            return (parent.to_string(), folder.to_string());
+        }
+    }
+
+    if normalized.contains('/') {
+        let parent = normalized.trim_end_matches('/');
+        if !parent.is_empty() {
+            return (parent.to_string(), skill_name.to_string());
+        }
+    }
+
+    ("skills".to_string(), skill_name.to_string())
+}
+
+/// Renders official `plugins.json`: `{ "entries": [...] }` (`{ "entries": [] }` when none pinned).
+fn render_plugins_config(pinned: &[&CatalogItem], pinned_servers: &[McpServerConfig]) -> Value {
+    let mut pinned_plugins: BTreeSet<String> = BTreeSet::new();
+
+    for item in pinned {
+        if let Some(plugin) = extract_plugin_name(&item.source) {
+            pinned_plugins.insert(plugin.to_string());
+        }
+    }
+    for server in pinned_servers {
+        if let Some(plugin) = extract_plugin_name(&server.source) {
+            pinned_plugins.insert(plugin.to_string());
+        }
+    }
+
+    let entries: Vec<Value> = if pinned_plugins.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "path": "plugins",
+            "include_only": pinned_plugins.into_iter().collect::<Vec<_>>()
+        })]
+    };
+
+    json!({ "entries": entries })
+}
+
+fn extract_plugin_name(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("workspace:plugin:")
+        .or_else(|| source.strip_prefix("global:plugin:"))
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// Non-destructively merges `plugins.<name>.enabled = false` into an existing global `config.json`
+/// object while preserving all unrelated top-level and plugin keys.
+fn merge_global_config(
+    existing_bytes: Option<&[u8]>,
+    disable_plugins: &[String],
+) -> Result<Value, AgyLazyError> {
+    validate_disable_plugins(disable_plugins)?;
+
+    let mut root_obj = match existing_bytes {
+        Some(bytes) => {
+            let parsed: Value = serde_json::from_slice(bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("existing config.json is not valid JSON: {err}"),
+                )
+            })?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        "existing config.json root must be a JSON object",
+                    ));
+                }
             }
-        ]
-    })
+        }
+        None => Map::new(),
+    };
+
+    if !disable_plugins.is_empty() {
+        let plugins_entry = root_obj
+            .entry("plugins".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let plugins_obj = plugins_entry.as_object_mut().ok_or_else(|| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "existing config.json field 'plugins' must be a JSON object",
+            )
+        })?;
+
+        for plugin in disable_plugins {
+            let plugin_key = plugin.trim();
+            let entry = plugins_obj
+                .entry(plugin_key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let plugin_obj = entry.as_object_mut().ok_or_else(|| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "existing config.json field 'plugins.{plugin_key}' must be a JSON object"
+                    ),
+                )
+            })?;
+            plugin_obj.insert("enabled".to_string(), Value::Bool(false));
+        }
+    }
+
+    Ok(Value::Object(root_obj))
 }

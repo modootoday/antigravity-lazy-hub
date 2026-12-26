@@ -1,19 +1,24 @@
 use crate::runtime::{
-    build_policy_engine, load_and_validate_config, AppRuntime, DEFAULT_CONFIG_ROOT_REL,
+    build_policy_engine, is_self_server, load_and_validate_config, AppRuntime,
+    DEFAULT_CONFIG_ROOT_REL,
 };
 use agy_lazy_contracts::{
-    AdapterProjectionPort, AgyLazyError, ErrorCode, LazyCallInput, LazyCallOutput, LazyFindInput,
-    LazyFindKind, LazyFindOutput, LazyInspectInput, LazyInspectOutput, ManagedInventory,
+    AdapterProjectionPort, AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, IndexSummary,
+    LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyInspectInput,
+    LazyInspectOutput, ManagedInventory, McpServerConfig, McpTransportPort, PinTier,
     ProjectionPlan, ProjectionScope, SnapshotManifest, TelemetryReport, TelemetrySinkPort,
     INVENTORY_SCHEMA_VERSION,
 };
+use agy_lazy_discovery::{current_unix_sec, CacheLookup, SchemaCache};
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions};
 use agy_lazy_telemetry::{TelemetryCalculator, TelemetryInput};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), AgyLazyError> {
     let mut text = serde_json::to_string_pretty(value).map_err(|err| {
@@ -38,28 +43,142 @@ pub fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), AgyLazyError> {
     })
 }
 
+pub async fn run_index(
+    app: &AppRuntime,
+    server_filter: Option<String>,
+    force: bool,
+) -> Result<IndexSummary, AgyLazyError> {
+    let targets: Vec<&McpServerConfig> = app
+        .servers
+        .iter()
+        .filter(|server| !is_self_server(server))
+        .filter(|server| {
+            server_filter
+                .as_deref()
+                .is_none_or(|name| server.name == name)
+        })
+        .collect();
+
+    if let Some(ref requested) = server_filter {
+        if targets.is_empty() {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterNotFound,
+                format!("downstream MCP server '{requested}' not found"),
+            ));
+        }
+    }
+
+    let ttl_sec = app
+        .config
+        .discovery
+        .as_ref()
+        .map(|d| d.schema_cache_ttl_sec)
+        .unwrap_or(3600);
+    let cache = SchemaCache::new(app.cache_dir(), ttl_sec);
+    let now = current_unix_sec();
+
+    let mut summary = IndexSummary::default();
+    for server in targets {
+        if !force && matches!(cache.lookup(server, now), CacheLookup::Hit(_)) {
+            summary.skipped_fresh += 1;
+            continue;
+        }
+
+        match app
+            .transport
+            .list_tools(server, app.config.mcp_proxy.call_timeout_ms)
+            .await
+        {
+            Ok(tools) => {
+                cache.store(server, &tools, now)?;
+                summary.probed_servers += 1;
+                summary.discovered_tools += tools.len();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    server = %server.name,
+                    error = %err,
+                    "failed to index downstream MCP server"
+                );
+                summary.failed_servers.push(server.name.clone());
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
 pub fn run_sync(
     app: &AppRuntime,
+    scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<SnapshotManifest, AgyLazyError> {
-    let config_root = app.resolve_config_root(config_root_override);
-    let adapter = app.adapter(config_root);
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root.clone(), scope);
+    let prev_inventory = adapter.load_inventory()?;
+
     let pinned_items = app.pinned_items();
+    let pinned_server_names: HashSet<&str> = pinned_items
+        .iter()
+        .filter(|item| item.kind == CatalogItemKind::McpTool)
+        .filter_map(|item| item.server_name.as_deref())
+        .collect();
+    let pinned_servers: Vec<McpServerConfig> = app
+        .servers
+        .iter()
+        .filter(|server| {
+            !is_self_server(server) && pinned_server_names.contains(server.name.as_str())
+        })
+        .cloned()
+        .collect();
+
+    let disable_plugins = collect_disabled_plugins(
+        &config_root,
+        &app.servers,
+        &pinned_items,
+        prev_inventory.as_ref(),
+    );
+
+    let baseline_static_tokens = prev_inventory
+        .as_ref()
+        .map(|inv| inv.baseline_static_tokens)
+        .filter(|&tokens| tokens > 0)
+        .unwrap_or_else(|| {
+            let per_turn: u64 = app
+                .catalog_items
+                .iter()
+                .filter(|item| item.tier != PinTier::Excluded)
+                .map(|item| item.estimated_tokens)
+                .fold(0u64, u64::saturating_add);
+            app.config
+                .telemetry
+                .baseline_turns
+                .max(1)
+                .saturating_mul(per_turn)
+        });
+
+    let servers: Vec<McpServerConfig> = app
+        .servers
+        .iter()
+        .filter(|server| !is_self_server(server))
+        .cloned()
+        .collect();
+
     let meta_server = app.self_mcp_server_config();
     let plan = ProjectionPlan {
-        scope: ProjectionScope::Workspace,
+        scope,
         pinned_items,
-        pinned_servers: Vec::new(),
-        disable_plugins: Vec::new(),
+        pinned_servers,
+        disable_plugins: disable_plugins.clone(),
         meta_server,
         inventory: ManagedInventory {
             schema_version: INVENTORY_SCHEMA_VERSION,
             created_at: Utc::now(),
-            scope: ProjectionScope::Workspace,
-            baseline_static_tokens: 0,
-            servers: Vec::new(),
-            skills: Vec::new(),
-            disabled_plugins: Vec::new(),
+            scope,
+            baseline_static_tokens,
+            servers,
+            skills: app.skills.clone(),
+            disabled_plugins: disable_plugins,
         },
     };
     adapter.sync(&plan)
@@ -67,11 +186,66 @@ pub fn run_sync(
 
 pub fn run_restore(
     app: &AppRuntime,
+    scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<SnapshotManifest, AgyLazyError> {
-    let config_root = app.resolve_config_root(config_root_override);
-    let adapter = app.adapter(config_root);
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root, scope);
     adapter.restore()
+}
+
+fn collect_disabled_plugins(
+    config_root: &Path,
+    servers: &[McpServerConfig],
+    pinned_items: &[CatalogItem],
+    prev_inventory: Option<&ManagedInventory>,
+) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    let plugins_dir = config_root.join("plugins");
+    if let Ok(entries) = fs::read_dir(&plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    candidates.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if let Some(prev) = prev_inventory {
+        for name in &prev.disabled_plugins {
+            candidates.insert(name.clone());
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|plugin| !plugin.trim().is_empty() && plugin != "agy-lazy")
+        .filter(|plugin| !plugin_has_pinned_item(plugin, servers, pinned_items))
+        .collect()
+}
+
+fn plugin_has_pinned_item(
+    plugin: &str,
+    servers: &[McpServerConfig],
+    pinned_items: &[CatalogItem],
+) -> bool {
+    let source_suffix = format!(":plugin:{plugin}");
+    let skill_prefix = format!("skill:{plugin}:");
+    let plugin_servers: HashSet<&str> = servers
+        .iter()
+        .filter(|server| server.source.ends_with(&source_suffix))
+        .map(|server| server.name.as_str())
+        .collect();
+
+    pinned_items.iter().any(|item| {
+        item.source.ends_with(&source_suffix)
+            || item.id.starts_with(&skill_prefix)
+            || item
+                .server_name
+                .as_deref()
+                .is_some_and(|name| plugin_servers.contains(name))
+    })
 }
 
 pub fn run_find(

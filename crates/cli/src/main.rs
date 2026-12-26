@@ -11,8 +11,8 @@ mod mcp_server;
 mod runtime;
 
 use agy_lazy_contracts::{
-    AgyLazyError, ErrorCode, LazyFindKind, DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT,
-    DEFAULT_INSPECT_MAX_CHARS,
+    AgyLazyError, ErrorCode, LazyFindKind, ProjectionScope, DEFAULT_CALL_TIMEOUT_MS,
+    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
@@ -56,21 +56,56 @@ impl From<FindKindArg> for LazyFindKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum ScopeArg {
+    #[default]
+    Workspace,
+    Global,
+}
+
+impl From<ScopeArg> for ProjectionScope {
+    fn from(value: ScopeArg) -> Self {
+        match value {
+            ScopeArg::Workspace => Self::Workspace,
+            ScopeArg::Global => Self::Global,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the unified MCP JSON-RPC 2.0 server over stdin/stdout.
     Serve,
 
-    /// Snapshot and project slimmed Antigravity configs (`mcp_config.json`, `skills.json`, `plugins.json`).
+    /// Probe downstream MCP servers via live `tools/list` and refresh the schema cache.
+    Index {
+        /// Probe only the named downstream MCP server.
+        #[arg(long)]
+        server: Option<String>,
+        /// Re-probe servers even when a fresh cache entry exists.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Snapshot and project slimmed Antigravity configs (`mcp_config.json`, `skills.json`, `plugins.json`, and global `config.json`).
     Sync {
-        /// Target Antigravity config directory (defaults to `<workspace>/.agents`).
+        /// Target projection scope (`workspace` or `global`).
+        #[arg(long, value_enum, default_value = "workspace")]
+        scope: ScopeArg,
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents` or `~/.gemini/config`).
         #[arg(long)]
         config_root: Option<PathBuf>,
+        /// Run live MCP `tools/list` indexing before classifying and projecting.
+        #[arg(long)]
+        index: bool,
     },
 
     /// Verify SHA-256 checksums and restore original Antigravity configs from snapshot.
     Restore {
-        /// Target Antigravity config directory (defaults to `<workspace>/.agents`).
+        /// Target projection scope (`workspace` or `global`).
+        #[arg(long, value_enum, default_value = "workspace")]
+        scope: ScopeArg,
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents` or `~/.gemini/config`).
         #[arg(long)]
         config_root: Option<PathBuf>,
     },
@@ -171,14 +206,34 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
             mcp_server::serve_stdio(app).await
         }
-        Command::Sync { config_root } => {
+        Command::Index { server, force } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let manifest = commands::run_sync(&app, config_root)?;
+            let summary = commands::run_index(&app, server, force).await?;
+            commands::write_json_stdout(&summary)
+        }
+        Command::Sync {
+            scope,
+            config_root,
+            index,
+        } => {
+            let mut app = runtime::AppRuntime::load(workspace.clone(), cli.config.clone())?;
+            if index {
+                let summary = commands::run_index(&app, None, false).await?;
+                tracing::info!(
+                    probed_servers = summary.probed_servers,
+                    skipped_fresh = summary.skipped_fresh,
+                    discovered_tools = summary.discovered_tools,
+                    failed_servers = summary.failed_servers.len(),
+                    "pre-sync live MCP indexing complete"
+                );
+                app = runtime::AppRuntime::load(workspace, cli.config)?;
+            }
+            let manifest = commands::run_sync(&app, scope.into(), config_root)?;
             commands::write_json_stdout(&manifest)
         }
-        Command::Restore { config_root } => {
+        Command::Restore { scope, config_root } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let manifest = commands::run_restore(&app, config_root)?;
+            let manifest = commands::run_restore(&app, scope.into(), config_root)?;
             commands::write_json_stdout(&manifest)
         }
         Command::Find {

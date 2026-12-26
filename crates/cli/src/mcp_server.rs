@@ -1,6 +1,8 @@
 use crate::runtime::AppRuntime;
-use agy_lazy_contracts::{AgyLazyError, ErrorCode};
+use agy_lazy_contracts::{AgyLazyError, ErrorCode, McpTransportPort};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -11,6 +13,38 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// Never emits non-protocol text to `stdout`; all diagnostics go strictly to `stderr`.
 pub async fn serve_stdio(app: AppRuntime) -> Result<(), AgyLazyError> {
+    let idle_timeout_sec = app.config.mcp_proxy.idle_timeout_sec;
+    let reaper_handle = if idle_timeout_sec > 0 {
+        let transport = Arc::clone(&app.transport);
+        let interval_sec = (idle_timeout_sec / 2).clamp(1, 30);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_sec));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let reaped = transport.shutdown_idle().await;
+                if reaped > 0 {
+                    tracing::debug!(reaped, "reaped idle downstream MCP sessions");
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let result = serve_loop(&app).await;
+
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    app.shutdown_transport().await;
+    result
+}
+
+async fn serve_loop(app: &AppRuntime) -> Result<(), AgyLazyError> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -27,7 +61,7 @@ pub async fn serve_stdio(app: AppRuntime) -> Result<(), AgyLazyError> {
         }
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_message(&app, msg).await,
+            Ok(msg) => handle_message(app, msg).await,
             Err(err) => Some(jsonrpc_error(
                 Value::Null,
                 -32700,
@@ -61,7 +95,6 @@ pub async fn serve_stdio(app: AppRuntime) -> Result<(), AgyLazyError> {
         }
     }
 
-    app.shutdown_transport().await;
     Ok(())
 }
 

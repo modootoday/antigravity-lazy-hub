@@ -7,4 +7,7 @@ pub mod adapter;
 pub mod integrity;
 pub mod projection;
 
-pub use adapter::{AntigravityAdapter, DEFAULT_TARGET_FILES, SNAPSHOT_MANIFEST_FILENAME};
+pub use adapter::{
+    AntigravityAdapter, DEFAULT_GLOBAL_TARGET_FILES, DEFAULT_TARGET_FILES, INVENTORY_FILENAME,
+    SNAPSHOT_MANIFEST_FILENAME,
+};

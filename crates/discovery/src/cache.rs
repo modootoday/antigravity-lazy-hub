@@ -103,7 +103,7 @@ impl SchemaCache {
     }
 }
 
-pub(crate) fn current_unix_sec() -> u64 {
+pub fn current_unix_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
