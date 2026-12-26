@@ -3,9 +3,11 @@ use agy_lazy_contracts::{
     McpServerConfig, McpToolDescriptor, McpTransportKind,
 };
 use agy_lazy_discovery::{
-    current_unix_sec, estimate_tokens, is_self_server, merge_inventory, parse_mcp_config,
-    parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest, AntigravityDiscovery,
-    CacheLookup, DiscoveryOptions, SchemaCache,
+    current_unix_sec, discover_direct_skill_dirs, estimate_tokens, is_official_marketplace,
+    is_self_server, merge_inventory, parse_agy_plugin_list_json, parse_mcp_config,
+    parse_mcp_config_detailed, parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
+    scan_plugin_capabilities, AntigravityDiscovery, CacheLookup, DiscoveryOptions,
+    PluginExternalMeta, SchemaCache, OFFICIAL_MARKETPLACES,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -72,22 +74,36 @@ fn rejects_malformed_skill_frontmatter() {
 }
 
 #[test]
-fn parses_stdio_and_streamable_http_and_rejects_legacy_server_url() {
+fn parses_stdio_and_streamable_http_including_server_url_and_unknown_keys() {
     let json = r#"{
       "mcpServers": {
         "github": {
           "command": "npx",
           "args": ["-y", "@modelcontextprotocol/server-github"],
-          "env": { "GITHUB_TOKEN": "redacted" }
+          "env": { "GITHUB_TOKEN": "redacted" },
+          "timeoutSeconds": 60,
+          "tools": ["list_issues"],
+          "variables": { "region": "us" }
         },
         "remote": {
           "url": "https://mcp.example.com/mcp",
           "headers": { "Authorization": "Bearer token" }
+        },
+        "stitch": {
+          "serverUrl": "https://stitch.googleapis.com/mcp",
+          "oauth": { "clientId": "abc" },
+          "authProviderType": "google_oauth",
+          "timeoutSeconds": 30
+        },
+        "disabled-srv": {
+          "command": "node",
+          "args": ["nope.js"],
+          "disabled": true
         }
       }
     }"#;
     let servers = parse_mcp_config(json, "workspace").expect("parse valid mcp_config");
-    assert_eq!(servers.len(), 2);
+    assert_eq!(servers.len(), 3);
     assert_eq!(servers[0].name, "github");
     assert_eq!(servers[0].source, "workspace");
     assert!(matches!(
@@ -99,15 +115,29 @@ fn parses_stdio_and_streamable_http_and_rejects_legacy_server_url() {
         servers[1].transport,
         McpTransportKind::StreamableHttp { .. }
     ));
+    assert_eq!(servers[2].name, "stitch");
+    assert!(matches!(
+        servers[2].transport,
+        McpTransportKind::StreamableHttp { ref url, .. }
+            if url == "https://stitch.googleapis.com/mcp"
+    ));
 
-    let legacy = r#"{ "mcpServers": { "old": { "serverUrl": "https://old.example.com/sse" } } }"#;
-    let err = parse_mcp_config(legacy, "global").expect_err("must reject legacy serverUrl");
-    assert_eq!(err.code, ErrorCode::DiscoveryParseError);
-    assert!(err.message.contains("serverUrl"));
+    let detailed = parse_mcp_config_detailed(json, "global", None).expect("detailed parse");
+    assert_eq!(detailed.len(), 3);
+    assert!(!detailed[0].oauth_managed);
+    assert!(!detailed[1].oauth_managed);
+    assert!(detailed[2].oauth_managed);
 
     let both = r#"{ "mcpServers": { "bad": { "command": "x", "url": "https://x" } } }"#;
     assert_eq!(
         parse_mcp_config(both, "global").unwrap_err().code,
+        ErrorCode::DiscoveryParseError
+    );
+
+    let both_urls =
+        r#"{ "mcpServers": { "bad": { "url": "https://x", "serverUrl": "https://y" } } }"#;
+    assert_eq!(
+        parse_mcp_config(both_urls, "global").unwrap_err().code,
         ErrorCode::DiscoveryParseError
     );
 
@@ -116,6 +146,285 @@ fn parses_stdio_and_streamable_http_and_rejects_legacy_server_url() {
         parse_mcp_config(neither, "global").unwrap_err().code,
         ErrorCode::DiscoveryParseError
     );
+}
+
+#[test]
+fn expands_plugin_root_and_preserves_unknown_placeholders() {
+    let tmp = TempDir::new().expect("tempdir");
+    let plugin_root = tmp.path().join("my-plugin");
+    let json = r#"{
+      "mcpServers": {
+        "runner": {
+          "command": "${PLUGIN_ROOT}/bin/server",
+          "args": ["--cfg", "${PLUGIN_ROOT}/cfg.json", "--token", "${MY_API_TOKEN}"],
+          "env": {
+            "ROOT": "${PLUGIN_ROOT}",
+            "SECRET": "${KEEP_ME}"
+          }
+        },
+        "managed-http": {
+          "url": "https://api.cloudflare.com/mcp",
+          "timeoutSeconds": 45
+        },
+        "static-http": {
+          "url": "https://api.cloudflare.com/mcp",
+          "headers": { "Authorization": "Bearer static-key" }
+        },
+        "oauth-stdio": {
+          "command": "node",
+          "args": ["auth.js"],
+          "authProviderType": "oauth2"
+        }
+      }
+    }"#;
+    let parsed = parse_mcp_config_detailed(json, "global:plugin:my-plugin", Some(&plugin_root))
+        .expect("parse with PLUGIN_ROOT");
+    let root_str = plugin_root.to_string_lossy().into_owned();
+
+    let runner = parsed.iter().find(|p| p.config.name == "runner").unwrap();
+    assert!(!runner.oauth_managed);
+    match &runner.config.transport {
+        McpTransportKind::Stdio { command, args, env } => {
+            assert_eq!(command, &format!("{root_str}/bin/server"));
+            assert_eq!(
+                args,
+                &vec![
+                    "--cfg".to_string(),
+                    format!("{root_str}/cfg.json"),
+                    "--token".to_string(),
+                    "${MY_API_TOKEN}".to_string(),
+                ]
+            );
+            assert_eq!(env.get("ROOT").map(String::as_str), Some(root_str.as_str()));
+            assert_eq!(env.get("SECRET").map(String::as_str), Some("${KEEP_ME}"));
+        }
+        _ => panic!("expected stdio"),
+    }
+
+    assert!(
+        parsed
+            .iter()
+            .find(|p| p.config.name == "managed-http")
+            .unwrap()
+            .oauth_managed
+    );
+    assert!(
+        !parsed
+            .iter()
+            .find(|p| p.config.name == "static-http")
+            .unwrap()
+            .oauth_managed
+    );
+    assert!(
+        parsed
+            .iter()
+            .find(|p| p.config.name == "oauth-stdio")
+            .unwrap()
+            .oauth_managed
+    );
+}
+
+#[test]
+fn warns_and_continues_on_malformed_plugin_files_and_skips_disabled_plugins() {
+    let tmp = TempDir::new().expect("tempdir");
+    let global_dir = tmp.path().join("global");
+
+    // Broken plugin: malformed mcp_config.json + malformed SKILL.md
+    write_file(
+        &global_dir.join("plugins/broken/mcp_config.json"),
+        "{ not valid json",
+    );
+    write_file(
+        &global_dir.join("plugins/broken/skills/bad-skill/SKILL.md"),
+        "no frontmatter here",
+    );
+
+    // Disabled plugin via plugin.json
+    write_file(
+        &global_dir.join("plugins/off-plugin/plugin.json"),
+        r#"{ "name": "off-plugin", "disabled": true }"#,
+    );
+    write_file(
+        &global_dir.join("plugins/off-plugin/skills/off-skill/SKILL.md"),
+        "---\nname: off-skill\ndescription: Should be skipped\n---\nBody\n",
+    );
+    write_file(
+        &global_dir.join("plugins/off-plugin/mcp_config.json"),
+        r#"{ "mcpServers": { "off-srv": { "command": "node" } } }"#,
+    );
+
+    // Healthy plugin using ${PLUGIN_ROOT} and serverUrl
+    write_file(
+        &global_dir.join("plugins/good/skills/ok-skill/SKILL.md"),
+        "---\nname: ok-skill\ndescription: Works cleanly\n---\nBody\n",
+    );
+    write_file(
+        &global_dir.join("plugins/good/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "good-stdio": { "command": "${PLUGIN_ROOT}/run.sh", "args": [] },
+            "good-oauth": { "serverUrl": "https://stitch.googleapis.com/mcp", "oauth": {} },
+            "good-disabled": { "command": "never", "disabled": true }
+          }
+        }"#,
+    );
+
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: false,
+            include_global: true,
+            extra_skill_dirs: vec![],
+            extra_mcp_configs: vec![],
+            schema_cache_ttl_sec: 3600,
+        },
+        workspace_start_dir: None,
+        global_config_dir: Some(global_dir),
+        cache_dir: None,
+        now_unix_sec: Some(1_000),
+    });
+
+    let bundle = discovery
+        .discover_sync()
+        .expect("scan must succeed despite malformed plugin");
+    let skill_names: Vec<&str> = bundle.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(skill_names, vec!["ok-skill"]);
+
+    let server_names: Vec<&str> = bundle.servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(server_names, vec!["good-oauth", "good-stdio"]);
+    match &bundle.servers[1].transport {
+        McpTransportKind::Stdio { command, .. } => {
+            assert!(!command.contains("${PLUGIN_ROOT}"));
+            assert!(command.ends_with("/run.sh"));
+        }
+        _ => panic!("expected stdio"),
+    }
+}
+
+#[test]
+fn scans_plugin_capabilities_marketplace_and_direct_skill_dirs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // Official marketplace helper
+    assert_eq!(
+        OFFICIAL_MARKETPLACES,
+        &[
+            "antigravity-plugins-official",
+            "antigravity-plugins-partners"
+        ]
+    );
+    assert!(is_official_marketplace(Some(
+        "antigravity-plugins-official"
+    )));
+    assert!(is_official_marketplace(Some(
+        "antigravity-plugins-partners"
+    )));
+    assert!(!is_official_marketplace(Some("community")));
+    assert!(!is_official_marketplace(None));
+
+    // Plugin list JSON parsing: array shape and { "plugins": [...] } shape
+    let parsed_arr = parse_agy_plugin_list_json(
+        r#"[
+          { "name": "stitch", "source": "antigravity-plugins-official", "enabled": true },
+          { "name": "legacy", "marketplace": "custom", "enabled": false }
+        ]"#,
+    );
+    assert_eq!(
+        parsed_arr.get("stitch").unwrap().marketplace.as_deref(),
+        Some("antigravity-plugins-official")
+    );
+    assert_eq!(parsed_arr.get("legacy").unwrap().enabled, Some(false));
+
+    let parsed_obj = parse_agy_plugin_list_json(
+        r#"{ "plugins": [{ "name": "cf", "marketplace": "antigravity-plugins-partners", "enabled": true }] }"#,
+    );
+    assert_eq!(
+        parsed_obj.get("cf").unwrap().marketplace.as_deref(),
+        Some("antigravity-plugins-partners")
+    );
+    assert!(parse_agy_plugin_list_json("not json").is_empty());
+
+    // Rich plugin with hooks, rules, agents, sidecars, themes, OAuth server, and skills
+    write_file(&root.join("plugins/rich/hooks.json"), "{}");
+    write_file(&root.join("plugins/rich/rules.md"), "# Rules");
+    write_file(&root.join("plugins/rich/agents/helper.md"), "# Agent");
+    fs::create_dir_all(root.join("plugins/rich/sidecars")).unwrap();
+    fs::create_dir_all(root.join("plugins/rich/themes")).unwrap();
+    write_file(
+        &root.join("plugins/rich/skills/s1/SKILL.md"),
+        "---\nname: s1\ndescription: d\n---\nbody\n",
+    );
+    write_file(
+        &root.join("plugins/rich/mcp_config.json"),
+        r#"{ "mcpServers": { "oauth-srv": { "serverUrl": "https://stitch.googleapis.com/mcp" }, "plain": { "command": "npx" } } }"#,
+    );
+
+    // Sidecar/themes declared in plugin.json + malformed mcp_config.json (warn-and-continue)
+    write_file(
+        &root.join("plugins/manifest-caps/plugin.json"),
+        r#"{ "name": "manifest-caps", "marketplace": "antigravity-plugins-partners", "sidecar": true, "themes": ["dark"] }"#,
+    );
+    write_file(&root.join("plugins/manifest-caps/hooks/h.json"), "{}");
+    write_file(&root.join("plugins/manifest-caps/rules/r.md"), "# Rule");
+    write_file(
+        &root.join("plugins/manifest-caps/mcp_config.json"),
+        "{ broken",
+    );
+
+    let mut ext = BTreeMap::new();
+    ext.insert(
+        "rich".to_string(),
+        PluginExternalMeta {
+            marketplace: Some("antigravity-plugins-official".to_string()),
+            enabled: Some(true),
+        },
+    );
+
+    let caps = scan_plugin_capabilities(root, &ext).expect("scan capabilities");
+    assert_eq!(caps.len(), 2);
+
+    let mc = caps
+        .iter()
+        .find(|c| c.plugin_name == "manifest-caps")
+        .unwrap();
+    assert_eq!(
+        mc.marketplace.as_deref(),
+        Some("antigravity-plugins-partners")
+    );
+    assert!(mc.has_hooks);
+    assert!(mc.has_rules);
+    assert!(!mc.has_agents);
+    assert!(mc.has_sidecars);
+    assert!(mc.has_themes);
+    assert_eq!(mc.mcp_server_count, 0);
+
+    let rich = caps.iter().find(|c| c.plugin_name == "rich").unwrap();
+    assert_eq!(
+        rich.marketplace.as_deref(),
+        Some("antigravity-plugins-official")
+    );
+    assert!(rich.has_hooks);
+    assert!(rich.has_rules);
+    assert!(rich.has_agents);
+    assert!(rich.has_sidecars);
+    assert!(rich.has_themes);
+    assert_eq!(rich.skill_count, 1);
+    assert_eq!(rich.mcp_server_count, 2);
+    assert_eq!(rich.oauth_managed_servers, vec!["oauth-srv"]);
+
+    // Direct skill dirs discovery
+    write_file(
+        &root.join("skills/zeta/SKILL.md"),
+        "---\nname: zeta\ndescription: z\n---\nbody\n",
+    );
+    write_file(
+        &root.join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\ndescription: a\n---\nbody\n",
+    );
+    fs::create_dir_all(root.join("skills/not-a-skill")).unwrap();
+    write_file(&root.join("skills/README.md"), "ignore me");
+
+    assert_eq!(discover_direct_skill_dirs(root), vec!["alpha", "zeta"]);
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::protection::extract_source_plugin;
 use agy_lazy_contracts::{
     AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, ManagedInventory, McpServerConfig,
     McpTransportKind, PinTier, ProjectionPlan,
@@ -11,6 +12,8 @@ pub(crate) fn render_projected_file(
     relative_path: &str,
     plan: &ProjectionPlan,
     existing_bytes: Option<&[u8]>,
+    effective_keep_servers: &[McpServerConfig],
+    effective_disable_plugins: &[String],
 ) -> Result<Vec<u8>, AgyLazyError> {
     let normalized = relative_path.replace('\\', "/");
     let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
@@ -22,10 +25,10 @@ pub(crate) fn render_projected_file(
         .collect();
 
     let value = match file_name {
-        "mcp_config.json" => render_mcp_config(&plan.meta_server, &plan.pinned_servers),
+        "mcp_config.json" => render_mcp_config(&plan.meta_server, effective_keep_servers),
         "skills.json" => render_skills_config(&pinned_only, &plan.inventory),
-        "plugins.json" => render_plugins_config(&pinned_only, &plan.pinned_servers),
-        "config.json" => merge_global_config(existing_bytes, &plan.disable_plugins)?,
+        "plugins.json" => render_plugins_config(&pinned_only, effective_keep_servers),
+        "config.json" => merge_global_config(existing_bytes, effective_disable_plugins)?,
         _ => json!({
             "managedBy": plan.meta_server.name,
             "pinned": pinned_only.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
@@ -63,11 +66,12 @@ pub(crate) fn validate_disable_plugins(disable_plugins: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Renders official `mcp_config.json` containing every pinned server and the unified `meta_server`.
-/// `meta_server` is inserted last so its canonical config cannot be shadowed by a pinned entry.
-fn render_mcp_config(meta_server: &McpServerConfig, pinned_servers: &[McpServerConfig]) -> Value {
+/// Renders official `mcp_config.json` containing every retained (pinned + whitelisted) server
+/// and the unified `meta_server`. `meta_server` is inserted last so its canonical config cannot
+/// be shadowed by another entry.
+fn render_mcp_config(meta_server: &McpServerConfig, keep_servers: &[McpServerConfig]) -> Value {
     let mut servers = Map::new();
-    for server in pinned_servers {
+    for server in keep_servers {
         servers.insert(server.name.clone(), encode_mcp_server(server));
     }
     servers.insert(meta_server.name.clone(), encode_mcp_server(meta_server));
@@ -183,16 +187,16 @@ fn derive_skill_location(source: &str, skill_name: &str) -> (String, String) {
 }
 
 /// Renders official `plugins.json`: `{ "entries": [...] }` (`{ "entries": [] }` when none pinned).
-fn render_plugins_config(pinned: &[&CatalogItem], pinned_servers: &[McpServerConfig]) -> Value {
+fn render_plugins_config(pinned: &[&CatalogItem], keep_servers: &[McpServerConfig]) -> Value {
     let mut pinned_plugins: BTreeSet<String> = BTreeSet::new();
 
     for item in pinned {
-        if let Some(plugin) = extract_plugin_name(&item.source) {
+        if let Some(plugin) = extract_source_plugin(&item.source) {
             pinned_plugins.insert(plugin.to_string());
         }
     }
-    for server in pinned_servers {
-        if let Some(plugin) = extract_plugin_name(&server.source) {
+    for server in keep_servers {
+        if let Some(plugin) = extract_source_plugin(&server.source) {
             pinned_plugins.insert(plugin.to_string());
         }
     }
@@ -207,13 +211,6 @@ fn render_plugins_config(pinned: &[&CatalogItem], pinned_servers: &[McpServerCon
     };
 
     json!({ "entries": entries })
-}
-
-fn extract_plugin_name(source: &str) -> Option<&str> {
-    source
-        .strip_prefix("workspace:plugin:")
-        .or_else(|| source.strip_prefix("global:plugin:"))
-        .filter(|name| !name.trim().is_empty())
 }
 
 /// Non-destructively merges `plugins.<name>.enabled = false` into an existing global `config.json`

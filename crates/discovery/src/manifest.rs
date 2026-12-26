@@ -3,6 +3,30 @@ use agy_lazy_contracts::{AgyLazyError, McpServerConfig, McpTransportKind};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Known managed MCP endpoint hosts that default to OAuth/managed auth when no explicit
+/// static credential header (`Authorization`, `X-API-Key`, `Api-Key`) is configured.
+const MANAGED_MCP_HOST_SUFFIXES: &[&str] = &[
+    "googleapis.com",
+    "cloudflare.com",
+    "githubcopilot.com",
+    "notion.com",
+    "linear.app",
+    "figma.com",
+    "supabase.com",
+    "atlassian.com",
+    "stripe.com",
+    "vercel.com",
+    "sentry.io",
+];
+
+/// Parsed MCP server entry along with whether it carries OAuth/managed MCP markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMcpServer {
+    pub config: McpServerConfig,
+    pub oauth_managed: bool,
+}
 
 /// Filter rules parsed from `skills.json` or `plugins.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -55,11 +79,25 @@ pub fn parse_plugins_manifest(raw: &str) -> Result<ManifestFilter, AgyLazyError>
 }
 
 /// Parse an Antigravity `mcp_config.json` document into canonical `McpServerConfig` entries.
-///
-/// Supports strictly Stdio (`command`, optional `args`, `env`) and Streamable HTTP
-/// (`url`, optional `headers`) transports. Legacy HTTP+SSE fields such as `serverUrl`
-/// are rejected per [[sot:agy-lazy/agy-adapter-contract]].
 pub fn parse_mcp_config(raw: &str, source: &str) -> Result<Vec<McpServerConfig>, AgyLazyError> {
+    Ok(parse_mcp_config_detailed(raw, source, None)?
+        .into_iter()
+        .map(|entry| entry.config)
+        .collect())
+}
+
+/// Parse an Antigravity `mcp_config.json` document with optional `${PLUGIN_ROOT}` expansion
+/// and OAuth/managed MCP marker detection.
+///
+/// Accepts Stdio (`command`, optional `args`, `env`) and Streamable HTTP (`url` or `serverUrl`,
+/// optional `headers`). Unknown Antigravity-specific keys (`timeoutSeconds`, `tools`, `variables`,
+/// `oauth`, `authProviderType`, `disabled`, etc.) are ignored cleanly. Servers with
+/// `disabled: true` are skipped.
+pub fn parse_mcp_config_detailed(
+    raw: &str,
+    source: &str,
+    plugin_root: Option<&Path>,
+) -> Result<Vec<ParsedMcpServer>, AgyLazyError> {
     let root: Value = serde_json::from_str(raw)
         .map_err(|err| parse_err(format!("invalid mcp_config.json: {err}")))?;
 
@@ -86,53 +124,145 @@ pub fn parse_mcp_config(raw: &str, source: &str) -> Result<Vec<McpServerConfig>,
             ))
         })?;
 
-        if spec.contains_key("serverUrl") {
-            return Err(parse_err(format!(
-                "mcp_config.json server '{name}' uses unsupported legacy field 'serverUrl'; use 'url' for Streamable HTTP"
-            )));
+        if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
         }
 
         let has_command = spec.contains_key("command");
         let has_url = spec.contains_key("url");
+        let has_server_url = spec.contains_key("serverUrl");
 
-        let transport = match (has_command, has_url) {
-            (true, true) => {
+        let has_oauth_obj = spec.get("oauth").is_some_and(Value::is_object);
+        let has_auth_provider = spec
+            .get("authProviderType")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let (transport, oauth_managed) = match (has_command, has_url, has_server_url) {
+            (true, true, _) | (true, _, true) => {
                 return Err(parse_err(format!(
-                    "mcp_config.json server '{name}' cannot specify both 'command' and 'url'"
+                    "mcp_config.json server '{name}' cannot specify both 'command' and 'url'/'serverUrl'"
                 )));
             }
-            (false, false) => {
+            (false, true, true) => {
                 return Err(parse_err(format!(
-                    "mcp_config.json server '{name}' must specify either 'command' (Stdio) or 'url' (Streamable HTTP)"
+                    "mcp_config.json server '{name}' cannot specify both 'url' and 'serverUrl'"
                 )));
             }
-            (true, false) => {
-                let command = require_non_empty_string(spec.get("command"), name, "command")?;
-                let args = parse_string_vec(spec.get("args"), name, "args")?;
-                let env = parse_string_map(spec.get("env"), name, "env")?;
-                McpTransportKind::Stdio { command, args, env }
+            (false, false, false) => {
+                return Err(parse_err(format!(
+                    "mcp_config.json server '{name}' must specify either 'command' (Stdio) or 'url'/'serverUrl' (Streamable HTTP)"
+                )));
             }
-            (false, true) => {
-                let url = require_non_empty_string(spec.get("url"), name, "url")?;
+            (true, false, false) => {
+                let raw_cmd = require_non_empty_string(spec.get("command"), name, "command")?;
+                let command = expand_plugin_root(&raw_cmd, plugin_root);
+                let args = parse_string_vec(spec.get("args"), name, "args")?
+                    .into_iter()
+                    .map(|a| expand_plugin_root(&a, plugin_root))
+                    .collect();
+                let env = parse_string_map(spec.get("env"), name, "env")?
+                    .into_iter()
+                    .map(|(k, v)| (k, expand_plugin_root(&v, plugin_root)))
+                    .collect();
+                let oauth_managed = has_oauth_obj || has_auth_provider;
+                (
+                    McpTransportKind::Stdio { command, args, env },
+                    oauth_managed,
+                )
+            }
+            (false, url_present, server_url_present) => {
+                let field = if server_url_present {
+                    "serverUrl"
+                } else {
+                    "url"
+                };
+                let raw_url = require_non_empty_string(spec.get(field), name, field)?;
+                let url = expand_plugin_root(&raw_url, plugin_root);
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return Err(parse_err(format!(
-                        "mcp_config.json server '{name}' url must start with http:// or https://"
+                        "mcp_config.json server '{name}' {field} must start with http:// or https://"
                     )));
                 }
                 let headers = parse_string_map(spec.get("headers"), name, "headers")?;
-                McpTransportKind::StreamableHttp { url, headers }
+                let managed_host = url_present && is_managed_http_endpoint(&url, &headers);
+                let oauth_managed =
+                    server_url_present || has_oauth_obj || has_auth_provider || managed_host;
+                (
+                    McpTransportKind::StreamableHttp { url, headers },
+                    oauth_managed,
+                )
             }
         };
 
-        servers.push(McpServerConfig {
-            name: name.clone(),
-            transport,
-            source: source.to_string(),
+        servers.push(ParsedMcpServer {
+            config: McpServerConfig {
+                name: name.clone(),
+                transport,
+                source: source.to_string(),
+            },
+            oauth_managed,
         });
     }
 
-    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    servers.sort_by(|a, b| a.config.name.cmp(&b.config.name));
     Ok(servers)
+}
+
+/// Expands `${PLUGIN_ROOT}` occurrences with `plugin_root` while leaving all other
+/// `${...}` placeholders untouched.
+fn expand_plugin_root(input: &str, plugin_root: Option<&Path>) -> String {
+    let Some(root) = plugin_root else {
+        return input.to_string();
+    };
+    if !input.contains("${PLUGIN_ROOT}") {
+        return input.to_string();
+    }
+    let root_str = root.to_string_lossy();
+    input.replace("${PLUGIN_ROOT}", root_str.as_ref())
+}
+
+fn is_managed_http_endpoint(url: &str, headers: &BTreeMap<String, String>) -> bool {
+    if has_explicit_static_auth(headers) {
+        return false;
+    }
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    MANAGED_MCP_HOST_SUFFIXES.iter().any(|suffix| {
+        lower == *suffix
+            || (lower.ends_with(suffix)
+                && lower.as_bytes().get(lower.len() - suffix.len() - 1) == Some(&b'.'))
+    })
+}
+
+fn has_explicit_static_auth(headers: &BTreeMap<String, String>) -> bool {
+    headers.iter().any(|(k, v)| {
+        if v.trim().is_empty() {
+            return false;
+        }
+        let lower = k.to_ascii_lowercase();
+        lower == "authorization" || lower == "x-api-key" || lower == "api-key"
+    })
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        return Some(&host_port[..=end]);
+    }
+    let host = host_port.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
 }
 
 fn require_non_empty_string(
