@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/config.schema.json",
+  "title": "agy-lazy Configuration Schema",
+  "description": "Canonical configuration schema for hybrid pinning tiers, Lua sandbox quotas, MCP proxy timeouts, Antigravity adapter snapshots, and telemetry thresholds.",
+  "type": "object",
+  "required": ["schema_version", "pinning", "lua_policy", "mcp_proxy", "adapter", "telemetry"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include_workspace": { "type": "boolean", "default": true },
+        "include_global": { "type": "boolean", "default": true },
+        "extra_skill_dirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "extra_mcp_configs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "schema_cache_ttl_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3600
+        }
+      }
+    },
+    "pinning": {
+      "type": "object",
+      "required": ["default_tier", "pinned", "excluded", "max_pinned_tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "default_tier": {
+          "type": "string",
+          "enum": ["lazy", "excluded"],
+          "default": "lazy"
+        },
+        "pinned": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "excluded": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "max_pinned_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16384,
+          "default": 2000
+        },
+        "max_meta_tool_tokens": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 1000,
+          "default": 400
+        }
+      }
+    },
+    "lua_policy": {
+      "type": "object",
+      "required": ["enabled", "instruction_limit", "memory_limit_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "script_path": { "type": "string" },
+        "instruction_limit": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 10000000,
+          "default": 100000
+        },
+        "memory_limit_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 67108864,
+          "default": 4194304
+        }
+      }
+    },
+    "mcp_proxy": {
+      "type": "object",
+      "required": ["idle_timeout_sec", "call_timeout_ms", "max_concurrent_servers"],
+      "additionalProperties": false,
+      "properties": {
+        "idle_timeout_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "default": 300
+        },
+        "call_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000
+        },
+        "max_concurrent_servers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 8
+        }
+      }
+    },
+    "adapter": {
+      "type": "object",
+      "required": ["mode", "snapshot_dir"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "const": "projection"
+        },
+        "snapshot_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verify_checksums_on_restore": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "required": ["enabled", "baseline_turns", "min_net_savings_ratio"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "log_path": { "type": "string" },
+        "baseline_turns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 5
+        },
+        "min_net_savings_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.3
+        },
+        "promote_after_searches": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 3
+        }
+      }
+    }
+  }
+}

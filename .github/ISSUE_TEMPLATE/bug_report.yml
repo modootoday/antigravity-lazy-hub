@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a defect in agy-lazy specs, schemas, core engine, or Antigravity adapter
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of the defect and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact commands, configuration snippet (no secrets!), and error code (`AGY_LAZY_*`).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Tag
+      placeholder: e.g. v0.1.0-rc.1
+    validations:
+      required: true

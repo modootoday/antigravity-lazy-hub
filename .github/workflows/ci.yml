@@ -1,0 +1,144 @@
+name: ci
+
+# PR-gated CI following modootoday/x.ws.github standards:
+# - Only pull_request (main) and workflow_dispatch (no duplicate push: [main]).
+# - Private repositories run on org self-hosted Linux runners ($0/min);
+#   Public repositories automatically switch to GitHub-hosted ubuntu-24.04.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  SPECFOLD_VERSION: "0.7.2"
+
+jobs:
+  canon:
+    name: specfold canon & guards
+    runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Ensure pinned specfold 0.7.2
+        id: specfold
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v specfold >/dev/null 2>&1 && specfold --version | grep -Eq "^spec ${SPECFOLD_VERSION//./\\.}([^0-9]|$)"; then
+            echo "Using preinstalled specfold ${SPECFOLD_VERSION}"
+            echo "bin=$(command -v specfold)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SPECFOLD_DIR="$RUNNER_TEMP/specfold-${SPECFOLD_VERSION}"
+          mkdir -p "$SPECFOLD_DIR"
+          cd "$SPECFOLD_DIR"
+          archive="specfold-x86_64-unknown-linux-gnu.tar.gz"
+          base_url="https://github.com/modootoday/specfold/releases/download/v${SPECFOLD_VERSION}"
+          curl -fsSL -O "${base_url}/${archive}"
+          curl -fsSL -O "${base_url}/${archive}.sha256"
+          sha256sum -c "${archive}.sha256"
+          tar -xzf "${archive}"
+          bin_path="$(find "$SPECFOLD_DIR" -type f -name specfold | head -n 1)"
+          test -n "$bin_path"
+          chmod +x "$bin_path"
+          echo "bin=$bin_path" >> "$GITHUB_OUTPUT"
+
+      - name: specfold --no-local check
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+        run: '"$SPECFOLD_BIN" --no-local check'
+
+      - name: specfold check --guards
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+        run: '"$SPECFOLD_BIN" check --guards'
+
+      - name: specfold guard over PR range
+        if: github.event_name == 'pull_request'
+        env:
+          SPECFOLD_BIN: ${{ steps.specfold.outputs.bin }}
+          BASE_REF: ${{ github.base_ref }}
+        run: '"$SPECFOLD_BIN" guard --range "origin/${BASE_REF}..HEAD"'
+
+  hygiene:
+    name: schema & repo hygiene
+    runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure jsonschema is installed
+        shell: bash
+        run: |
+          python3 -c "import jsonschema" 2>/dev/null \
+            || python3 -m pip install --quiet --break-system-packages jsonschema \
+            || python3 -m pip install --quiet jsonschema
+
+      - name: Validate JSON files and Draft 2020-12 schemas
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          json_files = [
+              *sorted(pathlib.Path("schemas").glob("*.json")),
+              *sorted(pathlib.Path(".github/rulesets").glob("*.json")),
+              pathlib.Path(".github/labels.json"),
+              pathlib.Path(".security-audit/secrets-tracked.json"),
+          ]
+          for p in json_files:
+              if not p.exists():
+                  print(f"MISSING: {p}", file=sys.stderr)
+                  sys.exit(1)
+              data = json.loads(p.read_text(encoding="utf-8"))
+              print(f"OK JSON: {p}")
+              if p.parent.name == "schemas":
+                  try:
+                      import jsonschema
+                      jsonschema.Draft202012Validator.check_schema(data)
+                      print(f"OK Draft 2020-12: {p}")
+                  except ImportError:
+                      assert data.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
+                      print(f"WARN jsonschema not installed; checked $schema header for {p}")
+          PY
+
+      - name: Forbid flat technical-layer directories (utils/helpers/common/misc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=$(find . -maxdepth 4 -type d \( -name utils -o -name helpers -o -name common -o -name misc \) -not -path './.git/*' -not -path './target/*' -not -path './node_modules/*')
+          if [ -n "$bad" ]; then
+            echo "::error::Forbidden flat directory detected:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: no forbidden flat directories"
+
+      - name: Conditional Rust checks (activates in Phase 2 when Cargo.toml exists)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.toml ]; then
+            echo "Phase 1 (Spec-First): Cargo.toml absent — skipping Rust checks."
+            exit 0
+          fi
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked

@@ -1,0 +1,5 @@
+# Pinned for modootoday self-hosted runner toolchain auto-selection (Phase 2+).
+# Zero Rust source code is present during Phase 1 (Spec-First Gate 1).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
