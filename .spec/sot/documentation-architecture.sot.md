@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/documentation-architecture
 title: "Documentation Architecture: Human Canon, AI Assets, and Local Tier"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:28Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]

@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/meta-tool-protocol
 title: "Unified Meta-Tool Protocol: lazy_find, lazy_inspect, lazy_call"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:30Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -32,14 +32,32 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
 - `lazy_find` caps `summary` at 200 characters and returns opaque `next_cursor` tokens whenever `total > limit`.
 - `lazy_inspect` enforces `max_chars` and sets `truncated: true` rather than silently dumping oversized schemas or skill bodies into context.
 
-### 3. Standard Error Envelope
+### 3. `lazy_call` Semantics (`skill` vs `mcp_tool`)
+
+- **`kind: "skill"`:** Resolves purely from the indexed `SKILL.md` runbook and **never spawns a downstream MCP process** (`spawned_cold: false`). Returns `ok: true` with `content` conforming to `$defs/skillCallContent`:
+  - `instructions` (`string`): runbook body loaded from `SKILL.md` (subject to bounded size checks).
+  - `references` (`string[]`): associated reference paths declared or discovered alongside the skill.
+  - `arguments` (`object`): echoed caller arguments for agent execution context.
+  - `source` (`string`, optional): plugin or workspace namespace owning the skill.
+- **`kind: "mcp_tool"`:** Validates that the item is not `excluded`, lazily spawns the downstream MCP server if not already running (recording `spawned_cold: true` on cold start, `false` when reusing a warm server), forwards `arguments` with `timeout_ms`, and returns the downstream JSON result in `content`.
+- On failure (`ok: false`), `error` is required and conforms to `$defs/errorEnvelope`.
+
+### 4. Standard Error Envelope
 
 - Failures return `ok: false` with `error: { code, message, retryable, details? }` conforming to `^AGY_LAZY_[A-Z0-9]+_[A-Z0-9_]+$`:
   - `AGY_LAZY_ROUTER_NOT_FOUND` (unknown `id`)
   - `AGY_LAZY_ROUTER_TIMEOUT` (`retryable: true`)
   - `AGY_LAZY_ROUTER_SPAWN_FAILED` (downstream MCP startup failure)
+  - `AGY_LAZY_ROUTER_CONCURRENCY_LIMIT` (`retryable: true`, active server cap reached)
+  - `AGY_LAZY_ROUTER_TRANSPORT_ERROR` (`retryable: true`, Stdio or Streamable HTTP failure)
   - `AGY_LAZY_POLICY_DENIED` (excluded tier or Lua policy block)
-  - `AGY_LAZY_SCHEMA_INVALID` (argument validation failure)
+  - `AGY_LAZY_POLICY_SANDBOX_ERROR` (Lua sandbox error/quota failure surfaced when explicitly requested)
+  - `AGY_LAZY_SCHEMA_INVALID` (argument or payload validation failure)
+  - `AGY_LAZY_DISCOVERY_PARSE_ERROR` (malformed `SKILL.md` or MCP config fixture)
+  - `AGY_LAZY_CONFIG_INVALID` (configuration schema violation)
+  - `AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH` (`restore` SHA-256 verification failure)
+  - `AGY_LAZY_ADAPTER_SNAPSHOT_INVALID` (missing or malformed `snapshot.json` manifest)
+  - `AGY_LAZY_ADAPTER_IO_ERROR` (snapshot or projection filesystem failure)
 
 ## Why
 

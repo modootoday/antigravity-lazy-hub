@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/snapshot.schema.json",
+  "title": "agy-lazy Snapshot Manifest Schema",
+  "description": "Canonical Draft 2020-12 contract for snapshot.json created by agy-lazy sync and verified by agy-lazy restore.",
+  "type": "object",
+  "required": ["version", "created_at", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["relative_path", "original_exists", "sha256", "backup_file"],
+        "additionalProperties": false,
+        "properties": {
+          "relative_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "original_exists": {
+            "type": "boolean"
+          },
+          "sha256": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "backup_file": {
+            "type": ["string", "null"],
+            "minLength": 1
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "original_exists": { "const": true } },
+              "required": ["original_exists"]
+            },
+            "then": {
+              "properties": {
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "backup_file": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "original_exists": { "const": false } },
+              "required": ["original_exists"]
+            },
+            "then": {
+              "properties": {
+                "sha256": { "type": "null" },
+                "backup_file": { "type": "null" }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

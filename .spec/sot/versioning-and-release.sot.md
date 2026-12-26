@@ -1,9 +1,9 @@
 ---
 id: sot:agy-lazy/versioning-and-release
 title: "Versioning and Release: SemVer 2.0.0, Pre-1.0 Zero-Legacy, RC-to-GA Gates, and GitHub Releases"
-status: draft
+status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T19:09:20Z
+updated: 2026-12-26T19:38:29Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]

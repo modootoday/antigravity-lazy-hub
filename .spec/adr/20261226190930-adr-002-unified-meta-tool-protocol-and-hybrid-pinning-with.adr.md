@@ -1,9 +1,9 @@
 ---
 id: adr:agy-lazy/20261226190930
 title: "ADR-002: Unified Meta-Tool Protocol and Hybrid Pinning with Net Token Savings"
-status: draft
+status: active
 created: 2026-12-26T19:09:30Z
-updated: 2026-12-26T19:09:30Z
+updated: 2026-12-26T19:38:31Z
 tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---

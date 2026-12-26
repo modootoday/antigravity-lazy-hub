@@ -1,9 +1,9 @@
 ---
 id: adr:agy-lazy/20261226190934
 title: "ADR-004: Repository Governance, git/gh Workflow, Runner Switching CI, SemVer/RC/GA, and Releases"
-status: draft
+status: active
 created: 2026-12-26T19:09:34Z
-updated: 2026-12-26T19:09:34Z
+updated: 2026-12-26T19:38:32Z
 tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
