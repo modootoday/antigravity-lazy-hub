@@ -1,0 +1,1025 @@
+#![forbid(unsafe_code)]
+#![deny(warnings, dead_code, unused_imports, deprecated)]
+
+//! End-to-end integration tests for `agy-lazy` CLI and MCP JSON-RPC 2.0 server,
+//! plus the reproducible 5-turn token savings benchmark.
+//!
+//! Uses `harness = false` so the test binary itself acts as a zero-dependency,
+//! cross-platform Stdio mock MCP server when `AGY_LAZY_RUN_MOCK_MCP=1` is set.
+
+use agy_lazy_contracts::{McpServerConfig, McpToolDescriptor, McpTransportKind};
+use agy_lazy_discovery::SchemaCache;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const AGY_LAZY_BIN: &str = env!("CARGO_BIN_EXE_agy-lazy");
+const MOCK_ENV_FLAG: &str = "AGY_LAZY_RUN_MOCK_MCP";
+const MOCK_SPAWN_LOG_ENV: &str = "AGY_LAZY_MOCK_SPAWN_LOG";
+
+fn main() {
+    if std::env::var_os(MOCK_ENV_FLAG).is_some() {
+        run_mock_mcp_server();
+        return;
+    }
+
+    let fixture = Fixture::create();
+
+    test_doctor_checks(&fixture);
+    test_mcp_stdio_roundtrip_and_lazy_spawn(&fixture);
+    test_five_turn_token_benchmark(&fixture);
+    test_sync_restore_and_tamper_fail_closed(&fixture);
+
+    eprintln!("PASS: all 4 E2E integration suites succeeded");
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform mock Stdio MCP server (JSON-RPC 2.0)
+// ---------------------------------------------------------------------------
+
+fn run_mock_mcp_server() {
+    if let Ok(log_path) = std::env::var(MOCK_SPAWN_LOG_ENV) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = writeln!(file, "spawn pid={}", std::process::id());
+        }
+    }
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut call_seq: u64 = 0;
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = msg.get("id").cloned() else {
+            // Notification (e.g. notifications/initialized)
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "mock-mcp",
+                        "version": "0.1.0"
+                    }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/call" => {
+                call_seq += 1;
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": serde_json::to_string(&json!({
+                                    "tool": name,
+                                    "arguments": arguments,
+                                    "server_pid": std::process::id(),
+                                    "call_seq": call_seq
+                                })).unwrap()
+                            }
+                        ],
+                        "structuredContent": {
+                            "tool": name,
+                            "arguments": arguments,
+                            "server_pid": std::process::id(),
+                            "call_seq": call_seq
+                        }
+                    }
+                })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unknown method: {method}") }
+            }),
+        };
+
+        let line = format!("{}\n", serde_json::to_string(&response).unwrap());
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Realistic Antigravity workspace fixture (12 skills + 12 MCP tools = 24 items)
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    workspace: PathBuf,
+    agents_dir: PathBuf,
+    config_path: PathBuf,
+    spawn_log: PathBuf,
+    orig_mcp_config: Vec<u8>,
+    orig_skills_json: Vec<u8>,
+    orig_plugins_json: Vec<u8>,
+}
+
+impl Fixture {
+    fn create() -> Self {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let workspace = tmp.path().to_path_buf();
+        let agents_dir = workspace.join(".agents");
+        let skills_dir = agents_dir.join("skills");
+        let config_dir = workspace.join(".agy-lazy");
+        let cache_dir = config_dir.join("cache");
+        let spawn_log = workspace.join("mock_spawns.log");
+
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 12 realistic Antigravity SKILL.md entries with multi-paragraph runbooks.
+        let skills = [
+            (
+                "git-workflow",
+                "Git branching, commit conventions, and PR review checklist.",
+                "git core",
+            ),
+            (
+                "deploy-pipeline",
+                "Deploy service releases to staging and production safely.",
+                "ops deploy",
+            ),
+            (
+                "db-migration",
+                "Execute zero-downtime relational schema migrations and rollback checks.",
+                "ops database",
+            ),
+            (
+                "incident-triage",
+                "Triage production outages, severity labels, and pager handoffs.",
+                "ops incident",
+            ),
+            (
+                "security-audit",
+                "Review dependencies, secrets scanning, and least-privilege IAM policies.",
+                "security audit",
+            ),
+            (
+                "perf-profiling",
+                "Profile CPU flamegraphs, allocations, and tail latency regressions.",
+                "perf observability",
+            ),
+            (
+                "api-contract",
+                "Validate OpenAPI and JSON Schema Draft 2020-12 compatibility.",
+                "api schema",
+            ),
+            (
+                "release-notes",
+                "Assemble SemVer changelog entries and release readiness summaries.",
+                "release docs",
+            ),
+            (
+                "docker-build",
+                "Build multi-arch distroless container images with reproducible layers.",
+                "infra docker",
+            ),
+            (
+                "k8s-rollout",
+                "Inspect Kubernetes deployment rollouts, probes, and pod logs.",
+                "infra k8s",
+            ),
+            (
+                "log-analysis",
+                "Correlate structured JSONL logs and trace spans across services.",
+                "observability logs",
+            ),
+            (
+                "test-matrix",
+                "Configure unit, contract, and cross-platform integration test matrices.",
+                "qa testing",
+            ),
+        ];
+
+        for (name, desc, tags) in skills {
+            let dir = skills_dir.join(name);
+            let refs = dir.join("references");
+            fs::create_dir_all(&refs).unwrap();
+            let body = format!(
+                "# {name} Runbook\n\n\
+                 ## Purpose\n{desc}\n\n\
+                 ## Checklist\n\
+                 1. Verify workspace preconditions, active environment target, and credentials before starting `{name}`.\n\
+                 2. Run read-only dry-run diagnostics and capture structured evidence logs to attach to the change record.\n\
+                 3. Execute the primary workflow step with bounded timeouts and monitor error budgets closely.\n\
+                 4. Validate post-conditions, smoke-test affected endpoints, and inspect structured telemetry metrics.\n\
+                 5. Document outcome, anomalies, and exact rollback commands if any invariant regresses.\n\n\
+                 ## Safety Notes\n\
+                 Always prefer minimal reversible edits, confirm blast radius with peers, and avoid destructive mutations \
+                 without explicit human approval and verified backups.\n"
+            );
+            let tags_yaml = tags
+                .split_whitespace()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let skill_md = format!(
+                "---\nname: {name}\ndescription: {desc}\ntags: [{tags_yaml}]\n---\n\n{body}"
+            );
+            fs::write(dir.join("SKILL.md"), skill_md).unwrap();
+            fs::write(
+                refs.join("checklist.md"),
+                format!("# {name} detailed checklist\n- Verify invariants\n"),
+            )
+            .unwrap();
+        }
+
+        let current_exe = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut mock_env = BTreeMap::new();
+        mock_env.insert(MOCK_ENV_FLAG.to_string(), "1".to_string());
+        mock_env.insert(
+            MOCK_SPAWN_LOG_ENV.to_string(),
+            spawn_log.to_string_lossy().into_owned(),
+        );
+
+        let server_ops = McpServerConfig {
+            name: "mock-ops".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: current_exe.clone(),
+                args: vec![],
+                env: mock_env.clone(),
+            },
+            source: "workspace".to_string(),
+        };
+        let server_docs = McpServerConfig {
+            name: "mock-docs".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: current_exe,
+                args: vec![],
+                env: mock_env,
+            },
+            source: "workspace".to_string(),
+        };
+
+        let mcp_config_val = json!({
+            "mcpServers": {
+                "mock-ops": {
+                    "command": match &server_ops.transport {
+                        McpTransportKind::Stdio { command, .. } => command.as_str(),
+                        _ => unreachable!(),
+                    },
+                    "args": [],
+                    "env": {
+                        MOCK_ENV_FLAG: "1",
+                        MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                    }
+                },
+                "mock-docs": {
+                    "command": match &server_docs.transport {
+                        McpTransportKind::Stdio { command, .. } => command.as_str(),
+                        _ => unreachable!(),
+                    },
+                    "args": [],
+                    "env": {
+                        MOCK_ENV_FLAG: "1",
+                        MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                    }
+                }
+            }
+        });
+        let orig_mcp_config = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&mcp_config_val).unwrap()
+        )
+        .into_bytes();
+        let orig_skills_json =
+            b"{\n  \"skills\": [\"git-workflow\", \"deploy-pipeline\", \"db-migration\"]\n}\n"
+                .to_vec();
+        let orig_plugins_json = b"{\n  \"plugins\": [\"ops-pack\", \"docs-pack\"]\n}\n".to_vec();
+
+        fs::write(agents_dir.join("mcp_config.json"), &orig_mcp_config).unwrap();
+        fs::write(agents_dir.join("skills.json"), &orig_skills_json).unwrap();
+        fs::write(agents_dir.join("plugins.json"), &orig_plugins_json).unwrap();
+
+        // Populate schema cache with 12 realistic MCP tool descriptors (zero spawn discovery).
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cache = SchemaCache::new(cache_dir, 3600);
+
+        let ops_tools = [
+            (
+                "deploy_service",
+                "Deploy a versioned service artifact to the target environment.",
+                "ops deploy",
+            ),
+            (
+                "rollback_service",
+                "Roll back a deployed service to a prior immutable digest.",
+                "ops rollback",
+            ),
+            (
+                "query_metrics",
+                "Run a time-series aggregation query for latency and error rates.",
+                "ops metrics",
+            ),
+            (
+                "inspect_logs",
+                "Fetch structured JSONL application logs filtered by severity.",
+                "ops logs",
+            ),
+            (
+                "scale_replicas",
+                "Adjust deployment replica count within cluster safety caps.",
+                "ops scale",
+            ),
+            (
+                "danger_wipe",
+                "Destructive wipe operation blocked by pinning policy.",
+                "ops danger blocked",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, desc, tags)| rich_tool("mock-ops", name, desc, tags))
+        .collect::<Vec<_>>();
+
+        let docs_tools = [
+            (
+                "search_rfc",
+                "Search engineering RFC documents and architecture records.",
+                "docs rfc",
+            ),
+            (
+                "render_openapi",
+                "Render validated OpenAPI specifications into markdown tables.",
+                "docs api",
+            ),
+            (
+                "check_links",
+                "Verify internal and external markdown hyperlinks for rot.",
+                "docs qa",
+            ),
+            (
+                "diff_schema",
+                "Compute semantic diffs between Draft 2020-12 JSON schemas.",
+                "docs schema",
+            ),
+            (
+                "summarize_pr",
+                "Generate structured change summaries from pull request diffs.",
+                "docs pr",
+            ),
+            (
+                "lookup_runbook",
+                "Retrieve operational runbooks matching a service alert code.",
+                "docs runbook",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, desc, tags)| rich_tool("mock-docs", name, desc, tags))
+        .collect::<Vec<_>>();
+
+        cache.store(&server_ops, &ops_tools, now_sec).unwrap();
+        cache.store(&server_docs, &docs_tools, now_sec).unwrap();
+
+        // Lua 5.4 dynamic policy script.
+        let policy_path = config_dir.join("policy.lua");
+        fs::write(
+            &policy_path,
+            r#"
+function classify(item, ctx)
+  if item.tags then
+    for _, t in ipairs(item.tags) do
+      if t == "blocked" then return "excluded" end
+      if t == "core" then return "pinned" end
+    end
+  end
+  return "lazy"
+end
+"#,
+        )
+        .unwrap();
+
+        let config_path = config_dir.join("config.toml");
+        let config_toml = r#"
+schema_version = 1
+
+[discovery]
+include_workspace = true
+include_global = false
+extra_skill_dirs = []
+extra_mcp_configs = []
+schema_cache_ttl_sec = 3600
+
+[pinning]
+default_tier = "lazy"
+pinned = ["skill:git-workflow"]
+excluded = ["mcp:mock-ops:danger_wipe"]
+max_pinned_tokens = 2000
+max_meta_tool_tokens = 400
+
+[lua_policy]
+enabled = true
+script_path = "policy.lua"
+instruction_limit = 100000
+memory_limit_bytes = 4194304
+
+[mcp_proxy]
+idle_timeout_sec = 300
+call_timeout_ms = 10000
+max_concurrent_servers = 4
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[telemetry]
+enabled = true
+baseline_turns = 5
+min_net_savings_ratio = 0.30
+promote_after_searches = 3
+"#;
+        fs::write(&config_path, config_toml).unwrap();
+
+        Self {
+            _tmp: tmp,
+            workspace,
+            agents_dir,
+            config_path,
+            spawn_log,
+            orig_mcp_config,
+            orig_skills_json,
+            orig_plugins_json,
+        }
+    }
+
+    fn base_cmd(&self) -> Command {
+        let mut cmd = Command::new(AGY_LAZY_BIN);
+        cmd.arg("--workspace")
+            .arg(&self.workspace)
+            .arg("--config")
+            .arg(&self.config_path);
+        cmd
+    }
+
+    fn spawn_count(&self) -> usize {
+        match fs::read_to_string(&self.spawn_log) {
+            Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
+            Err(_) => 0,
+        }
+    }
+}
+
+fn rich_tool(server: &str, name: &str, desc: &str, tags: &str) -> McpToolDescriptor {
+    let schema = json!({
+        "type": "object",
+        "required": ["target", "environment"],
+        "additionalProperties": false,
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": format!("Canonical identifier for the {name} operation target."),
+                "examples": ["billing-api", "payments-worker"]
+            },
+            "environment": {
+                "type": "string",
+                "enum": ["dev", "staging", "production"],
+                "description": "Execution environment enforcing policy checks and approval gates."
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": true,
+                "description": "When true, simulate all changes without mutating downstream state."
+            },
+            "reason": {
+                "type": "string",
+                "description": "Audit log justification recorded alongside the execution trace."
+            },
+            "labels": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional routing metadata labels forwarded to the downstream server."
+            }
+        },
+        "example": {
+            "target": "billing-api",
+            "environment": "staging",
+            "dry_run": true,
+            "reason": "scheduled release validation"
+        }
+    });
+    let serialized = serde_json::to_string(&schema).unwrap();
+    let est_tokens = ((desc.len() + serialized.len()) as f64 / 4.0).ceil() as u64;
+    McpToolDescriptor {
+        id: format!("mcp:{server}:{name}"),
+        server_name: server.to_string(),
+        name: name.to_string(),
+        source: server.to_string(),
+        summary: desc.to_string(),
+        description: desc.to_string(),
+        input_schema: schema,
+        tags: tags.split_whitespace().map(str::to_string).collect(),
+        estimated_tokens: est_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: `doctor`
+// ---------------------------------------------------------------------------
+
+fn test_doctor_checks(fixture: &Fixture) {
+    let output = fixture
+        .base_cmd()
+        .arg("doctor")
+        .output()
+        .expect("run doctor");
+    assert!(
+        output.status.success(),
+        "doctor failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON stdout");
+    assert_eq!(doc["ok"], json!(true));
+    assert_eq!(doc["version"], json!(env!("CARGO_PKG_VERSION")));
+    let checks = doc["checks"].as_array().expect("checks array");
+    let meta = checks
+        .iter()
+        .find(|c| c["name"] == "meta_tool_budget")
+        .expect("meta_tool_budget check");
+    assert_eq!(meta["tool_count"], json!(3));
+    assert!(meta["estimated_tokens"].as_u64().unwrap() < 400);
+    assert!(checks.iter().all(|c| c["ok"] == json!(true)));
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: `serve` MCP stdio round-trip, zero spawn, cold->warm reuse
+// ---------------------------------------------------------------------------
+
+fn test_mcp_stdio_roundtrip_and_lazy_spawn(fixture: &Fixture) {
+    let mut child = fixture
+        .base_cmd()
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agy-lazy serve");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, frame: Value| {
+        let line = format!("{}\n", serde_json::to_string(&frame).unwrap());
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = |stdout: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).expect("read RPC line");
+        assert!(n > 0, "unexpected EOF from agy-lazy serve stdout");
+        serde_json::from_str(&line).expect("strict JSON-RPC line on stdout")
+    };
+
+    // 1. initialize + notifications/initialized + ping
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    let init = recv(&mut stdout);
+    assert_eq!(init["result"]["protocolVersion"], json!("2025-03-26"));
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
+
+    send(
+        &mut stdin,
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send(
+        &mut stdin,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    let ping = recv(&mut stdout);
+    assert_eq!(ping["id"], json!(2));
+    assert_eq!(ping["result"], json!({}));
+
+    // 2. tools/list -> exact 3 meta-tools (< 400 tokens)
+    send(
+        &mut stdin,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    );
+    let list_resp = recv(&mut stdout);
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tool_names, vec!["lazy_find", "lazy_inspect", "lazy_call"]);
+
+    let tools_json = serde_json::to_string(tools).unwrap();
+    let bytes_est = (tools_json.len() as f64 / 3.5).ceil() as u64;
+    let chars_est = (tools_json.chars().count() as f64 / 3.5).ceil() as u64;
+    assert!(bytes_est < 400, "meta-tool bytes/3.5={bytes_est} >= 400");
+    assert!(chars_est < 400, "meta-tool chars/3.5={chars_est} >= 400");
+    eprintln!(
+        "META_TOOL_METRICS={}",
+        json!({
+            "tool_count": tools.len(),
+            "serialized_bytes": tools_json.len(),
+            "tokens_bytes_div_3_5": bytes_est,
+            "tokens_chars_div_3_5": chars_est
+        })
+    );
+
+    // 3. lazy_find (shared keyword touching excluded tool -> total stays accurate)
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_find",
+                "arguments": { "query": "ops", "limit": 20 }
+            }
+        }),
+    );
+    let find_ops = recv(&mut stdout);
+    assert_eq!(find_ops["result"]["isError"], json!(false));
+    let find_ops_body = &find_ops["result"]["structuredContent"];
+    let ops_items = find_ops_body["items"].as_array().unwrap();
+    assert!(ops_items
+        .iter()
+        .all(|i| i["id"] != "mcp:mock-ops:danger_wipe"));
+    assert_eq!(
+        find_ops_body["total"].as_u64().unwrap() as usize,
+        ops_items.len()
+    );
+
+    // 4. lazy_find for deploy
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_find",
+                "arguments": { "query": "deploy service", "limit": 5 }
+            }
+        }),
+    );
+    let find_deploy = recv(&mut stdout);
+    assert_eq!(find_deploy["result"]["isError"], json!(false));
+
+    // 5. lazy_inspect MCP tool (no examples) and Skill
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_inspect",
+                "arguments": { "id": "mcp:mock-ops:deploy_service", "include_examples": false }
+            }
+        }),
+    );
+    let inspect_mcp = recv(&mut stdout);
+    assert_eq!(inspect_mcp["result"]["isError"], json!(false));
+    let schema_str =
+        serde_json::to_string(&inspect_mcp["result"]["structuredContent"]["input_schema"]).unwrap();
+    assert!(!schema_str.contains("examples"));
+    assert!(!schema_str.contains("\"example\""));
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_inspect",
+                "arguments": { "id": "skill:deploy-pipeline" }
+            }
+        }),
+    );
+    let inspect_skill = recv(&mut stdout);
+    assert_eq!(inspect_skill["result"]["isError"], json!(false));
+
+    // ZERO cold spawns during find and inspect!
+    assert_eq!(
+        fixture.spawn_count(),
+        0,
+        "lazy_find / lazy_inspect must never spawn downstream MCP servers"
+    );
+
+    // 6. lazy_call on skill -> zero spawn, spawned_cold: false
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": {
+                    "id": "skill:deploy-pipeline",
+                    "arguments": { "env": "staging" }
+                }
+            }
+        }),
+    );
+    let call_skill = recv(&mut stdout);
+    assert_eq!(call_skill["result"]["isError"], json!(false));
+    assert_eq!(call_skill["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(
+        call_skill["result"]["structuredContent"]["kind"],
+        json!("skill")
+    );
+    assert_eq!(
+        call_skill["result"]["structuredContent"]["spawned_cold"],
+        json!(false)
+    );
+    assert_eq!(fixture.spawn_count(), 0);
+
+    // 7. lazy_call on excluded tool -> AGY_LAZY_POLICY_DENIED, zero spawn
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": { "id": "mcp:mock-ops:danger_wipe", "arguments": {} }
+            }
+        }),
+    );
+    let call_excluded = recv(&mut stdout);
+    assert_eq!(call_excluded["result"]["isError"], json!(true));
+    assert_eq!(
+        call_excluded["result"]["structuredContent"]["error"]["code"],
+        json!("AGY_LAZY_POLICY_DENIED")
+    );
+    assert_eq!(
+        call_excluded["result"]["structuredContent"]["spawned_cold"],
+        json!(false)
+    );
+    assert_eq!(fixture.spawn_count(), 0);
+
+    // 8. lazy_call #1 on mcp_tool -> cold spawn (spawned_cold: true)
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": {
+                    "id": "mcp:mock-ops:deploy_service",
+                    "arguments": { "target": "billing-api", "environment": "staging" }
+                }
+            }
+        }),
+    );
+    let call1 = recv(&mut stdout);
+    assert_eq!(call1["result"]["isError"], json!(false));
+    assert_eq!(call1["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(
+        call1["result"]["structuredContent"]["spawned_cold"],
+        json!(true)
+    );
+    let pid1 = call1["result"]["structuredContent"]["content"]["structuredContent"]["server_pid"]
+        .as_u64()
+        .expect("server_pid");
+    let seq1 = call1["result"]["structuredContent"]["content"]["structuredContent"]["call_seq"]
+        .as_u64()
+        .expect("call_seq");
+    assert_eq!(seq1, 1);
+    assert_eq!(fixture.spawn_count(), 1);
+
+    // 9. lazy_call #2 on mcp_tool -> warm reuse (spawned_cold: false, same pid, seq 2)
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "lazy_call",
+                "arguments": {
+                    "id": "mcp:mock-ops:deploy_service",
+                    "arguments": { "target": "billing-api", "environment": "staging" }
+                }
+            }
+        }),
+    );
+    let call2 = recv(&mut stdout);
+    assert_eq!(call2["result"]["isError"], json!(false));
+    assert_eq!(call2["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(
+        call2["result"]["structuredContent"]["spawned_cold"],
+        json!(false)
+    );
+    let pid2 = call2["result"]["structuredContent"]["content"]["structuredContent"]["server_pid"]
+        .as_u64()
+        .expect("server_pid");
+    let seq2 = call2["result"]["structuredContent"]["content"]["structuredContent"]["call_seq"]
+        .as_u64()
+        .expect("call_seq");
+    assert_eq!(pid1, pid2);
+    assert_eq!(seq2, 2);
+    assert_eq!(fixture.spawn_count(), 1);
+
+    drop(stdin);
+    let status = child.wait().expect("wait agy-lazy serve");
+    assert!(status.success(), "agy-lazy serve exited with {status}");
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: 5-turn token savings benchmark & Draft 2020-12 schema conformance
+// ---------------------------------------------------------------------------
+
+fn test_five_turn_token_benchmark(fixture: &Fixture) {
+    let output = fixture
+        .base_cmd()
+        .args(["report", "--turns", "5"])
+        .output()
+        .expect("run report");
+    assert!(
+        output.status.success(),
+        "report failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&output.stdout).expect("report JSON");
+    let schema = load_schema("telemetry-report.schema.json");
+    let validator = jsonschema::draft202012::new(&schema).expect("compile telemetry schema");
+    if let Err(err) = validator.validate(&report) {
+        panic!("telemetry report failed Draft 2020-12 validation: {err}\n{report}");
+    }
+
+    assert_eq!(report["turns"], json!(5));
+    assert_eq!(report["inversion_detected"], json!(false));
+    let ratio = report["net_savings_ratio"].as_f64().expect("ratio");
+    assert!(
+        ratio >= 0.30,
+        "expected net_savings_ratio >= 0.30, got {ratio}: {report}"
+    );
+    assert!(report["net_savings_tokens"].as_i64().unwrap() > 0);
+    assert!(
+        report["baseline_static_tokens"].as_u64().unwrap()
+            > report["hybrid_tokens"].as_u64().unwrap()
+    );
+
+    eprintln!("BENCHMARK_JSON={}", serde_json::to_string(&report).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `sync`, `restore` byte-for-byte, tampered SHA-256 fail-closed
+// ---------------------------------------------------------------------------
+
+fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
+    // sync
+    let sync_out = fixture.base_cmd().arg("sync").output().expect("run sync");
+    assert!(
+        sync_out.status.success(),
+        "sync failed: stderr={}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&sync_out.stdout).expect("manifest JSON");
+    let snap_schema = load_schema("snapshot.schema.json");
+    let snap_validator =
+        jsonschema::draft202012::new(&snap_schema).expect("compile snapshot schema");
+    if let Err(err) = snap_validator.validate(&manifest) {
+        panic!("snapshot manifest failed Draft 2020-12 validation: {err}\n{manifest}");
+    }
+
+    // Verify projected files contain only agy-lazy MCP + pinned skill.
+    let proj_mcp: Value =
+        serde_json::from_slice(&fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    let mcp_keys: Vec<&String> = proj_mcp["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(mcp_keys, vec!["agy-lazy"]);
+
+    let proj_skills: Value =
+        serde_json::from_slice(&fs::read(fixture.agents_dir.join("skills.json")).unwrap()).unwrap();
+    let skill_ids: Vec<&str> = proj_skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(skill_ids, vec!["skill:git-workflow"]);
+
+    // restore -> byte-for-byte identical originals
+    let restore_out = fixture
+        .base_cmd()
+        .arg("restore")
+        .output()
+        .expect("run restore");
+    assert!(
+        restore_out.status.success(),
+        "restore failed: stderr={}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap(),
+        fixture.orig_mcp_config
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("skills.json")).unwrap(),
+        fixture.orig_skills_json
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("plugins.json")).unwrap(),
+        fixture.orig_plugins_json
+    );
+
+    // Re-sync, tamper a backup file, verify restore fails closed with zero partial restore.
+    let resync_out = fixture.base_cmd().arg("sync").output().expect("re-sync");
+    assert!(resync_out.status.success());
+    let projected_mcp_bytes = fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap();
+    let projected_skills_bytes = fs::read(fixture.agents_dir.join("skills.json")).unwrap();
+    let projected_plugins_bytes = fs::read(fixture.agents_dir.join("plugins.json")).unwrap();
+
+    let snapshot_dir = fixture.agents_dir.join(".agy-lazy").join("snapshots");
+    let manifest_disk: Value =
+        serde_json::from_slice(&fs::read(snapshot_dir.join("snapshot.json")).unwrap()).unwrap();
+    let backup_name = manifest_disk["entries"][0]["backup_file"]
+        .as_str()
+        .expect("backup_file");
+    let backup_path = snapshot_dir.join(backup_name);
+    let mut tampered = fs::read(&backup_path).unwrap();
+    tampered.push(b'X');
+    fs::write(&backup_path, &tampered).unwrap();
+
+    let bad_restore = fixture
+        .base_cmd()
+        .arg("restore")
+        .output()
+        .expect("tampered restore");
+    assert!(
+        !bad_restore.status.success(),
+        "restore must fail closed on tampered backup checksum"
+    );
+    let stderr_text = String::from_utf8_lossy(&bad_restore.stderr);
+    assert!(
+        stderr_text.contains("AGY_LAZY_ADAPTER_CHECKSUM_MISMATCH"),
+        "expected checksum mismatch error code, got: {stderr_text}"
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("mcp_config.json")).unwrap(),
+        projected_mcp_bytes
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("skills.json")).unwrap(),
+        projected_skills_bytes
+    );
+    assert_eq!(
+        fs::read(fixture.agents_dir.join("plugins.json")).unwrap(),
+        projected_plugins_bytes
+    );
+}
+
+fn load_schema(filename: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas")
+        .join(filename);
+    let raw = fs::read_to_string(&path).expect("schema file must exist");
+    serde_json::from_str(&raw).expect("schema JSON must parse")
+}

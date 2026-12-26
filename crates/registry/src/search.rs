@@ -100,6 +100,9 @@ pub(crate) fn rank_items<'a>(
     let mut total_tokens: usize = 0;
 
     for item in catalog.values() {
+        if item.tier == PinTier::Excluded {
+            continue;
+        }
         let doc = DocTokens::from_item(item);
         total_tokens += doc.total_len;
         for term in &unique_query_terms {
