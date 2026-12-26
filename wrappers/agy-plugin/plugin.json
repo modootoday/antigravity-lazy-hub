@@ -1,0 +1,14 @@
+{
+  "name": "agy-lazy",
+  "version": "0.1.0-rc.1",
+  "description": "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
+  "author": {
+    "name": "modootoday",
+    "url": "https://github.com/modootoday"
+  },
+  "homepage": "https://github.com/modootoday/antigravity-lazy-hub",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/modootoday/antigravity-lazy-hub"
+  }
+}

@@ -1,0 +1,91 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+  [string]$Version = "0.1.0-rc.1",
+  [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin")
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+if ($Version -notmatch '^\d+\.\d+\.\d+(-rc\.\d+)?$') {
+  throw "Invalid -Version '$Version'. Expected X.Y.Z or X.Y.Z-rc.N."
+}
+
+$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+if ($arch -ne [System.Runtime.InteropServices.Architecture]::X64) {
+  throw "Unsupported Windows architecture '$arch'. Only X64 (x86_64-pc-windows-msvc) release artifacts are published."
+}
+
+$repo = "modootoday/antigravity-lazy-hub"
+$target = "x86_64-pc-windows-msvc"
+$tag = "v$Version"
+$dirName = "agy-lazy-$tag-$target"
+$archive = "$dirName.zip"
+$baseUrl = "https://github.com/$repo/releases/download/$tag"
+
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-lazy-install-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tempDir | Out-Null
+
+try {
+  $archivePath = Join-Path $tempDir $archive
+  $sumsPath = Join-Path $tempDir "SHA256SUMS"
+
+  Write-Host "Downloading $archive..."
+  Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archive" -OutFile $archivePath
+  Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath
+
+  $expected = $null
+  foreach ($rawLine in (Get-Content -LiteralPath $sumsPath -Encoding UTF8)) {
+    $line = $rawLine.Trim()
+    if (-not $line -or $line.StartsWith("#")) {
+      continue
+    }
+    if ($line -notmatch '^([a-fA-F0-9]{64})\s+\*?(\S+)$') {
+      throw "Malformed SHA256SUMS entry: '$line'"
+    }
+    $digest = $Matches[1].ToLowerInvariant()
+    $name = $Matches[2]
+    if ($name -eq $archive) {
+      if ($null -ne $expected -and $expected -ne $digest) {
+        throw "Conflicting SHA256SUMS entries for '$archive'."
+      }
+      $expected = $digest
+    }
+  }
+
+  if ($null -eq $expected) {
+    throw "SHA256SUMS does not contain an entry for '$archive'."
+  }
+
+  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+  if ($actual -ne $expected) {
+    throw "SHA-256 verification failed for '$archive': expected $expected, got $actual."
+  }
+
+  $extractDir = Join-Path $tempDir "extract"
+  Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+
+  $binSrc = Join-Path $extractDir (Join-Path $dirName "agy-lazy.exe")
+  if (-not (Test-Path -LiteralPath $binSrc -PathType Leaf)) {
+    throw "Archive '$archive' did not contain expected '$dirName\agy-lazy.exe'."
+  }
+
+  if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+  }
+
+  $binDest = Join-Path $InstallDir "agy-lazy.exe"
+  Copy-Item -LiteralPath $binSrc -Destination $binDest -Force
+  Write-Host "Installed agy-lazy $Version to $binDest"
+
+  $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
+  if ($pathEntries -notcontains $InstallDir.TrimEnd('\')) {
+    Write-Warning "Add '$InstallDir' to your PATH to invoke agy-lazy directly."
+  }
+}
+finally {
+  if (Test-Path -LiteralPath $tempDir) {
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}

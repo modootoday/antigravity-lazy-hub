@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  parseSha256Sums,
+  sha256Buffer,
+  verifyArchiveChecksum,
+} from "../lib/checksum.mjs";
+import {
+  RELEASE_BASE_URL,
+  buildReleaseAsset,
+  resolveTarget,
+} from "../lib/platform.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const nodeWrapperRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(nodeWrapperRoot, "..", "..");
+const binEntry = path.join(nodeWrapperRoot, "bin", "agy-lazy.mjs");
+
+test("resolveTarget maps all 6 release targets accurately", () => {
+  const cases = [
+    {
+      input: { platform: "linux", arch: "x64" },
+      target: "x86_64-unknown-linux-musl",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "linux", arch: "x64", libc: "gnu" },
+      target: "x86_64-unknown-linux-gnu",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "linux", arch: "arm64" },
+      target: "aarch64-unknown-linux-gnu",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "darwin", arch: "arm64" },
+      target: "aarch64-apple-darwin",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "darwin", arch: "x64" },
+      target: "x86_64-apple-darwin",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "win32", arch: "x64" },
+      target: "x86_64-pc-windows-msvc",
+      archiveExt: ".zip",
+      binaryName: "agy-lazy.exe",
+      isWindows: true,
+    },
+  ];
+
+  for (const c of cases) {
+    assert.deepEqual(resolveTarget(c.input), {
+      target: c.target,
+      archiveExt: c.archiveExt,
+      binaryName: c.binaryName,
+      isWindows: c.isWindows,
+    });
+  }
+});
+
+test("resolveTarget fails closed on unsupported platforms or invalid libc", () => {
+  assert.throws(
+    () => resolveTarget({ platform: "win32", arch: "arm64" }),
+    /Unsupported platform\/arch/,
+  );
+  assert.throws(
+    () => resolveTarget({ platform: "freebsd", arch: "x64" }),
+    /Unsupported platform\/arch/,
+  );
+  assert.throws(
+    () => resolveTarget({ platform: "linux", arch: "ia32" }),
+    /Unsupported platform\/arch/,
+  );
+  assert.throws(
+    () => resolveTarget({ platform: "linux", arch: "x64", libc: "uclibc" }),
+    /Unsupported Linux x64 libc/,
+  );
+});
+
+test("buildReleaseAsset matches release workflow naming and rejects invalid versions", () => {
+  const win = resolveTarget({ platform: "win32", arch: "x64" });
+  const asset = buildReleaseAsset("0.1.0-rc.1", win);
+  assert.equal(asset.tag, "v0.1.0-rc.1");
+  assert.equal(
+    asset.archiveName,
+    "agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip",
+  );
+  assert.equal(
+    asset.archiveUrl,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.1/agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+  );
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.1/SHA256SUMS`);
+
+  assert.throws(() => buildReleaseAsset("v0.1.0", win), /Invalid agy-lazy version/);
+  assert.throws(() => buildReleaseAsset("0.1.0-alpha.1", win), /Invalid agy-lazy version/);
+});
+
+test("parseSha256Sums parses valid lines and rejects malformed or conflicting entries", () => {
+  const a = "a".repeat(64);
+  const b = "B".repeat(64);
+  const parsed = parseSha256Sums(
+    [
+      "# generated checksums",
+      "",
+      `${a}  agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip`,
+    ].join("\n"),
+  );
+
+  assert.equal(
+    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz"),
+    a,
+  );
+  assert.equal(
+    parsed.get("agy-lazy-v0.1.0-rc.1-x86_64-pc-windows-msvc.zip"),
+    "b".repeat(64),
+  );
+
+  assert.throws(
+    () => parseSha256Sums("not-a-valid-line"),
+    /Malformed SHA256SUMS entry/,
+  );
+  assert.throws(
+    () =>
+      parseSha256Sums(
+        `${a}  foo.tar.gz\n${"c".repeat(64)}  foo.tar.gz\n`,
+      ),
+    /Conflicting SHA256SUMS entries/,
+  );
+});
+
+test("verifyArchiveChecksum accepts matching digest and fails closed on mismatch or missing entry", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-lazy-sum-"));
+  try {
+    const archiveName = "agy-lazy-v0.1.0-rc.1-x86_64-unknown-linux-musl.tar.gz";
+    const archivePath = path.join(tmpDir, archiveName);
+    const payload = Buffer.from("agy-lazy-test-archive-bytes");
+    await fsp.writeFile(archivePath, payload);
+
+    const validDigest = sha256Buffer(payload);
+    const validSums = `${validDigest}  ${archiveName}\n`;
+    const actual = await verifyArchiveChecksum(
+      archivePath,
+      archiveName,
+      validSums,
+    );
+    assert.equal(actual, validDigest);
+
+    const wrongSums = `${"0".repeat(64)}  ${archiveName}\n`;
+    await assert.rejects(
+      () => verifyArchiveChecksum(archivePath, archiveName, wrongSums),
+      /SHA-256 verification failed/,
+    );
+
+    const missingSums = `${validDigest}  other-file.tar.gz\n`;
+    await assert.rejects(
+      () => verifyArchiveChecksum(archivePath, archiveName, missingSums),
+      /does not contain an entry/,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when missing", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-lazy-bin-"));
+  try {
+    const childCode = [
+      'import fs from "node:fs";',
+      'const input = fs.readFileSync(0, "utf8").trim();',
+      'const args = process.argv.slice(1);',
+      'process.stdout.write(`STDOUT:${input}:${args.join(" ")}\\n`);',
+      'process.stderr.write("STDERR:ok\\n");',
+      'process.exit(args.includes("--fail") ? 42 : 0);',
+    ].join("");
+
+    const ok = spawnSync(
+      process.execPath,
+      [binEntry, "--input-type=module", "-e", childCode, "--", "serve", "--check"],
+      {
+        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        input: "hello\n",
+        encoding: "utf8",
+      },
+    );
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(ok.stdout, "STDOUT:hello:serve --check\n");
+    assert.equal(ok.stderr, "STDERR:ok\n");
+
+    const fail = spawnSync(
+      process.execPath,
+      [binEntry, "--input-type=module", "-e", childCode, "--", "--fail"],
+      {
+        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        input: "boom\n",
+        encoding: "utf8",
+      },
+    );
+    assert.equal(fail.status, 42);
+    assert.equal(fail.stdout, "STDOUT:boom:--fail\n");
+    assert.equal(fail.stderr, "STDERR:ok\n");
+
+    const missing = spawnSync(process.execPath, [binEntry], {
+      env: { ...process.env, AGY_LAZY_BIN: path.join(tmpDir, "missing-bin") },
+      encoding: "utf8",
+    });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /does not exist/);
+
+    const empty = spawnSync(process.execPath, [binEntry], {
+      env: { ...process.env, AGY_LAZY_BIN: "   " },
+      encoding: "utf8",
+    });
+    assert.equal(empty.status, 1);
+    assert.match(empty.stderr, /empty/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("wrapper metadata enforces zero dependencies, plugin ID rule, and Cargo.toml version SSOT", () => {
+  const cargoToml = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
+  const versionMatch = cargoToml.match(
+    /\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m,
+  );
+  assert.ok(versionMatch, "Missing [workspace.package].version in Cargo.toml");
+  const workspaceVersion = versionMatch[1];
+
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(nodeWrapperRoot, "package.json"), "utf8"),
+  );
+  assert.equal(pkg.name, "@modootoday/agy-lazy");
+  assert.equal(pkg.version, workspaceVersion);
+  assert.equal(pkg.dependencies, undefined);
+
+  const plugin = JSON.parse(
+    fs.readFileSync(
+      path.join(repoRoot, "wrappers", "agy-plugin", "plugin.json"),
+      "utf8",
+    ),
+  );
+  assert.equal(plugin.name, "agy-lazy");
+  assert.equal(plugin.version, workspaceVersion);
+  assert.equal(plugin.name.startsWith("antigravity-"), false);
+});
