@@ -18,9 +18,10 @@ tags: [ai-drafted]
 | **Phase 1** | Gate 1 | `spec.toml`, 8 SoTs, 4 ADRs, 1 Plan, 3 JSON Schemas, root entry docs, `.agents/`, `.github/` CI/Release/Rulesets via PR #1 | — | In progress (PR #1) |
 | **Phase 2** | Gate 2 | Rust workspace (`contracts`, `discovery`, `registry`, `pinning`, `policy-lua`, `router`, `telemetry`, `cli`) + Lua 5.4 sandbox + unit/contract tests (Zero-Legacy) | `v0.1.0-rc.1` | Pending Gate 1 |
 | **Phase 3** | — | `agy-adapter` (`sync`/`restore`), thin wrappers (`agy-plugin`, `node`, `shell`), mock MCP integration tests, 5-turn net token savings evidence (`>= 30%`) | `v0.1.0` | Pending Phase 2 |
-| **Phase 4** | Gate 3 | Public repository switch (runner auto-switch verification), surface freeze, `v1.0.0-rc.N` -> `v1.0.0` GA release | `v1.0.0` | Pending Phase 3 |
+| **Phase 4** | Gate 3 | Surface freeze, `v1.0.0-rc.N` -> `v1.0.0` GA release | `v1.0.0` | Pending Phase 3 |
 
 ## Record
 
-- **2026-12-26 (Phase 0 -> Phase 1):** User approved all Gate 0 recommendations ("전부 권장안으로 승인"), mandating standard `git`/`gh` CLI (no `arks`) and SemVer 2.0.0 Pre-1.0 Zero-Legacy + strict RC/GA versioning procedures. Private repo `modootoday/antigravity-lazy-hub` created with squash-only linear history, auto-merge, and branch auto-delete.
+- **2026-12-26 (Phase 0 -> Phase 1):** User approved all Gate 0 recommendations ("전부 권장안으로 승인"), mandating standard `git`/`gh` CLI (no `arks`) and SemVer 2.0.0 Pre-1.0 Zero-Legacy + strict RC/GA versioning procedures. Repo `modootoday/antigravity-lazy-hub` created with squash-only linear history, auto-merge, and branch auto-delete.
+- **2026-12-26 (Phase 1 Public Open-Source Switch):** User confirmed the project is open source and directed switching `modootoday/antigravity-lazy-hub` to Public in Phase 1. CI automatically routes to GitHub-hosted `ubuntu-24.04` while retaining the `github.event.repository.private` dual-runner expression.
 - **Next Gate (Gate 1):** Human reviews and merges PR #1 (`spec/bootstrap-governance`), then promotes core SoTs and ADRs from `draft` to `active` before any production code is created under `crates/`.

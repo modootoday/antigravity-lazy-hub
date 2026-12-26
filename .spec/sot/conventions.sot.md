@@ -21,7 +21,7 @@ Governing decisions: [[adr:agy-lazy/20261226190928]], [[adr:agy-lazy/20261226190
 
 | Item | Pattern / Name | Notes |
 | --- | --- | --- |
-| GitHub Repository | `modootoday/antigravity-lazy-hub` | Private during `v0.x` bootstrap; public transition at Gate 3. |
+| GitHub Repository | `modootoday/antigravity-lazy-hub` | Public open-source repository (switched in Phase 1). |
 | CLI / Crate / Plugin ID | `agy-lazy` | Antigravity plugin IDs forbid `antigravity-`, `gemini-`, `claude-`, `cursor-` prefixes `[확인]`. |
 | npm Wrapper Package | `@modootoday/agy-lazy` | Zero-dependency ESM thin bootstrapper. |
 | SpecFold Root Owner | `agy-lazy` | Child kinds: `crate.<name>`, `wrapper.<name>`. |

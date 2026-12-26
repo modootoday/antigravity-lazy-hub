@@ -24,7 +24,7 @@ Governing decision: [[adr:agy-lazy/20261226190934]]. Agent boundaries: [[sot:agy
 | **Gate 0** | Research & Bootstrap Proposal | Org standards surveyed; stack, SpecFold version, protocol, and release model approved by `role:project-owner` (`[확인]`). |
 | **Gate 1** | Spec Canon Freeze | All 8 core SoTs, 4 ADRs, and Draft 2020-12 JSON schemas pass `specfold --no-local check` and `specfold check --guards` with 0 errors and are promoted from `draft` to `active` by a human decision maker. **No production code (`src/`, `crates/`, `wrappers/`) may be authored before Gate 1 passes.** |
 | **Gate 2** | Implementation & Verification | Bounded-context crates and thin wrappers built per [[sot:agy-lazy/conventions]] with Zero-Legacy enforcement ([[sot:agy-lazy/versioning-and-release]]). |
-| **Gate 3** | Public Switch & GA (`v1.0.0`) | `v1.0.0-rc.N` passes cross-OS matrix, token net savings evidence (`>= 30%` at 5-turn baseline) recorded, zero open drafts/legacy paths. |
+| **Gate 3** | GA Release (`v1.0.0`) | `v1.0.0-rc.N` passes cross-OS matrix, token net savings evidence (`>= 30%` at 5-turn baseline) recorded, zero open drafts/legacy paths. |
 
 ### 2. Roles & Ownership
 
@@ -52,12 +52,12 @@ Until a second human maintainer is assigned to a role, `role:project-owner` may 
 2. The PR description records the solo-operator self-approval reason and attaches a read-only `spec-reviewer` report.
 3. Two-person governance changes retain the `two-person-pending` label and tag.
 
-### 5. CI Runners & Private-to-Public Compatibility
+### 5. CI Runners & Dual-Visibility Compatibility
 
 - PR-gated CI triggers only on `pull_request` (`main`) and `workflow_dispatch` (no duplicate `push: [main]`).
 - Every CI job switches automatically via `github.event.repository.private`:
-  - **Private:** `modootoday` org self-hosted Linux runner (`vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci'`, `\$0/min` when on `datalab`).
-  - **Public:** GitHub-hosted `ubuntu-24.04` (required because org runner groups forbid public repos `[확인]`).
+  - **Public (current):** GitHub-hosted `ubuntu-24.04` (required because org runner groups forbid public repos `[확인]`).
+  - **Private (fork/mirror compatibility):** `modootoday` org self-hosted Linux runner (`vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci'`, `\$0/min` when on `datalab`).
 - Default job timeout is `10` minutes. Release builds follow [[sot:agy-lazy/versioning-and-release]].
 
 ## Why

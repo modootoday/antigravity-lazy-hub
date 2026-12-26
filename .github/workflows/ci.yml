@@ -82,6 +82,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Ensure jsonschema is installed
+        shell: bash
+        run: |
+          python3 -c "import jsonschema" 2>/dev/null \
+            || python3 -m pip install --quiet --break-system-packages jsonschema \
+            || python3 -m pip install --quiet jsonschema
+
       - name: Validate JSON files and Draft 2020-12 schemas
         shell: bash
         run: |
