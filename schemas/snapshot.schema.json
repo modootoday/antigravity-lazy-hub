@@ -65,6 +65,33 @@
           }
         ]
       }
+    },
+    "vault_entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["relative_path", "vault_rel_path", "sha256", "size_bytes"],
+        "additionalProperties": false,
+        "properties": {
+          "relative_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "vault_rel_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "default": []
     }
   }
 }

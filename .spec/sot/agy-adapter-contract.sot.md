@@ -3,7 +3,7 @@ id: sot:agy-lazy/agy-adapter-contract
 title: "Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T21:35:00Z
+updated: 2026-12-27T00:00:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -35,17 +35,24 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
   3. **`plugins.json`:** `{"entries": [...]}` (`{"entries": []}` when no plugins are pinned).
   4. **Global `config.json` (`scope == "global"` only):** non-destructively preserves unrelated top-level and plugin keys while setting `plugins.<name>.enabled = false` for non-pinned plugins. Hard rule: `agy-lazy` MUST NEVER be disabled.
 - **`ManagedInventory` (`<snapshot_dir>/inventory.json`, `schemas/inventory.schema.json`, Draft 2020-12):**
-  - Captures pre-sync `schema_version` (`const: 1`), `created_at` (RFC 3339 date-time), `scope` (`"workspace" | "global"`), `baseline_static_tokens` (integer `>= 0`), `servers[]` (full `McpServerConfig` objects), `skills[]` (full `SkillDescriptor` objects), and `disabled_plugins[]` (unique strings, never containing `"agy-lazy"`).
+  - Captures pre-sync `schema_version` (`const: 1`), `created_at` (RFC 3339 date-time), `scope` (`"workspace" | "global"`), `baseline_static_tokens` (integer `>= 0`), `servers[]` (full `McpServerConfig` objects), `skills[]` (full `SkillDescriptor` objects), `disabled_plugins[]` (unique strings, never containing `"agy-lazy"`), and optional `vaulted_skills[]` (metadata, relative source/vault paths, file counts, and lowercase 64-character hex SHA-256 digests for vaulted direct skills).
   - Eliminates `sync` -> `serve` self-recursion by letting `serve` load managed servers and skills from `inventory.json` instead of re-reading the projected `mcp_config.json`, while preserving pre-sync `baseline_static_tokens` for accurate telemetry reporting.
-- **`agy-lazy restore --scope <workspace|global>`** verifies snapshot SHA-256 checksums before restoring original `mcp_config.json`, `skills.json`, `plugins.json`, and (for global scope) `config.json` bit-for-bit. If `original_exists` was `false`, `restore` removes the projected file only after verifying the manifest structure.
+- **Protection, Official Marketplace Whitelist & Direct Skill Vaulting (`adapter.protection`):**
+  - **Self & Capability Protection (`protect_hooks_rules_agents`, default `true`):** `agy-lazy` itself (`self_plugin`) and any plugin containing hooks, rules, agents, sidecars, or themes (`has_hooks`, `has_rules`, `has_agents`, `has_sidecars`, `has_themes`) are never automatically disabled during `sync`.
+  - **Official Marketplace & OAuth/Managed MCP Whitelist (`whitelist_official_marketplace`, default `true`):** Plugins sourced from official marketplaces (`antigravity-plugins-official`, `antigravity-plugins-partners`) and MCP servers carrying OAuth or managed remote markers (such as `serverUrl`, `oauth`, or `authProviderType`), plus explicit operator allowlists (`protected_plugins`, `protected_servers`), are preserved in projected `mcp_config.json` and excluded from auto-disable (`official_marketplace`, `oauth_managed_mcp`, `explicit_plugin_allowlist`, `explicit_server_allowlist`).
+  - **Reversible Direct Skill Vaulting (`vault_direct_skills`, default `true`):** Loose non-pinned skill directories directly under `skills` are copied into `<snapshot_dir>/vault/skills/<name>` with strict relative-path validation (rejecting `..`, leading `/` or `\`, `:`, and `\0`) and SHA-256 digest verification before any original directory is removed. `restore` verifies every `vault_entries[]` SHA-256 digest before restoring vaulted directories bit-for-bit.
+- **Zero-Mutation Dry-Run (`sync --dry-run`):**
+  - `AdapterProjectionPort::dry_run_sync` returns a `SyncDryRunReport` describing `would_disable_plugins`, `protected_plugins`, `would_proxy_servers`, `whitelisted_servers`, `would_vault_skills`, estimated before/after tokens and savings, and `warnings` without mutating any config or snapshot file.
+- **`agy-lazy restore --scope <workspace|global>`** verifies snapshot SHA-256 checksums (including `vault_entries[]` when present) before restoring original `mcp_config.json`, `skills.json`, `plugins.json`, vaulted direct skill directories, and (for global scope) `config.json` bit-for-bit. If `original_exists` was `false`, `restore` removes the projected file only after verifying the manifest structure.
 - **`snapshot.json` Manifest Contract** (`schemas/snapshot.schema.json`, JSON Schema Draft 2020-12):
   - `version` (`integer`, `const: 1`): manifest format version.
   - `created_at` (`string`, RFC 3339 date-time): UTC timestamp when snapshot was captured.
   - `entries` (`array`): ordered list of backed-up target files, each containing:
-    - `relative_path` (`string`): path relative to the Antigravity config root (e.g., `mcp_config.json`, `skills.json`, `plugins.json`, `config.json`); path traversal (`..`) and absolute paths are forbidden.
+    - `relative_path` (`string`): path relative to the Antigravity config root (e.g., `mcp_config.json`, `skills.json`, `plugins.json`, `config.json`); path traversal (`..`), absolute paths, `:`, and `\0` are forbidden.
     - `original_exists` (`boolean`): whether the file existed before `sync`.
     - `sha256` (`string | null`): lowercase 64-character hex SHA-256 digest of the original bytes when `original_exists` is `true`, otherwise `null`.
     - `backup_file` (`string | null`): relative filename inside `adapter.snapshot_dir` storing the backup bytes when `original_exists` is `true`, otherwise `null`.
+  - `vault_entries` (`array`, optional, default `[]`): per-file manifest for vaulted direct skill files, each containing `relative_path`, `vault_rel_path`, lowercase 64-character hex `sha256` (`^[0-9a-f]{64}$`), and `size_bytes`.
 
 ### 3. Self-Bootstrapping Root Plugin Bundle (`.antigravity-plugin/` + repo root)
 
@@ -60,7 +67,10 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
 - `discovery` caches downstream MCP tool descriptors (TTL: `schema_cache_ttl_sec`, default `3600`) so `lazy_find` and `lazy_inspect` do not spawn downstream MCP processes.
 - `router` spawns a downstream MCP server only on its first `lazy_call`, enforcing `max_concurrent_servers` (default `8`), `call_timeout_ms` (default `30000`), and idle shutdown after `idle_timeout_sec` (default `300`).
 - `serve` runs a background `idle_timeout_sec` reaper task that periodically calls `shutdown_idle()` without blocking MCP JSON-RPC stdio traffic.
-- Supported transports match Antigravity MCP support (`[확인]`): **Stdio** and **Streamable HTTP** (MCP 2025-03-26; legacy HTTP+SSE is unsupported).
+- **Resilient Third-Party `mcp_config.json` Discovery:**
+  - Expands `${PLUGIN_ROOT}` placeholders inside plugin-scoped server commands, arguments, and environment values.
+  - Accepts `serverUrl` as an official/remote MCP marker alongside `url` (flagging it for OAuth/managed protection rather than aborting discovery), ignores unknown Antigravity-specific keys, skips servers marked `disabled: true`, and warns-and-continues on malformed third-party `mcp_config.json` files so one broken plugin does not break global discovery (`[확인필요]`).
+- Supported transports match Antigravity MCP support (`[확인]`): **Stdio** and **Streamable HTTP** (MCP 2025-03-26; legacy HTTP+SSE is unsupported for proxied execution).
 
 ## Why
 

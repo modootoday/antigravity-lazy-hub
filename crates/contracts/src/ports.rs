@@ -4,7 +4,7 @@ use crate::catalog::{
 };
 use crate::error::AgyLazyError;
 use crate::meta_tools::{LazyFindInput, LazyFindOutput};
-use crate::snapshot::{ManagedInventory, ProjectionPlan, SnapshotManifest};
+use crate::snapshot::{ManagedInventory, ProjectionPlan, SnapshotManifest, SyncDryRunReport};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,9 +99,10 @@ pub trait McpTransportPort: Send + Sync {
     async fn shutdown_all(&self);
 }
 
-/// Port for non-destructive Antigravity projection (`sync`) and rollback (`restore`).
+/// Port for non-destructive Antigravity projection (`sync`), preview (`dry_run_sync`), and rollback (`restore`).
 pub trait AdapterProjectionPort: Send + Sync {
     fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError>;
+    fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError>;
     fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError>;
     fn restore(&self) -> Result<SnapshotManifest, AgyLazyError>;
 }

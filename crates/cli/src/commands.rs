@@ -179,7 +179,13 @@ pub fn run_sync(
             servers,
             skills: app.skills.clone(),
             disabled_plugins: disable_plugins,
+            vaulted_skills: Vec::new(),
         },
+        protection: app.config.adapter.protection.clone(),
+        plugin_capabilities: Vec::new(),
+        protected_plugins: Vec::new(),
+        whitelisted_servers: Vec::new(),
+        vault_skill_dirs: Vec::new(),
     };
     adapter.sync(&plan)
 }

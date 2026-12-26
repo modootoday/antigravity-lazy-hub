@@ -20,8 +20,9 @@ pub use catalog::{
     PolicyContext, PolicyItemView, SkillDescriptor,
 };
 pub use config::{
-    AdapterConfig, AdapterMode, AgyLazyConfig, DefaultPinTier, DiscoveryConfig, LuaPolicyConfig,
-    McpProxyConfig, PinningConfig, TelemetryConfig, CONFIG_SCHEMA_VERSION,
+    AdapterConfig, AdapterMode, AdapterProtectionConfig, AgyLazyConfig, DefaultPinTier,
+    DiscoveryConfig, LuaPolicyConfig, McpProxyConfig, PinningConfig, TelemetryConfig,
+    CONFIG_SCHEMA_VERSION,
 };
 pub use error::{AgyLazyError, ErrorCode, ErrorEnvelope};
 pub use meta_tools::{
@@ -36,7 +37,9 @@ pub use ports::{
     McpCallOutcome, McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
 };
 pub use snapshot::{
-    ManagedInventory, ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest,
-    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
+    ManagedInventory, PluginCapabilitySummary, ProjectionPlan, ProjectionScope,
+    ProtectedPluginRecord, ProtectionReason, SnapshotEntry, SnapshotManifest, SyncDryRunReport,
+    VaultSnapshotEntry, VaultedSkillEntry, WhitelistedServerRecord, INVENTORY_SCHEMA_VERSION,
+    SNAPSHOT_MANIFEST_VERSION,
 };
 pub use telemetry::{PinCandidate, TelemetryBreakdown, TelemetryReport, TELEMETRY_SCHEMA_VERSION};

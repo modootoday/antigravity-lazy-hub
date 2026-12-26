@@ -1,4 +1,5 @@
 use crate::catalog::{CatalogItem, McpServerConfig, McpTransportKind, SkillDescriptor};
+use crate::config::AdapterProtectionConfig;
 use crate::error::{AgyLazyError, ErrorCode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,107 @@ impl ProjectionScope {
     }
 }
 
+/// Reason a plugin or MCP server is protected from automatic disabling or proxying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionReason {
+    SelfPlugin,
+    HasHooks,
+    HasRules,
+    HasAgents,
+    HasSidecars,
+    HasThemes,
+    OfficialMarketplace,
+    #[serde(rename = "oauth_managed_mcp")]
+    OAuthManagedMcp,
+    ExplicitPluginAllowlist,
+    ExplicitServerAllowlist,
+}
+
+/// Non-mutating capability summary discovered for an Antigravity plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCapabilitySummary {
+    pub plugin_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+    #[serde(default)]
+    pub has_hooks: bool,
+    #[serde(default)]
+    pub has_rules: bool,
+    #[serde(default)]
+    pub has_agents: bool,
+    #[serde(default)]
+    pub has_sidecars: bool,
+    #[serde(default)]
+    pub has_themes: bool,
+    #[serde(default)]
+    pub oauth_managed_servers: Vec<String>,
+    #[serde(default)]
+    pub skill_count: usize,
+    #[serde(default)]
+    pub mcp_server_count: usize,
+}
+
+/// Plugin retained in active configuration with its recorded protection reasons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedPluginRecord {
+    pub plugin_name: String,
+    pub reasons: Vec<ProtectionReason>,
+}
+
+/// MCP server retained directly in `mcp_config.json` instead of being lazy-proxied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhitelistedServerRecord {
+    pub server_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plugin: Option<String>,
+    pub reasons: Vec<ProtectionReason>,
+}
+
+/// Metadata entry for a loose direct `skills/` directory vaulted into `<snapshot_dir>/vault/skills/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultedSkillEntry {
+    pub dir_name: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_rel_path: String,
+    pub vault_rel_path: String,
+    pub file_count: u64,
+    pub sha256: String,
+}
+
+/// Per-file integrity entry for a vaulted skill file recorded inside `snapshot.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSnapshotEntry {
+    pub relative_path: String,
+    pub vault_rel_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Zero-mutation preview report returned by `AdapterProjectionPort::dry_run_sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDryRunReport {
+    pub scope: ProjectionScope,
+    pub would_disable_plugins: Vec<String>,
+    pub protected_plugins: Vec<ProtectedPluginRecord>,
+    pub would_proxy_servers: Vec<String>,
+    pub whitelisted_servers: Vec<WhitelistedServerRecord>,
+    pub would_vault_skills: Vec<String>,
+    pub estimated_tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub estimated_tokens_saved: i64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// Pre-sync managed inventory persisted to `<snapshot_dir>/inventory.json`.
 /// Eliminates `sync` -> `serve` self-recursion and preserves pre-sync baseline static tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +139,8 @@ pub struct ManagedInventory {
     pub servers: Vec<McpServerConfig>,
     pub skills: Vec<SkillDescriptor>,
     pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub vaulted_skills: Vec<VaultedSkillEntry>,
 }
 
 impl ManagedInventory {
@@ -110,11 +214,39 @@ impl ManagedInventory {
             }
         }
 
+        let mut seen_vault_dirs = HashSet::new();
+        for vaulted in &self.vaulted_skills {
+            validate_plain_name(&vaulted.dir_name, "vaulted_skills.dir_name")?;
+            if !seen_vault_dirs.insert(vaulted.dir_name.clone()) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("duplicate entry '{}' in vaulted_skills", vaulted.dir_name),
+                ));
+            }
+            if vaulted.name.trim().is_empty() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("vaulted_skills entry '{}' has empty name", vaulted.dir_name),
+                ));
+            }
+            validate_relative_path(&vaulted.source_rel_path, "vaulted_skills.source_rel_path")?;
+            validate_relative_path(&vaulted.vault_rel_path, "vaulted_skills.vault_rel_path")?;
+            if !is_valid_sha256_hex(&vaulted.sha256) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "vaulted_skills entry '{}' has invalid sha256 digest '{}'",
+                        vaulted.dir_name, vaulted.sha256
+                    ),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
 
-/// Complete projection plan passed to `AdapterProjectionPort::sync`.
+/// Complete projection plan passed to `AdapterProjectionPort::sync` and `dry_run_sync`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionPlan {
     pub scope: ProjectionScope,
@@ -123,6 +255,16 @@ pub struct ProjectionPlan {
     pub disable_plugins: Vec<String>,
     pub meta_server: McpServerConfig,
     pub inventory: ManagedInventory,
+    #[serde(default)]
+    pub protection: AdapterProtectionConfig,
+    #[serde(default)]
+    pub plugin_capabilities: Vec<PluginCapabilitySummary>,
+    #[serde(default)]
+    pub protected_plugins: Vec<ProtectedPluginRecord>,
+    #[serde(default)]
+    pub whitelisted_servers: Vec<WhitelistedServerRecord>,
+    #[serde(default)]
+    pub vault_skill_dirs: Vec<String>,
 }
 
 /// Single target-file entry inside `snapshot.json` matching `schemas/snapshot.schema.json`.
@@ -142,6 +284,8 @@ pub struct SnapshotManifest {
     pub version: u32,
     pub created_at: DateTime<Utc>,
     pub entries: Vec<SnapshotEntry>,
+    #[serde(default)]
+    pub vault_entries: Vec<VaultSnapshotEntry>,
 }
 
 impl SnapshotManifest {
@@ -212,6 +356,20 @@ impl SnapshotManifest {
             }
         }
 
+        for vault_entry in &self.vault_entries {
+            validate_relative_path(&vault_entry.relative_path, "vault_entries.relative_path")?;
+            validate_relative_path(&vault_entry.vault_rel_path, "vault_entries.vault_rel_path")?;
+            if !is_valid_sha256_hex(&vault_entry.sha256) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "vault entry '{}' has invalid sha256 digest '{}'",
+                        vault_entry.relative_path, vault_entry.sha256
+                    ),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -223,7 +381,19 @@ fn validate_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
             format!("{field} must not be empty"),
         ));
     }
-    if path.starts_with('/') || path.starts_with('\\') || has_windows_drive_prefix(path) {
+    if path.contains('\0') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden NUL byte"),
+        ));
+    }
+    if path.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden ':' character (drive/ADS rejected): '{path}'"),
+        ));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
         return Err(AgyLazyError::new(
             ErrorCode::AdapterSnapshotInvalid,
             format!("{field} must be relative: '{path}'"),
@@ -231,7 +401,7 @@ fn validate_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
     }
     if path
         .split(['/', '\\'])
-        .any(|seg| seg.is_empty() || seg == "..")
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(AgyLazyError::new(
             ErrorCode::AdapterSnapshotInvalid,
@@ -241,19 +411,30 @@ fn validate_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
     Ok(())
 }
 
-fn validate_backup_filename(name: &str) -> Result<(), AgyLazyError> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+fn validate_plain_name(name: &str, field: &str) -> Result<(), AgyLazyError> {
+    if name.is_empty() {
         return Err(AgyLazyError::new(
             ErrorCode::AdapterSnapshotInvalid,
-            format!("backup_file must be a plain filename inside snapshot_dir: '{name}'"),
+            format!("{field} must not be empty"),
+        ));
+    }
+    if name.contains('\0') || name.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden character (':' or NUL): '{name}'"),
+        ));
+    }
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} must be a plain name without path separators: '{name}'"),
         ));
     }
     Ok(())
 }
 
-fn has_windows_drive_prefix(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+fn validate_backup_filename(name: &str) -> Result<(), AgyLazyError> {
+    validate_plain_name(name, "backup_file")
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {

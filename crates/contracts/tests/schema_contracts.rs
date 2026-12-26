@@ -1,11 +1,13 @@
 use agy_lazy_contracts::{
-    AgyLazyConfig, AgyLazyError, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
-    LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
-    LazyInspectInput, LazyInspectOutput, ManagedInventory, McpServerConfig, McpTransportKind,
-    PinCandidate, PinTier, ProjectionScope, SkillCallContent, SkillDescriptor, SnapshotEntry,
-    SnapshotManifest, TelemetryBreakdown, TelemetryReport, CONFIG_SCHEMA_VERSION,
-    DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
-    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
+    AdapterProtectionConfig, AgyLazyConfig, AgyLazyError, CatalogItemKind, ErrorCode,
+    ErrorEnvelope, LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput,
+    LazyFindResultItem, LazyInspectInput, LazyInspectOutput, ManagedInventory, McpServerConfig,
+    McpTransportKind, PinCandidate, PinTier, PluginCapabilitySummary, ProjectionScope,
+    ProtectedPluginRecord, ProtectionReason, SkillCallContent, SkillDescriptor, SnapshotEntry,
+    SnapshotManifest, SyncDryRunReport, TelemetryBreakdown, TelemetryReport, VaultSnapshotEntry,
+    VaultedSkillEntry, WhitelistedServerRecord, CONFIG_SCHEMA_VERSION, DEFAULT_CALL_TIMEOUT_MS,
+    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS, INVENTORY_SCHEMA_VERSION,
+    SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use chrono::{TimeZone, Utc};
 use jsonschema::Validator;
@@ -53,11 +55,43 @@ fn config_default_matches_draft_2020_12_schema() {
     let schema = load_schema("config.schema.json");
     let cfg = AgyLazyConfig::default();
     assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+    assert_eq!(
+        cfg.adapter.protection,
+        AdapterProtectionConfig {
+            protect_hooks_rules_agents: true,
+            whitelist_official_marketplace: true,
+            vault_direct_skills: true,
+            protected_plugins: vec![],
+            protected_servers: vec![],
+        }
+    );
     let val = serde_json::to_value(&cfg).unwrap();
     assert_valid(&schema, &val, "AgyLazyConfig::default");
 
     let roundtrip: AgyLazyConfig = serde_json::from_value(val).unwrap();
     assert_eq!(cfg, roundtrip);
+
+    // Config without explicit `adapter.protection` must deserialize with schema defaults.
+    let mut without_protection = serde_json::to_value(&cfg).unwrap();
+    without_protection["adapter"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protection");
+    assert_valid(
+        &schema,
+        &without_protection,
+        "AgyLazyConfig without protection",
+    );
+    let decoded: AgyLazyConfig = serde_json::from_value(without_protection).unwrap();
+    assert_eq!(
+        decoded.adapter.protection,
+        AdapterProtectionConfig::default()
+    );
+
+    // Invalid protection field type must fail Draft 2020-12 schema.
+    let mut bad_protection = serde_json::to_value(&cfg).unwrap();
+    bad_protection["adapter"]["protection"]["extra_unknown"] = json!(true);
+    assert_invalid(&schema, &bad_protection, "adapter.protection unknown field");
 }
 
 #[test]
@@ -274,6 +308,12 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
                 backup_file: None,
             },
         ],
+        vault_entries: vec![VaultSnapshotEntry {
+            relative_path: "skills/loose-skill/SKILL.md".to_string(),
+            vault_rel_path: "vault/skills/loose-skill/SKILL.md".to_string(),
+            sha256: "c".repeat(64),
+            size_bytes: 128,
+        }],
     };
 
     manifest.validate().expect("valid manifest must pass");
@@ -315,7 +355,7 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
         ErrorCode::AdapterSnapshotInvalid
     );
 
-    let mut inconsistent = manifest;
+    let mut inconsistent = manifest.clone();
     inconsistent.entries[1].sha256 = Some("b".repeat(64));
     assert_eq!(
         inconsistent.validate().unwrap_err().code,
@@ -326,6 +366,54 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
         &serde_json::to_value(&inconsistent).unwrap(),
         "inconsistent original_exists=false with sha256",
     );
+
+    // Vault entry strict path and SHA-256 validation.
+    for bad_path in [
+        "../escape/SKILL.md",
+        "/abs/SKILL.md",
+        "\\abs\\SKILL.md",
+        "C:\\Windows\\SKILL.md",
+        "skills/a:stream",
+        "skills/a\0b/SKILL.md",
+        "./skills/a/SKILL.md",
+    ] {
+        let mut bad_rel = manifest.clone();
+        bad_rel.vault_entries[0].relative_path = bad_path.to_string();
+        assert_eq!(
+            bad_rel.validate().unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid,
+            "expected relative_path rejection for {bad_path:?}"
+        );
+
+        let mut bad_vault_rel = manifest.clone();
+        bad_vault_rel.vault_entries[0].vault_rel_path = bad_path.to_string();
+        assert_eq!(
+            bad_vault_rel.validate().unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid,
+            "expected vault_rel_path rejection for {bad_path:?}"
+        );
+    }
+
+    for bad_sha in [
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        "".to_string(),
+    ] {
+        let mut m = manifest.clone();
+        m.vault_entries[0].sha256 = bad_sha.clone();
+        assert_eq!(
+            m.validate().unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid,
+            "expected sha256 rejection for {bad_sha:?}"
+        );
+        assert_invalid(
+            &schema,
+            &serde_json::to_value(&m).unwrap(),
+            "vault_entries invalid sha256",
+        );
+    }
 }
 
 #[test]
@@ -370,6 +458,15 @@ fn managed_inventory_schema_and_validation() {
             estimated_tokens: 180,
         }],
         disabled_plugins: vec!["legacy-pack".to_string()],
+        vaulted_skills: vec![VaultedSkillEntry {
+            dir_name: "loose-skill".to_string(),
+            name: "loose-skill".to_string(),
+            description: "Loose direct skill".to_string(),
+            source_rel_path: "skills/loose-skill".to_string(),
+            vault_rel_path: "vault/skills/loose-skill".to_string(),
+            file_count: 2,
+            sha256: "d".repeat(64),
+        }],
     };
 
     inventory.validate().expect("valid inventory must pass");
@@ -415,6 +512,33 @@ fn managed_inventory_schema_and_validation() {
         "inventory with duplicate disabled_plugins",
     );
 
+    let mut dup_vault = inventory.clone();
+    let extra_vault = dup_vault.vaulted_skills[0].clone();
+    dup_vault.vaulted_skills.push(extra_vault);
+    assert_eq!(
+        dup_vault.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+
+    let mut bad_vault_dir = inventory.clone();
+    bad_vault_dir.vaulted_skills[0].dir_name = "../escape".to_string();
+    assert_eq!(
+        bad_vault_dir.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+
+    let mut bad_vault_sha = inventory.clone();
+    bad_vault_sha.vaulted_skills[0].sha256 = "NOT_HEX".to_string();
+    assert_eq!(
+        bad_vault_sha.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&bad_vault_sha).unwrap(),
+        "inventory vaulted_skills invalid sha256",
+    );
+
     let mut empty_cmd = inventory;
     empty_cmd.servers[0].transport = McpTransportKind::Stdio {
         command: "  ".to_string(),
@@ -425,4 +549,55 @@ fn managed_inventory_schema_and_validation() {
         empty_cmd.validate().unwrap_err().code,
         ErrorCode::AdapterSnapshotInvalid
     );
+}
+
+#[test]
+fn protection_and_dry_run_report_dtos_roundtrip() {
+    let reason = ProtectionReason::OAuthManagedMcp;
+    assert_eq!(
+        serde_json::to_value(reason).unwrap(),
+        json!("oauth_managed_mcp")
+    );
+
+    let summary = PluginCapabilitySummary {
+        plugin_name: "official-oauth".to_string(),
+        marketplace: Some("antigravity-plugins-official".to_string()),
+        has_hooks: true,
+        has_rules: true,
+        has_agents: false,
+        has_sidecars: false,
+        has_themes: false,
+        oauth_managed_servers: vec!["workspace-mcp".to_string()],
+        skill_count: 2,
+        mcp_server_count: 1,
+    };
+    let summary_rt: PluginCapabilitySummary =
+        serde_json::from_value(serde_json::to_value(&summary).unwrap()).unwrap();
+    assert_eq!(summary, summary_rt);
+
+    let report = SyncDryRunReport {
+        scope: ProjectionScope::Global,
+        would_disable_plugins: vec!["noisy-plugin".to_string()],
+        protected_plugins: vec![ProtectedPluginRecord {
+            plugin_name: "agy-lazy".to_string(),
+            reasons: vec![ProtectionReason::SelfPlugin],
+        }],
+        would_proxy_servers: vec!["github".to_string()],
+        whitelisted_servers: vec![WhitelistedServerRecord {
+            server_name: "workspace-mcp".to_string(),
+            source_plugin: Some("official-oauth".to_string()),
+            reasons: vec![
+                ProtectionReason::OfficialMarketplace,
+                ProtectionReason::OAuthManagedMcp,
+            ],
+        }],
+        would_vault_skills: vec!["loose-skill".to_string()],
+        estimated_tokens_before: 5_000,
+        estimated_tokens_after: 400,
+        estimated_tokens_saved: 4_600,
+        warnings: vec!["malformed third-party mcp_config.json skipped".to_string()],
+    };
+    let report_val = serde_json::to_value(&report).unwrap();
+    let report_rt: SyncDryRunReport = serde_json::from_value(report_val).unwrap();
+    assert_eq!(report, report_rt);
 }
