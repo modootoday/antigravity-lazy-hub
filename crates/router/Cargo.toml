@@ -1,0 +1,10 @@
+[package]
+name = "agy-lazy-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified meta-tool dispatcher and lazy Stdio / Streamable HTTP MCP proxy."
+
+[dependencies]
+agy-lazy-contracts.workspace = true

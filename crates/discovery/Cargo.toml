@@ -1,0 +1,10 @@
+[package]
+name = "agy-lazy-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Antigravity SKILL.md, mcp_config.json, skills.json, and plugins/ discovery adapter."
+
+[dependencies]
+agy-lazy-contracts.workspace = true

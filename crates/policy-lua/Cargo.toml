@@ -1,0 +1,10 @@
+[package]
+name = "agy-lazy-policy-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sandboxed Lua 5.4 dynamic pinning policy engine."
+
+[dependencies]
+agy-lazy-contracts.workspace = true

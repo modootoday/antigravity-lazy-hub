@@ -1,0 +1,102 @@
+use crate::catalog::{
+    CatalogItem, McpServerConfig, McpToolDescriptor, PinTier, PolicyContext, PolicyItemView,
+    SkillDescriptor,
+};
+use crate::error::AgyLazyError;
+use crate::meta_tools::{LazyFindInput, LazyFindOutput};
+use crate::snapshot::SnapshotManifest;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Discovered skills, downstream MCP servers, and cached MCP tool descriptors.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryBundle {
+    pub skills: Vec<SkillDescriptor>,
+    pub servers: Vec<McpServerConfig>,
+    pub mcp_tools: Vec<McpToolDescriptor>,
+}
+
+/// Result returned by a downstream MCP tool invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCallOutcome {
+    pub content: Value,
+    pub latency_ms: u64,
+    pub spawned_cold: bool,
+}
+
+/// Recorded usage event fed to the telemetry calculator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TelemetryEvent {
+    Find {
+        timestamp: DateTime<Utc>,
+        query: String,
+        returned_ids: Vec<String>,
+        estimated_tokens: u64,
+    },
+    Inspect {
+        timestamp: DateTime<Utc>,
+        id: String,
+        estimated_tokens: u64,
+    },
+    Call {
+        timestamp: DateTime<Utc>,
+        id: String,
+        latency_ms: u64,
+        spawned_cold: bool,
+        ok: bool,
+    },
+}
+
+/// Port for discovering Antigravity skills and MCP server configurations.
+#[async_trait]
+pub trait CatalogDiscoveryPort: Send + Sync {
+    async fn discover(&self) -> Result<DiscoveryBundle, AgyLazyError>;
+}
+
+/// Port for indexing and searching the unified skill + MCP tool catalog.
+pub trait CatalogIndexPort: Send + Sync {
+    fn upsert(&mut self, item: CatalogItem);
+    fn get(&self, id: &str) -> Option<CatalogItem>;
+    fn search(&self, input: &LazyFindInput) -> LazyFindOutput;
+    fn all(&self) -> Vec<CatalogItem>;
+}
+
+/// Port for classifying catalog items into `pinned`, `lazy`, or `excluded`.
+pub trait PolicyEnginePort: Send + Sync {
+    fn classify(&self, item: &PolicyItemView, ctx: &PolicyContext) -> PinTier;
+}
+
+/// Port for lazily spawning and invoking downstream MCP servers.
+#[async_trait]
+pub trait McpTransportPort: Send + Sync {
+    async fn call_tool(
+        &self,
+        server: &McpServerConfig,
+        tool_name: &str,
+        arguments: Value,
+        timeout_ms: u64,
+    ) -> Result<McpCallOutcome, AgyLazyError>;
+
+    async fn shutdown_idle(&self) -> usize;
+    async fn shutdown_all(&self);
+}
+
+/// Port for non-destructive Antigravity projection (`sync`) and rollback (`restore`).
+pub trait AdapterProjectionPort: Send + Sync {
+    fn sync(
+        &self,
+        pinned: &[CatalogItem],
+        meta_server: &McpServerConfig,
+    ) -> Result<SnapshotManifest, AgyLazyError>;
+
+    fn restore(&self) -> Result<SnapshotManifest, AgyLazyError>;
+}
+
+/// Port for persisting and reading telemetry usage events.
+pub trait TelemetrySinkPort: Send + Sync {
+    fn record_event(&self, event: &TelemetryEvent) -> Result<(), AgyLazyError>;
+    fn load_events(&self) -> Result<Vec<TelemetryEvent>, AgyLazyError>;
+}
