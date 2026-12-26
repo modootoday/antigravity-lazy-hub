@@ -1,6 +1,7 @@
+use crate::definitions::estimate_tokens_conservative;
 use agy_lazy_contracts::{
     AgyLazyError, ErrorCode, McpCallOutcome, McpProxyConfig, McpServerConfig, McpToolDescriptor,
-    McpTransportKind, McpTransportPort,
+    McpTransportKind, McpTransportPort, MAX_SUMMARY_CHARS,
 };
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -19,6 +20,7 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const CLIENT_NAME: &str = "agy-lazy";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_LIST_TOOLS_PAGES: usize = 32;
 
 /// Concrete lazy MCP transport pool supporting Stdio and Streamable HTTP (MCP 2025-03-26).
 pub struct LazyMcpTransport {
@@ -154,6 +156,81 @@ impl StdioSession {
         }
     }
 
+    async fn list_tools(
+        &self,
+        server: &McpServerConfig,
+        timeout: Duration,
+    ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
+        let start = Instant::now();
+        let mut cursor: Option<String> = None;
+        let mut tools = Vec::new();
+
+        for page in 0..MAX_LIST_TOOLS_PAGES {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTimeout,
+                    format!(
+                        "tools/list on server '{}' timed out after {}ms",
+                        self.server_name,
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+
+            let result = {
+                let mut io = self.io.lock().await;
+                let req_id = io.next_id;
+                io.next_id += 1;
+                let request = build_tools_list_request(req_id, cursor.as_deref());
+                let io_ref = &mut *io;
+                tokio::time::timeout(
+                    remaining,
+                    send_stdio_request(&mut io_ref.stdin, &mut io_ref.stdout, req_id, &request),
+                )
+                .await
+            };
+
+            let payload = match result {
+                Ok(inner) => inner?,
+                Err(_) => {
+                    tracing::warn!(
+                        server = %self.server_name,
+                        page,
+                        "stdio tools/list timed out"
+                    );
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "tools/list on server '{}' timed out after {}ms",
+                            self.server_name,
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+            };
+
+            let (page_tools, next_cursor) = parse_tools_list_page(&payload, server)?;
+            tools.extend(page_tools);
+
+            match next_cursor {
+                Some(next) if page + 1 < MAX_LIST_TOOLS_PAGES => cursor = Some(next),
+                Some(_) => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "tools/list on server '{}' exceeded safety cap of {MAX_LIST_TOOLS_PAGES} pages",
+                            self.server_name
+                        ),
+                    ));
+                }
+                None => return Ok(tools),
+            }
+        }
+
+        Ok(tools)
+    }
+
     async fn call_tool(
         &self,
         tool_name: &str,
@@ -241,6 +318,53 @@ impl HttpSession {
             .await?;
 
         Ok(session)
+    }
+
+    async fn list_tools(
+        &self,
+        server: &McpServerConfig,
+        timeout: Duration,
+    ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
+        let start = Instant::now();
+        let mut cursor: Option<String> = None;
+        let mut tools = Vec::new();
+
+        for page in 0..MAX_LIST_TOOLS_PAGES {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTimeout,
+                    format!(
+                        "tools/list on server '{}' timed out after {}ms",
+                        self.server_name,
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+
+            let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let req = build_tools_list_request(req_id, cursor.as_deref());
+            let response = self.post_jsonrpc(&req, Some(req_id), remaining).await?;
+            let payload = extract_jsonrpc_result(&response, &self.server_name)?;
+            let (page_tools, next_cursor) = parse_tools_list_page(&payload, server)?;
+            tools.extend(page_tools);
+
+            match next_cursor {
+                Some(next) if page + 1 < MAX_LIST_TOOLS_PAGES => cursor = Some(next),
+                Some(_) => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "tools/list on server '{}' exceeded safety cap of {MAX_LIST_TOOLS_PAGES} pages",
+                            self.server_name
+                        ),
+                    ));
+                }
+                None => return Ok(tools),
+            }
+        }
+
+        Ok(tools)
     }
 
     async fn call_tool(
@@ -524,13 +648,63 @@ impl LazyMcpTransport {
 impl McpTransportPort for LazyMcpTransport {
     async fn list_tools(
         &self,
-        _server: &McpServerConfig,
-        _timeout_ms: u64,
+        server: &McpServerConfig,
+        timeout_ms: u64,
     ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
-        Err(AgyLazyError::new(
-            ErrorCode::RouterTransportError,
-            "not yet implemented in Wave 1",
-        ))
+        let start = Instant::now();
+        let eff_ms = if timeout_ms > 0 {
+            timeout_ms
+        } else {
+            self.config.call_timeout_ms
+        };
+        let timeout = Duration::from_millis(eff_ms);
+
+        match &server.transport {
+            McpTransportKind::Stdio { command, args, env } => {
+                let session =
+                    StdioSession::spawn(&server.name, command, args, env, timeout).await?;
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let result = if remaining.is_zero() {
+                    Err(AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "tools/list on server '{}' timed out after {}ms",
+                            server.name,
+                            timeout.as_millis()
+                        ),
+                    ))
+                } else {
+                    session.list_tools(server, remaining).await
+                };
+                session.shutdown().await;
+                result
+            }
+            McpTransportKind::StreamableHttp { url, headers } => {
+                let session = HttpSession::connect(
+                    &server.name,
+                    url,
+                    headers,
+                    self.http_client.clone(),
+                    timeout,
+                )
+                .await?;
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let result = if remaining.is_zero() {
+                    Err(AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "tools/list on server '{}' timed out after {}ms",
+                            server.name,
+                            timeout.as_millis()
+                        ),
+                    ))
+                } else {
+                    session.list_tools(server, remaining).await
+                };
+                session.shutdown().await;
+                result
+            }
+        }
     }
 
     async fn call_tool(
@@ -625,6 +799,109 @@ fn build_initialize_request(id: u64) -> Value {
             }
         }
     })
+}
+
+fn build_tools_list_request(id: u64, cursor: Option<&str>) -> Value {
+    let mut params = serde_json::Map::new();
+    if let Some(c) = cursor {
+        params.insert("cursor".to_string(), Value::String(c.to_string()));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/list",
+        "params": Value::Object(params)
+    })
+}
+
+fn parse_tools_list_page(
+    result: &Value,
+    server: &McpServerConfig,
+) -> Result<(Vec<McpToolDescriptor>, Option<String>), AgyLazyError> {
+    let tools_arr = result
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!(
+                    "MCP server '{}' tools/list result is missing 'tools' array",
+                    server.name
+                ),
+            )
+        })?;
+
+    let mut tools = Vec::with_capacity(tools_arr.len());
+    for raw in tools_arr {
+        tools.push(map_listed_tool(server, raw)?);
+    }
+
+    let next_cursor = result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok((tools, next_cursor))
+}
+
+fn map_listed_tool(
+    server: &McpServerConfig,
+    raw: &Value,
+) -> Result<McpToolDescriptor, AgyLazyError> {
+    let name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!(
+                    "MCP server '{}' returned a tool entry missing non-empty 'name'",
+                    server.name
+                ),
+            )
+        })?;
+
+    let description = raw
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
+    let input_schema = raw
+        .get("inputSchema")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object"}));
+    let schema_str = serde_json::to_string(&input_schema).unwrap_or_else(|_| "{}".to_string());
+    let estimated_tokens = estimate_tokens_conservative(&format!("{description}\n{schema_str}"));
+
+    Ok(McpToolDescriptor {
+        id: format!("mcp:{}:{name}", server.name),
+        server_name: server.name.clone(),
+        name: name.to_string(),
+        source: server.name.clone(),
+        summary,
+        description,
+        input_schema,
+        tags: Vec::new(),
+        estimated_tokens,
+    })
+}
+
+fn compact_summary(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        return collapsed;
+    }
+    if max_chars <= 1 {
+        return collapsed.chars().take(max_chars).collect();
+    }
+    let mut out: String = collapsed.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn build_tool_call_request(id: u64, tool_name: &str, arguments: Value) -> Value {
@@ -1139,6 +1416,360 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(second.content["ok"], true);
 
         assert_eq!(transport.shutdown_idle().await, 1);
+        assert_eq!(transport.active_count().await, 0);
+    }
+
+    async fn spawn_paginated_http_server(
+        use_sse: bool,
+        mode: &'static str,
+        delay_ms: u64,
+        session_id: &'static str,
+    ) -> (String, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen_req = seen_clone.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let method = request_line.split_whitespace().next().unwrap_or("");
+                    let mut content_length = 0usize;
+                    let mut req_sid = None;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = hdr.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case(MCP_SESSION_HEADER) {
+                                req_sid = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+
+                    seen_req.lock().await.push((method.to_string(), req_sid));
+
+                    if method == "DELETE" {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    let mut body_buf = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use tokio::io::AsyncReadExt;
+                        let _ = reader.read_exact(&mut body_buf).await;
+                    }
+                    let req: Value = serde_json::from_slice(&body_buf).unwrap_or(Value::Null);
+                    let req_method = req["method"].as_str().unwrap_or("");
+
+                    if req_method == "notifications/initialized" {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    if req_method == "tools/list" && delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+
+                    let rpc_resp = if req_method == "initialize" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"protocolVersion": MCP_PROTOCOL_VERSION}
+                        })
+                    } else if mode == "error" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": {"code": -32000, "message": "listing forbidden"}
+                        })
+                    } else if mode == "infinite" {
+                        let c = req["params"]["cursor"].as_str().unwrap_or("0");
+                        let next = c.parse::<usize>().unwrap_or(0) + 1;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "tools": [{"name": format!("t{next}"), "description": "loop", "inputSchema": {"type": "object"}}],
+                                "nextCursor": next.to_string()
+                            }
+                        })
+                    } else {
+                        match req["params"]["cursor"].as_str() {
+                            None => json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "tools": [{
+                                        "name": "alpha_tool",
+                                        "description": "First page tool.",
+                                        "inputSchema": {"type": "object", "properties": {"a": {"type": "string"}}}
+                                    }],
+                                    "nextCursor": "page-2"
+                                }
+                            }),
+                            Some("page-2") => json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "tools": [{
+                                        "name": "beta_tool",
+                                        "description": "Second page tool.",
+                                        "inputSchema": {"type": "object", "properties": {"b": {"type": "integer"}}}
+                                    }]
+                                }
+                            }),
+                            Some(other) => json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "error": {"code": -32602, "message": format!("bad cursor: {other}")}
+                            }),
+                        }
+                    };
+
+                    let rpc_str = serde_json::to_string(&rpc_resp).unwrap();
+                    let (ctype, payload) = if use_sse {
+                        (
+                            "text/event-stream",
+                            format!("event: message\ndata: {rpc_str}\n\n"),
+                        )
+                    } else {
+                        ("application/json", rpc_str)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nMcp-Session-Id: {session_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}/mcp"), seen)
+    }
+
+    #[tokio::test]
+    async fn list_tools_http_paginates_propagates_session_sends_delete_and_stays_ephemeral() {
+        let (json_url, json_seen) =
+            spawn_paginated_http_server(false, "paginate", 0, "sess-idx-1").await;
+        let (sse_url, sse_seen) =
+            spawn_paginated_http_server(true, "paginate", 0, "sess-idx-2").await;
+
+        let transport = LazyMcpTransport::new(McpProxyConfig {
+            idle_timeout_sec: 300,
+            call_timeout_ms: 5_000,
+            max_concurrent_servers: 1,
+        })
+        .unwrap();
+
+        let json_server = McpServerConfig {
+            name: "idx-json".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: json_url,
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let tools = transport
+            .list_tools(&json_server, 5_000)
+            .await
+            .expect("paginated json tools/list");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, "mcp:idx-json:alpha_tool");
+        assert_eq!(tools[0].server_name, "idx-json");
+        assert_eq!(tools[0].source, "idx-json");
+        assert_eq!(tools[1].id, "mcp:idx-json:beta_tool");
+        assert_eq!(transport.active_count().await, 0);
+
+        let seen = json_seen.lock().await.clone();
+        // initialize (no sid), notifications/initialized, page 1, page 2, DELETE
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0], ("POST".to_string(), None));
+        assert_eq!(
+            seen[1],
+            ("POST".to_string(), Some("sess-idx-1".to_string()))
+        );
+        assert_eq!(
+            seen[2],
+            ("POST".to_string(), Some("sess-idx-1".to_string()))
+        );
+        assert_eq!(
+            seen[3],
+            ("POST".to_string(), Some("sess-idx-1".to_string()))
+        );
+        assert_eq!(
+            seen[4],
+            ("DELETE".to_string(), Some("sess-idx-1".to_string()))
+        );
+
+        let sse_server = McpServerConfig {
+            name: "idx-sse".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: sse_url,
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let sse_tools = transport
+            .list_tools(&sse_server, 5_000)
+            .await
+            .expect("paginated sse tools/list");
+        assert_eq!(sse_tools.len(), 2);
+        assert_eq!(sse_tools[0].id, "mcp:idx-sse:alpha_tool");
+        assert_eq!(sse_tools[1].id, "mcp:idx-sse:beta_tool");
+        assert_eq!(transport.active_count().await, 0);
+        assert!(sse_seen.lock().await.iter().any(|(m, _)| m == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn list_tools_propagates_errors_caps_pages_and_times_out() {
+        let (err_url, _) = spawn_paginated_http_server(false, "error", 0, "s-err").await;
+        let (inf_url, _) = spawn_paginated_http_server(false, "infinite", 0, "s-inf").await;
+        let (slow_url, _) = spawn_paginated_http_server(false, "paginate", 350, "s-slow").await;
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+
+        let err_server = McpServerConfig {
+            name: "idx-err".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: err_url,
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let err = transport
+            .list_tools(&err_server, 5_000)
+            .await
+            .expect_err("rpc error must propagate");
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert!(err.message.contains("listing forbidden"));
+        assert!(err
+            .details
+            .as_ref()
+            .is_some_and(|d| d.contains_key("jsonrpc_error")));
+
+        let inf_server = McpServerConfig {
+            name: "idx-inf".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: inf_url,
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let cap_err = transport
+            .list_tools(&inf_server, 5_000)
+            .await
+            .expect_err("infinite cursor must hit safety cap");
+        assert_eq!(cap_err.code, ErrorCode::RouterTransportError);
+        assert!(cap_err.message.contains("safety cap"));
+
+        let slow_server = McpServerConfig {
+            name: "idx-slow".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: slow_url,
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let timeout_err = transport
+            .list_tools(&slow_server, 100)
+            .await
+            .expect_err("slow list_tools must time out");
+        assert_eq!(timeout_err.code, ErrorCode::RouterTimeout);
+        assert!(timeout_err.retryable);
+        assert_eq!(transport.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn list_tools_stdio_paginates_and_cleans_up_ephemeral_child() {
+        #[cfg(unix)]
+        let (cmd, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  echo "idx-stderr" >&2
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}'
+      ;;
+    *'"method":"tools/list"'*'"cursor":"p2"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"two\",\"description\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"one\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}}"
+      ;;
+  esac
+done"#
+                    .to_string(),
+            ],
+        );
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "powershell".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                r#"$ErrorActionPreference='Stop'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  [Console]::Error.WriteLine('idx-stderr')
+  $msg = $line | ConvertFrom-Json
+  if ($msg.method -eq 'initialize') {
+    [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":{"protocolVersion":"2025-03-26"}}')
+    [Console]::Out.Flush()
+  } elseif ($msg.method -eq 'tools/list') {
+    if ($msg.params.cursor -eq 'p2') {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":{"tools":[{"name":"two","description":"second","inputSchema":{"type":"object"}}]}}')
+    } else {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":{"tools":[{"name":"one","description":"first","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}')
+    }
+    [Console]::Out.Flush()
+  }
+}"#
+                .to_string(),
+            ],
+        );
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+        let server = McpServerConfig {
+            name: "stdio-idx".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: cmd,
+                args,
+                env: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+
+        let tools = transport
+            .list_tools(&server, 10_000)
+            .await
+            .expect("stdio paginated tools/list");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].id, "mcp:stdio-idx:one");
+        assert_eq!(tools[1].id, "mcp:stdio-idx:two");
         assert_eq!(transport.active_count().await, 0);
     }
 }
