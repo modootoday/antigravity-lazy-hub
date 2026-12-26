@@ -8,14 +8,14 @@ owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
 rel:
-  governs: [schemas/snapshot.schema.json, schemas/inventory.schema.json, crates/agy-adapter, crates/discovery, crates/registry, crates/cli, wrappers/agy-plugin, wrappers/node, wrappers/shell]
+  governs: [schemas/snapshot.schema.json, schemas/inventory.schema.json, crates/agy-adapter, crates/discovery, crates/registry, crates/cli, .antigravity-plugin, mcp_config.json, rules, scripts, assets, wrappers/node, wrappers/shell]
 ---
 
 # Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn
 
 ## Rule
 
-Governing decision: [[adr:agy-lazy/20261226190932]]. Governed paths: `schemas/snapshot.schema.json`, `schemas/inventory.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/`.
+Governing decision: [[adr:agy-lazy/20261226190932]]. Governed paths: `schemas/snapshot.schema.json`, `schemas/inventory.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `.antigravity-plugin/`, `mcp_config.json`, `rules/`, `scripts/`, `assets/`, `wrappers/node/`, `wrappers/shell/`.
 
 ### 1. Antigravity Discovery & Precedence Alignment
 
@@ -47,10 +47,12 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
     - `sha256` (`string | null`): lowercase 64-character hex SHA-256 digest of the original bytes when `original_exists` is `true`, otherwise `null`.
     - `backup_file` (`string | null`): relative filename inside `adapter.snapshot_dir` storing the backup bytes when `original_exists` is `true`, otherwise `null`.
 
-### 3. Self-Bootstrapping Plugin Bundle (`wrappers/agy-plugin/`)
+### 3. Self-Bootstrapping Root Plugin Bundle (`.antigravity-plugin/` + repo root)
 
-- `wrappers/agy-plugin/plugin.json` declares `logo: "assets/logo.svg"` and plugin ID `agy-lazy`.
-- `wrappers/agy-plugin/mcp_config.json` registers the MCP server under key `"hub"` using `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` so the plugin self-bootstraps without requiring a pre-installed global binary on `PATH`.
+- The repository root IS the native Antigravity plugin root so users can install directly via `agy plugin install https://github.com/modootoday/antigravity-lazy-hub` (`[확인]`).
+- `.antigravity-plugin/plugin.json` declares `logo: "assets/logo.svg"` and plugin ID `agy-lazy` (avoiding shadowing root contributor docs).
+- `mcp_config.json` registers the MCP server under key `"hub"` using `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` so the plugin self-bootstraps without requiring a pre-installed global binary on `PATH`.
+- `rules/AGENTS.md` holds the concise end-user meta-tool routing rule; Antigravity ignores the repository-root contributor `AGENTS.md` (`[확인]`).
 
 ### 4. Schema Indexing, Caching & Lazy Downstream MCP Spawn
 

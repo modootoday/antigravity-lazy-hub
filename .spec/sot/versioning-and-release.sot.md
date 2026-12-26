@@ -38,7 +38,7 @@ Governing decision: [[adr:agy-lazy/20261226190934]]. Applies Semantic Versioning
 - `.github/workflows/release.yml` fails closed when:
   - `Cargo.toml` is missing (blocks accidental pre-Phase-2 releases).
   - Tag does not match `^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$`.
-  - Tag version differs from `Cargo.toml`, `wrappers/node/package.json`, or `wrappers/agy-plugin/plugin.json`.
+  - Tag version differs from `Cargo.toml`, `wrappers/node/package.json`, or `.antigravity-plugin/plugin.json`.
   - `CHANGELOG.md` lacks a non-empty `## [<version>]` section.
   - `specfold --no-local check` or `specfold check --guards` reports any error.
 

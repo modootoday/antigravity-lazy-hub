@@ -64,7 +64,7 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
 - **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via `McpTransportPort::list_tools` (`tools/list`) and refreshes `SchemaCache` entries so `lazy_find` and `lazy_inspect` remain zero-spawn.
 - **`agy-lazy sync --scope <workspace|global> [--index]`** and **`agy-lazy restore --scope <workspace|global>`** follow the official Antigravity projection and `<snapshot_dir>/inventory.json` contracts in [[sot:agy-lazy/agy-adapter-contract]].
 - When running **`agy-lazy serve`**, a background `idle_timeout_sec` reaper task periodically invokes `shutdown_idle()` to reclaim idle downstream MCP servers without blocking stdio JSON-RPC framing.
-- When loaded via the self-bootstrapping plugin bundle (`wrappers/agy-plugin/`), the MCP server is exposed under key `"hub"` via `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` with `logo: "assets/logo.svg"`.
+- When loaded via the root self-bootstrapping plugin bundle (`.antigravity-plugin/plugin.json` + root `mcp_config.json`), the MCP server is exposed under key `"hub"` via `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` with `logo: "assets/logo.svg"`.
 
 ## Why
 

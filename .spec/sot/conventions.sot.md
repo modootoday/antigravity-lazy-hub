@@ -42,7 +42,8 @@ Planned Phase 2+ workspace contexts:
 - `crates/telemetry/` — Net token savings calculator, break-even estimator, JSONL reporter.
 - `crates/agy-adapter/` — Non-destructive Antigravity projection (`sync`) and snapshot restore (`restore`).
 - `crates/cli/` — `agy-lazy` executable binary (Composition Root only).
-- `wrappers/agy-plugin/`, `wrappers/node/`, `wrappers/shell/` — Thin distribution/integration wrappers.
+- `.antigravity-plugin/`, `mcp_config.json`, `rules/`, `scripts/`, `assets/` — Native root Antigravity plugin bundle (`agy plugin install https://github.com/modootoday/antigravity-lazy-hub`).
+- `wrappers/node/`, `wrappers/shell/` — Thin CLI distribution wrappers.
 
 ### 3. SRP, DRY & Dependency Rule
 
