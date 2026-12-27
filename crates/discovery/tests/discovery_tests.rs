@@ -3,11 +3,13 @@ use agy_lazy_contracts::{
     McpServerConfig, McpToolDescriptor, McpTransportKind,
 };
 use agy_lazy_discovery::{
-    current_unix_sec, discover_direct_skill_dirs, estimate_tokens, is_official_marketplace,
-    is_self_server, merge_inventory, parse_agy_plugin_list_json, parse_mcp_config,
-    parse_mcp_config_detailed, parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, AntigravityDiscovery, CacheLookup,
-    DiscoveryOptions, PluginExternalMeta, SchemaCache, OFFICIAL_MARKETPLACES,
+    cache_scope_for_source, current_unix_ms, current_unix_sec, detect_workspace_markers,
+    discover_direct_skill_dirs, discover_direct_skill_links, estimate_tokens,
+    is_official_marketplace, is_self_server, merge_inventory, parse_agy_plugin_list_json,
+    parse_mcp_config, parse_mcp_config_detailed, parse_plugins_manifest, parse_skill_markdown,
+    parse_skills_manifest, read_disabled_plugins_from_config, scan_plugin_capabilities,
+    AntigravityDiscovery, CacheLookup, DiscoveryOptions, PluginExternalMeta, SchemaCache,
+    CACHE_SCHEMA_VERSION, MAX_CACHE_TTL_MS, OFFICIAL_MARKETPLACES,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1002,4 +1004,405 @@ fn oauth_managed_broad_https_detection_respects_loopback_http_and_static_auth() 
     assert!(!flag("https-localhost"));
     assert!(!flag("https-v4-loopback"));
     assert!(!flag("https-v6-loopback"));
+}
+
+#[test]
+fn detects_antigravity_plugin_manifest_fallback_and_real_auth_providers_without_secrets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // 1. `.antigravity-plugin/plugin.json` fallback with sidecar/themes/marketplace
+    write_file(
+        &root.join("plugins/alt-manifest/.antigravity-plugin/plugin.json"),
+        r#"{ "name": "alt-manifest", "source": "antigravity-plugins-official", "sidecar": true, "themes": ["light"] }"#,
+    );
+
+    // 2. Disabled plugin via `.antigravity-plugin/plugin.json`
+    write_file(
+        &root.join("plugins/alt-disabled/.antigravity-plugin/plugin.json"),
+        r#"{ "name": "alt-disabled", "disabled": true }"#,
+    );
+    write_file(
+        &root.join("plugins/alt-disabled/skills/s/SKILL.md"),
+        "---\nname: s\ndescription: hidden\n---\nbody\n",
+    );
+
+    // 3. auth.json + remote_auth.json (multi-provider, zero secrets retained)
+    write_file(
+        &root.join("plugins/lit-auth/auth.json"),
+        r#"{
+          "providers": {
+            "openalex": { "type": "api_key", "env": { "OPENALEX_KEY": "TOP_SECRET_VALUE_1" } },
+            "ncbi": { "type": "api_key", "env": { "NCBI_KEY": "TOP_SECRET_VALUE_2" } }
+          }
+        }"#,
+    );
+    write_file(
+        &root.join("plugins/lit-auth/remote_auth.json"),
+        r#"{
+          "providers": {
+            "google": {
+              "type": "oauth2",
+              "oauth2": { "clientId": "SECRET_CLIENT_ID", "tokenUrl": "https://oauth.example/token" }
+            },
+            "ncbi": { "type": "api_key" }
+          }
+        }"#,
+    );
+
+    // 4. authProviderType in both mcp_config.json and com.google.antigravity/mcp_config.json
+    write_file(
+        &root.join("plugins/gcp-auth/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "live": { "serverUrl": "https://gcp.example/mcp", "authProviderType": "google_credentials" },
+            "disabled-srv": { "serverUrl": "https://off.example/mcp", "authProviderType": "should_skip", "disabled": true }
+          }
+        }"#,
+    );
+    write_file(
+        &root.join("plugins/gcp-auth/com.google.antigravity/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "stub": { "authProviderType": "google_oauth_adc" }
+          }
+        }"#,
+    );
+
+    // 5. Plugin with only com.google.antigravity/mcp_config.json
+    write_file(
+        &root.join("plugins/stub-only/com.google.antigravity/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "stub": { "authProviderType": "service_account" }
+          }
+        }"#,
+    );
+
+    let caps = scan_plugin_capabilities(root, &BTreeMap::new()).expect("scan capabilities");
+    let names: Vec<&str> = caps.iter().map(|c| c.plugin_name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["alt-manifest", "gcp-auth", "lit-auth", "stub-only"]
+    );
+
+    let alt = &caps[0];
+    assert_eq!(
+        alt.marketplace.as_deref(),
+        Some("antigravity-plugins-official")
+    );
+    assert!(alt.has_sidecars);
+    assert!(alt.has_themes);
+    assert!(!alt.has_auth_providers);
+    assert!(alt.auth_providers.is_empty());
+
+    let gcp = &caps[1];
+    assert!(gcp.has_auth_providers);
+    assert_eq!(
+        gcp.auth_providers,
+        vec!["google_credentials", "google_oauth_adc"]
+    );
+    assert_eq!(gcp.mcp_server_count, 1);
+
+    let lit = &caps[2];
+    assert!(lit.has_auth_providers);
+    assert_eq!(lit.auth_providers, vec!["google", "ncbi", "openalex"]);
+    let lit_json = serde_json::to_string(lit).expect("serialize summary");
+    assert!(!lit_json.contains("TOP_SECRET_VALUE"));
+    assert!(!lit_json.contains("SECRET_CLIENT_ID"));
+
+    let stub = &caps[3];
+    assert!(stub.has_auth_providers);
+    assert_eq!(stub.auth_providers, vec!["service_account"]);
+    assert_eq!(stub.mcp_server_count, 0);
+
+    // Also verify discover_sync respects `.antigravity-plugin/plugin.json` disabled: true.
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: false,
+            include_global: true,
+            extra_skill_dirs: vec![],
+            extra_mcp_configs: vec![],
+            schema_cache_ttl_sec: 3600,
+        },
+        workspace_start_dir: None,
+        global_config_dir: Some(root.to_path_buf()),
+        cache_dir: None,
+        now_unix_sec: Some(1_000),
+    });
+    let bundle = discovery.discover_sync().expect("discover_sync ok");
+    assert!(bundle.skills.is_empty());
+}
+
+#[test]
+fn detect_workspace_markers_is_shallow_sorted_and_covers_all_markers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Missing path returns empty.
+    assert!(detect_workspace_markers(&tmp.path().join("missing")).is_empty());
+
+    let expected_all = [
+        ".arks",
+        ".firebaserc",
+        ".gcloudignore",
+        ".spec",
+        ".stitch",
+        "AndroidManifest.xml",
+        "Cargo.toml",
+        "DESIGN.md",
+        "app.yaml",
+        "apphosting.yaml",
+        "build.gradle",
+        "build.gradle.kts",
+        "cloudbuild.yaml",
+        "firebase.json",
+        "firestore.rules",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "package.json",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "tsconfig.json",
+        "wrangler.json",
+        "wrangler.jsonc",
+        "wrangler.toml",
+    ];
+    for name in expected_all {
+        if matches!(name, ".arks" | ".spec" | ".stitch") {
+            fs::create_dir_all(ws.join(name)).unwrap();
+        } else {
+            write_file(&ws.join(name), "");
+        }
+    }
+    // Noise & nested marker that MUST be ignored (no recursive crawl).
+    write_file(&ws.join("README.md"), "# ignore");
+    write_file(&ws.join("sub/Cargo.toml"), "");
+    write_file(&ws.join("next.config.yaml"), "");
+
+    assert_eq!(detect_workspace_markers(&ws), expected_all);
+
+    // Confirm nested-only workspace returns empty.
+    let nested_only = tmp.path().join("nested_only");
+    write_file(&nested_only.join("packages/app/package.json"), "{}");
+    assert!(detect_workspace_markers(&nested_only).is_empty());
+}
+
+#[test]
+fn discover_direct_skill_links_includes_live_and_dangling_links() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config_root = tmp.path().join("config");
+    let skills_dir = config_root.join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+
+    // Regular skill directory must NOT be returned as a link.
+    write_file(
+        &skills_dir.join("regular-skill/SKILL.md"),
+        "---\nname: regular-skill\ndescription: regular\n---\nbody\n",
+    );
+
+    let live_target = tmp.path().join("external-live-skill");
+    write_file(
+        &live_target.join("SKILL.md"),
+        "---\nname: live-link\ndescription: live\n---\nbody\n",
+    );
+    let dangling_target = tmp.path().join("does-not-exist");
+
+    let live_link = skills_dir.join("z-live");
+    let dangling_link = skills_dir.join("a-dangling");
+
+    #[cfg(windows)]
+    {
+        for (link, target) in [
+            (&live_link, &live_target),
+            (&dangling_link, &dangling_target),
+        ] {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .status()
+                .expect("create NTFS junction via mklink /J");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&live_target, &live_link).expect("create live symlink");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link)
+            .expect("create dangling symlink");
+    }
+
+    assert_eq!(
+        discover_direct_skill_links(&config_root),
+        vec!["a-dangling", "z-live"]
+    );
+    assert_eq!(
+        discover_direct_skill_dirs(&config_root),
+        vec!["regular-skill"]
+    );
+}
+
+#[test]
+fn schema_cache_v2_enforces_ttl_ms_scope_isolation_and_rejects_v1() {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(CACHE_SCHEMA_VERSION, 2);
+    let now_ms = current_unix_ms();
+    assert!(now_ms > 0);
+    assert!(
+        now_ms
+            >= current_unix_sec()
+                .saturating_mul(1_000)
+                .saturating_sub(1_000)
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let cache_dir = tmp.path().join("cache-v2");
+    let cache = SchemaCache::new(cache_dir.clone(), 60);
+
+    let make_server = |source: &str, cmd: &str| McpServerConfig {
+        name: "shared-srv".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: cmd.to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: source.to_string(),
+    };
+    let make_tool = |source: &str, name: &str, ttl_ms: Option<u64>| McpToolDescriptor {
+        id: format!("mcp:shared-srv:{name}"),
+        server_name: "shared-srv".to_string(),
+        name: name.to_string(),
+        source: source.to_string(),
+        summary: format!("tool {name}"),
+        description: "desc".to_string(),
+        input_schema: json!({ "type": "object" }),
+        tags: vec![],
+        estimated_tokens: 10,
+        ttl_ms,
+        cache_scope: None,
+    };
+
+    let global_srv = make_server("global:plugin:core", "global-cmd");
+    let ws_srv = make_server("workspace", "global-cmd");
+    let ws_a_srv = make_server("workspace:proj-a", "global-cmd");
+    let extra_srv = make_server("extra", "global-cmd");
+
+    let global_tool = make_tool("global:plugin:core", "from_global", None);
+    let ws_tool = make_tool("workspace", "from_ws", Some(500));
+    let ws_a_tool = make_tool("workspace:proj-a", "from_ws_a", None);
+    let extra_tool = make_tool("extra", "from_extra", None);
+
+    assert_eq!(cache_scope_for_source("global:plugin:core"), "global");
+    assert_eq!(cache_scope_for_source("workspace:plugin:team"), "workspace");
+    assert_eq!(
+        cache_scope_for_source("workspace:proj-a"),
+        "workspace:proj-a"
+    );
+    assert_eq!(cache_scope_for_source("extra"), "extra");
+
+    cache
+        .store_ms(
+            &global_srv,
+            std::slice::from_ref(&global_tool),
+            10_000,
+            None,
+        )
+        .expect("store global");
+    cache
+        .store_ms(&ws_srv, std::slice::from_ref(&ws_tool), 10_000, None)
+        .expect("store workspace");
+    cache
+        .store_ms(
+            &ws_a_srv,
+            std::slice::from_ref(&ws_a_tool),
+            10_000,
+            Some(MAX_CACHE_TTL_MS + 5_000),
+        )
+        .expect("store workspace:proj-a");
+    cache
+        .store_ms(
+            &extra_srv,
+            std::slice::from_ref(&extra_tool),
+            10_000,
+            Some(250),
+        )
+        .expect("store extra");
+
+    // Distinct sha256("{scope}\0{server_name}").json files exist for all 4 scopes.
+    let expected_hash = |scope: &str, name: &str| {
+        let mut h = Sha256::new();
+        h.update(scope.as_bytes());
+        h.update([0u8]);
+        h.update(name.as_bytes());
+        format!("{}.json", hex::encode(h.finalize()))
+    };
+    let ws_file = cache_dir.join(expected_hash("workspace", "shared-srv"));
+    let global_file = cache_dir.join(expected_hash("global", "shared-srv"));
+    let ws_a_file = cache_dir.join(expected_hash("workspace:proj-a", "shared-srv"));
+    let extra_file = cache_dir.join(expected_hash("extra", "shared-srv"));
+    assert!(ws_file.is_file());
+    assert!(global_file.is_file());
+    assert!(ws_a_file.is_file());
+    assert!(extra_file.is_file());
+
+    // Inspect on-disk v2 JSON fields & MAX_CACHE_TTL_MS clamping.
+    let ws_a_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ws_a_file).unwrap()).unwrap();
+    assert_eq!(ws_a_json["schema_version"], 2);
+    assert_eq!(ws_a_json["cache_scope"], "workspace:proj-a");
+    assert_eq!(ws_a_json["cached_at_unix_ms"], 10_000);
+    assert_eq!(ws_a_json["ttl_ms"], MAX_CACHE_TTL_MS);
+    assert!(ws_a_json.get("cached_at_unix_sec").is_none());
+
+    // Scope isolation: identical server name & transport never collide.
+    assert_eq!(
+        cache.lookup_ms(&global_srv, 10_100),
+        CacheLookup::Hit(vec![global_tool.clone()])
+    );
+    assert_eq!(
+        cache.lookup_ms(&ws_srv, 10_499),
+        CacheLookup::Hit(vec![ws_tool.clone()])
+    );
+    assert_eq!(
+        cache.lookup_ms(&ws_srv, 10_500),
+        CacheLookup::Stale(vec![ws_tool.clone()])
+    );
+    assert_eq!(
+        cache.lookup_ms(&extra_srv, 10_249),
+        CacheLookup::Hit(vec![extra_tool.clone()])
+    );
+    assert_eq!(
+        cache.lookup_ms(&extra_srv, 10_250),
+        CacheLookup::Stale(vec![extra_tool])
+    );
+
+    // Cross-scope lookup with wrong scope misses cleanly.
+    assert_eq!(
+        cache.lookup_scoped(&global_srv, "workspace:other", 10_100),
+        CacheLookup::Miss
+    );
+
+    // v1 cache entry at the v2 filename cleanly returns Miss.
+    fs::write(
+        &global_file,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "server_name": "shared-srv",
+            "config_fingerprint": "legacy",
+            "cached_at_unix_sec": 10,
+            "tools": [global_tool]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cache.lookup_ms(&global_srv, 10_100), CacheLookup::Miss);
 }
