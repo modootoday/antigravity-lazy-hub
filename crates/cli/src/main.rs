@@ -125,6 +125,9 @@ enum Command {
         limit: u32,
         #[arg(long)]
         cursor: Option<String>,
+        /// Include bounded `input_schema` preview on MCP tool results.
+        #[arg(long)]
+        include_schema: bool,
     },
 
     /// Inspect a skill body or MCP tool schema via `lazy_inspect`.
@@ -136,12 +139,22 @@ enum Command {
         max_chars: usize,
     },
 
-    /// Execute a skill or MCP tool via `lazy_call`.
+    /// Execute a skill, MCP tool, or sandboxed Lua pipeline via `lazy_call`.
     Call {
-        id: String,
+        /// Catalog item id (omit when passing `--pipeline`).
+        id: Option<String>,
         /// JSON object string of arguments passed to the skill or MCP tool.
         #[arg(long, default_value = "{}")]
         args: String,
+        /// Sandboxed Lua 5.4 pipeline script (mutually exclusive with `id`).
+        #[arg(long, conflicts_with = "id")]
+        pipeline: Option<String>,
+        /// Dot-path result projection(s) applied by OutputGuard (repeatable or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        select: Vec<String>,
+        /// Maximum serialized result characters before truncation/offloading.
+        #[arg(long)]
+        max_result_chars: Option<usize>,
         #[arg(long, default_value_t = DEFAULT_CALL_TIMEOUT_MS)]
         timeout_ms: u64,
     },
@@ -153,12 +166,62 @@ enum Command {
         turns: Option<u64>,
     },
 
+    /// Compute or apply session-boundary Exponential-Decay LFU pinning optimizations.
+    Optimize {
+        /// Preview the JSON optimization plan without mutating config (default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Atomically apply recommendations to config for the next session boundary.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Override exponential decay half-life in days.
+        #[arg(long)]
+        half_life_days: Option<f64>,
+    },
+
+    /// Inspect detected workspace markers or configure the active domain profile.
+    Profile {
+        /// Print detected workspace markers and resolved profile JSON (default).
+        #[arg(long, conflicts_with = "set")]
+        detect: bool,
+        /// Persist `workspace_profile.active_profile` in the workspace config file.
+        #[arg(long, conflicts_with = "detect")]
+        set: Option<String>,
+    },
+
+    /// Manage pure-Rust OAuth 2.1 + PKCE tokens for remote Streamable HTTP MCP servers.
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+
     /// Validate config, Lua sandbox, discovery roots, meta-tool budget, and version SSOT.
     Doctor {
         /// Target Antigravity config directory to inspect (defaults to `<workspace>/.agents`).
         #[arg(long)]
         config_root: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Start pure-Rust OAuth 2.1 + PKCE authorization (prints URL cleanly without spawning a browser).
+    Login {
+        server: String,
+        /// Explicit Streamable HTTP MCP resource URL (defaults to discovered server URL).
+        #[arg(long)]
+        resource_url: Option<String>,
+        /// Optional pre-registered OAuth client_id (defaults to RFC 7591 dynamic registration).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Optional OAuth scope(s) (repeatable or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        scope: Vec<String>,
+    },
+    /// Print secret-free `AuthServerStatus[]` JSON for one or all stored servers.
+    Status { server: Option<String> },
+    /// Remove the stored OAuth token file for a server.
+    Logout { server: String },
 }
 
 fn init_tracing() {
@@ -254,10 +317,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
     };
 
     match cli.command {
-        Command::Serve => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            mcp_server::serve_stdio(app).await
-        }
+        Command::Serve => mcp_server::serve_stdio(workspace, cli.config).await,
         Command::Index { server, force } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
             let summary = commands::run_index(&app, server, force, None).await?;
@@ -307,9 +367,18 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             source,
             limit,
             cursor,
+            include_schema,
         } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let output = commands::run_find(&app, query, kind.into(), source, limit, cursor)?;
+            let output = commands::run_find(
+                &app,
+                query,
+                kind.into(),
+                source,
+                limit,
+                cursor,
+                include_schema,
+            )?;
             commands::write_json_stdout(&output)
         }
         Command::Inspect {
@@ -324,10 +393,27 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
         Command::Call {
             id,
             args,
+            pipeline,
+            select,
+            max_result_chars,
             timeout_ms,
         } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let output = commands::run_call(&app, id, &args, timeout_ms).await?;
+            let select_opt = if select.is_empty() {
+                None
+            } else {
+                Some(select)
+            };
+            let output = commands::run_call(
+                &app,
+                id,
+                &args,
+                pipeline,
+                select_opt,
+                max_result_chars,
+                timeout_ms,
+            )
+            .await?;
             app.shutdown_transport().await;
             commands::write_json_stdout(&output)
         }
@@ -335,6 +421,50 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
             let report = commands::run_report(&app, turns)?;
             commands::write_json_stdout(&report)
+        }
+        Command::Optimize {
+            dry_run: _,
+            apply,
+            half_life_days,
+        } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config.clone())?;
+            let plan = commands::run_optimize(&app, cli.config, apply, half_life_days)?;
+            commands::write_json_stdout(&plan)
+        }
+        Command::Profile { detect: _, set } => match set {
+            Some(name) => {
+                let output = commands::run_profile_set(&workspace, cli.config, &name)?;
+                commands::write_json_stdout(&output)
+            }
+            None => {
+                let app = runtime::AppRuntime::load(workspace, cli.config)?;
+                let output = commands::run_profile_detect(&app);
+                commands::write_json_stdout(&output)
+            }
+        },
+        Command::Auth { action } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            match action {
+                AuthCommand::Login {
+                    server,
+                    resource_url,
+                    client_id,
+                    scope,
+                } => {
+                    let status =
+                        commands::run_auth_login(&app, &server, resource_url, client_id, scope)
+                            .await?;
+                    commands::write_json_stdout(&status)
+                }
+                AuthCommand::Status { server } => {
+                    let statuses = commands::run_auth_status(&app, server)?;
+                    commands::write_json_stdout(&statuses)
+                }
+                AuthCommand::Logout { server } => {
+                    let result = commands::run_auth_logout(&app, &server)?;
+                    commands::write_json_stdout(&result)
+                }
+            }
         }
         Command::Doctor { config_root } => {
             let report = commands::run_doctor(workspace, cli.config, config_root);
