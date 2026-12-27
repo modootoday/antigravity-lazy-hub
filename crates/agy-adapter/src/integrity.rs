@@ -165,7 +165,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         link.validate()?;
         reject_normalized_device_prefix(&link.relative_path, "vault_links.relative_path")?;
         reject_normalized_device_prefix(&link.target_path, "vault_links.target_path")?;
-        let norm_link = path_map_key(&link.relative_path);
+        let norm_link = link.relative_path.replace('\\', "/").to_ascii_lowercase();
         if !seen_vault_links.insert(norm_link.clone()) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -176,10 +176,10 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
             ));
         }
         let link_prefix = format!("{norm_link}/");
-        if seen_vault_rel
-            .iter()
-            .any(|v| v == &norm_link || v.starts_with(&link_prefix))
-        {
+        if seen_vault_rel.iter().any(|v| {
+            let vl = v.to_ascii_lowercase();
+            vl == norm_link || vl.starts_with(&link_prefix)
+        }) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
