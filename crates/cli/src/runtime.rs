@@ -1,21 +1,32 @@
 use agy_lazy_adapter::AntigravityAdapter;
 use agy_lazy_contracts::{
-    AdapterProjectionPort, AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem, ErrorCode,
-    LuaPolicyConfig, ManagedInventory, McpServerConfig, McpTransportKind, McpTransportPort,
-    PinTier, ProjectionScope, SkillDescriptor, CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
+    AdapterProjectionPort, AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem,
+    CatalogItemKind, ErrorCode, LuaPolicyConfig, ManagedInventory, McpServerConfig,
+    McpTransportKind, McpTransportPort, PinTier, ProjectionScope, SkillCallContent,
+    SkillDescriptor, TelemetryEvent, TelemetrySinkPort, CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
 };
 use agy_lazy_discovery::{
-    estimate_tokens, parse_skill_markdown, AntigravityDiscovery, DiscoveryOptions,
+    detect_workspace_markers, estimate_tokens, parse_skill_markdown, AntigravityDiscovery,
+    DiscoveryOptions,
 };
 use agy_lazy_pinning::{validate_pinning_config, PinningEngine};
-use agy_lazy_policy_lua::{validate_lua_policy_config, LuaPolicyEngine};
+use agy_lazy_policy_lua::{
+    validate_lua_policy_config, LuaPipelineExecutor, LuaPolicyEngine, PipelineLimits,
+};
 use agy_lazy_registry::CatalogRegistry;
-use agy_lazy_router::{LazyMcpTransport, MetaToolRouter};
+use agy_lazy_router::{
+    LazyMcpTransport, ListChangedCallback, MetaToolRouter, OAuthBroker, OutputGuard, PipelineRunner,
+};
 use agy_lazy_telemetry::JsonlTelemetrySink;
+use chrono::Utc;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_CONFIG_CANDIDATES: [&str; 4] = [
     ".agy-lazy/config.toml",
@@ -25,6 +36,7 @@ pub const DEFAULT_CONFIG_CANDIDATES: [&str; 4] = [
 ];
 
 pub const DEFAULT_CACHE_REL: &str = ".agy-lazy/cache";
+pub const DEFAULT_OFFLOAD_REL: &str = ".agy-lazy/offload";
 pub const DEFAULT_TELEMETRY_REL: &str = ".agy-lazy/telemetry.jsonl";
 pub const DEFAULT_CONFIG_ROOT_REL: &str = ".agents";
 
@@ -43,9 +55,188 @@ pub struct AppRuntime {
     pub servers: Vec<McpServerConfig>,
     pub skills: Vec<SkillDescriptor>,
     pub catalog_items: Vec<CatalogItem>,
+    pub active_profile: Option<String>,
+    pub oauth_broker: Option<Arc<OAuthBroker>>,
     pub telemetry: Arc<JsonlTelemetrySink>,
     pub transport: Arc<LazyMcpTransport>,
     pub router: MetaToolRouter,
+}
+
+struct RouterPipelineRunner {
+    catalog: Arc<dyn CatalogIndexPort>,
+    transport: Arc<dyn McpTransportPort>,
+    telemetry: Arc<dyn TelemetrySinkPort>,
+    servers: BTreeMap<String, McpServerConfig>,
+    executor: LuaPipelineExecutor,
+}
+
+impl PipelineRunner for RouterPipelineRunner {
+    fn run_pipeline<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        script: &'life1 str,
+        timeout_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AgyLazyError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let handle = tokio::runtime::Handle::current();
+        let catalog = Arc::clone(&self.catalog);
+        let transport = Arc::clone(&self.transport);
+        let telemetry = Arc::clone(&self.telemetry);
+        let servers = self.servers.clone();
+        let executor = self.executor.clone();
+        let script = script.to_string();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+        Box::pin(async move {
+            let join_res = tokio::task::spawn_blocking(move || {
+                let input = Value::Object(Map::new());
+                executor.execute(&script, &input, |id, args| {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::RouterTimeout,
+                            "Lua pipeline timed out",
+                        ));
+                    }
+                    let remaining_ms = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, u64::MAX as u128) as u64;
+
+                    let item = catalog.get(&id).ok_or_else(|| {
+                        AgyLazyError::new(
+                            ErrorCode::RouterNotFound,
+                            format!("catalog item '{id}' not found"),
+                        )
+                    })?;
+
+                    if item.tier == PinTier::Excluded {
+                        record_pipeline_call_event(&*telemetry, &item.id, 0, false, false);
+                        return Err(AgyLazyError::new(
+                            ErrorCode::PolicyDenied,
+                            format!("catalog item '{}' is excluded by policy", item.id),
+                        ));
+                    }
+
+                    match item.kind {
+                        CatalogItemKind::Skill => {
+                            let arg_map = match args {
+                                Value::Object(map) => map,
+                                Value::Null => Map::new(),
+                                _ => {
+                                    return Err(AgyLazyError::new(
+                                        ErrorCode::SchemaInvalid,
+                                        format!("skill '{id}' arguments must be a JSON object"),
+                                    ));
+                                }
+                            };
+                            let content = SkillCallContent {
+                                instructions: item.skill_body.unwrap_or_default(),
+                                references: item.references,
+                                arguments: arg_map,
+                                source: if item.source.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(item.source)
+                                },
+                            };
+                            record_pipeline_call_event(&*telemetry, &item.id, 0, false, true);
+                            serde_json::to_value(content).map_err(|err| {
+                                AgyLazyError::new(
+                                    ErrorCode::SchemaInvalid,
+                                    format!("failed to serialize skill output: {err}"),
+                                )
+                            })
+                        }
+                        CatalogItemKind::McpTool => {
+                            let server_name = item.server_name.ok_or_else(|| {
+                                AgyLazyError::new(
+                                    ErrorCode::RouterNotFound,
+                                    format!("mcp_tool '{}' has no associated server_name", item.id),
+                                )
+                            })?;
+                            let server = servers.get(&server_name).ok_or_else(|| {
+                                AgyLazyError::new(
+                                    ErrorCode::RouterNotFound,
+                                    format!(
+                                        "downstream MCP server '{server_name}' is not registered"
+                                    ),
+                                )
+                            })?;
+                            let call_args = match args {
+                                Value::Object(map) => Value::Object(map),
+                                Value::Null => Value::Object(Map::new()),
+                                _ => {
+                                    return Err(AgyLazyError::new(
+                                        ErrorCode::SchemaInvalid,
+                                        format!("mcp_tool '{id}' arguments must be a JSON object"),
+                                    ));
+                                }
+                            };
+                            match handle.block_on(transport.call_tool(
+                                server,
+                                &item.name,
+                                call_args,
+                                remaining_ms,
+                            )) {
+                                Ok(outcome) => {
+                                    record_pipeline_call_event(
+                                        &*telemetry,
+                                        &item.id,
+                                        outcome.latency_ms,
+                                        outcome.spawned_cold,
+                                        true,
+                                    );
+                                    Ok(outcome.content)
+                                }
+                                Err(err) => {
+                                    record_pipeline_call_event(
+                                        &*telemetry,
+                                        &item.id,
+                                        0,
+                                        false,
+                                        false,
+                                    );
+                                    Err(err)
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::PolicySandboxError,
+                    format!("Lua pipeline task failed: {err}"),
+                )
+            })?;
+
+            join_res.map(|res| res.value)
+        })
+    }
+}
+
+fn record_pipeline_call_event(
+    telemetry: &dyn TelemetrySinkPort,
+    id: &str,
+    latency_ms: u64,
+    spawned_cold: bool,
+    ok: bool,
+) {
+    let event = TelemetryEvent::Call {
+        timestamp: Utc::now(),
+        id: id.to_string(),
+        latency_ms,
+        spawned_cold,
+        ok,
+    };
+    if let Err(err) = telemetry.record_event(&event) {
+        tracing::warn!(error = %err, "failed to record pipeline call telemetry");
+    }
 }
 
 impl AppRuntime {
@@ -55,6 +246,16 @@ impl AppRuntime {
     pub fn load(
         workspace: PathBuf,
         explicit_config: Option<PathBuf>,
+    ) -> Result<Self, AgyLazyError> {
+        Self::load_with_list_changed(workspace, explicit_config, None)
+    }
+
+    /// Same as [`Self::load`], optionally installing a downstream
+    /// `notifications/tools/list_changed` callback on the transport pool.
+    pub fn load_with_list_changed(
+        workspace: PathBuf,
+        explicit_config: Option<PathBuf>,
+        list_changed_cb: Option<ListChangedCallback>,
     ) -> Result<Self, AgyLazyError> {
         let loaded = load_and_validate_config(&workspace, explicit_config)?;
         let config = loaded.config;
@@ -127,29 +328,114 @@ impl AppRuntime {
             raw_items.push(CatalogItem::from_mcp_tool(tool, PinTier::Lazy));
         }
 
+        let ws_profile_cfg = config.workspace_profile.clone().unwrap_or_default();
+        let active_profile = ws_profile_cfg
+            .active_profile
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+        let workspace_markers = if ws_profile_cfg.auto_detect {
+            detect_workspace_markers(&workspace)
+        } else {
+            Vec::new()
+        };
+
         let policy_engine = build_policy_engine(&config.lua_policy)?;
         let pinning = PinningEngine::new(
             config.pinning.clone(),
             config.telemetry.promote_after_searches,
             config.telemetry.baseline_turns,
-        );
+        )
+        .with_workspace_markers(workspace_markers)
+        .with_active_profile(active_profile.clone());
         let outcome = pinning.classify_all(&raw_items, Some(&policy_engine));
 
-        let mut registry = CatalogRegistry::new();
+        let config_base = config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(&workspace);
+
+        let mut retrieval_cfg = config.retrieval.clone().unwrap_or_default();
+        if let Some(ref emb_rel) = retrieval_cfg.embeddings_path {
+            let emb_path = Path::new(emb_rel);
+            if emb_path.is_relative() {
+                retrieval_cfg.embeddings_path =
+                    Some(config_base.join(emb_path).to_string_lossy().into_owned());
+            }
+        }
+        let mut registry = CatalogRegistry::with_retrieval_config(retrieval_cfg);
+        if let Some(warning) = registry.last_embeddings_warning() {
+            tracing::warn!(
+                warning = %warning,
+                "embeddings pack unavailable or invalid; falling back to built-in TDWA vectors"
+            );
+        }
         for item in &outcome.items {
             registry.upsert(item.clone());
         }
+        let catalog_arc: Arc<dyn CatalogIndexPort> = Arc::new(registry);
 
         let telemetry_path = resolve_telemetry_path(&workspace, &config.telemetry.log_path);
         let telemetry = Arc::new(JsonlTelemetrySink::new(telemetry_path));
-        let transport = Arc::new(LazyMcpTransport::new(config.mcp_proxy.clone())?);
+
+        let oauth_cfg = config.oauth_broker.clone().unwrap_or_default();
+        let oauth_broker = if oauth_cfg.enabled {
+            let auth_dir = resolve_oauth_auth_dir(&workspace);
+            Some(Arc::new(OAuthBroker::new(auth_dir, oauth_cfg)?))
+        } else {
+            None
+        };
+
+        let mut transport_inner = LazyMcpTransport::new(config.mcp_proxy.clone())?;
+        if let Some(ref broker) = oauth_broker {
+            transport_inner = transport_inner.with_oauth_broker(Arc::clone(broker));
+        }
+        if let Some(cb) = list_changed_cb {
+            transport_inner = transport_inner.with_list_changed_callback(cb);
+        }
+        let transport = Arc::new(transport_inner);
+
+        let output_guard_cfg = config.output_guard.clone().unwrap_or_default();
+        let offload_dir = output_guard_cfg
+            .offload_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let p = PathBuf::from(raw);
+                if p.is_relative() {
+                    config_base.join(p)
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| workspace.join(DEFAULT_OFFLOAD_REL));
+        let output_guard =
+            OutputGuard::from_config(&output_guard_cfg).with_offload_dir(offload_dir);
+
+        let server_map: BTreeMap<String, McpServerConfig> = servers
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect();
+        let pipeline_limits = PipelineLimits::from_policy_config(&config.lua_policy);
+        let pipeline_executor = LuaPipelineExecutor::new(pipeline_limits)?;
+        let pipeline_runner: Arc<dyn PipelineRunner> = Arc::new(RouterPipelineRunner {
+            catalog: Arc::clone(&catalog_arc),
+            transport: transport.clone(),
+            telemetry: telemetry.clone(),
+            servers: server_map,
+            executor: pipeline_executor,
+        });
+
         let router = MetaToolRouter::new(
-            Arc::new(registry),
+            catalog_arc,
             transport.clone(),
             telemetry.clone(),
             servers.clone(),
             config.mcp_proxy.call_timeout_ms,
-        );
+        )
+        .with_output_guard(output_guard)
+        .with_pipeline_runner(pipeline_runner);
 
         Ok(Self {
             workspace,
@@ -158,6 +444,8 @@ impl AppRuntime {
             servers,
             skills,
             catalog_items: outcome.items,
+            active_profile,
+            oauth_broker,
             telemetry,
             transport,
             router,
@@ -229,9 +517,9 @@ impl AppRuntime {
     }
 }
 
-/// Loads `AgyLazyConfig` from an explicit path or default workspace candidates,
-/// validating schema version, pinning bounds, and Lua sandbox bounds.
-pub fn load_and_validate_config(
+/// Loads `AgyLazyConfig` from an explicit path or default workspace candidates
+/// without resolving relative paths (safe for round-tripping edits back to disk).
+pub fn load_raw_and_validate_config(
     workspace: &Path,
     explicit_config: Option<PathBuf>,
 ) -> Result<LoadedConfig, AgyLazyError> {
@@ -251,7 +539,7 @@ pub fn load_and_validate_config(
             .find(|candidate| candidate.is_file()),
     };
 
-    let (mut config, path) = match resolved_path {
+    let (config, path) = match resolved_path {
         Some(cfg_path) => {
             let raw = fs::read_to_string(&cfg_path).map_err(|err| {
                 AgyLazyError::new(
@@ -275,20 +563,35 @@ pub fn load_and_validate_config(
         ));
     }
 
-    // Resolve relative Lua script_path relative to the config file directory or workspace.
-    if let Some(ref script_rel) = config.lua_policy.script_path {
-        let script_path = Path::new(script_rel);
-        if script_path.is_relative() {
-            let base = path.as_deref().and_then(Path::parent).unwrap_or(workspace);
-            config.lua_policy.script_path =
-                Some(base.join(script_path).to_string_lossy().into_owned());
-        }
-    }
-
     validate_pinning_config(&config.pinning)?;
     validate_lua_policy_config(&config.lua_policy)?;
 
     Ok(LoadedConfig { config, path })
+}
+
+/// Loads `AgyLazyConfig` from an explicit path or default workspace candidates,
+/// validating schema version, pinning bounds, and Lua sandbox bounds.
+pub fn load_and_validate_config(
+    workspace: &Path,
+    explicit_config: Option<PathBuf>,
+) -> Result<LoadedConfig, AgyLazyError> {
+    let mut loaded = load_raw_and_validate_config(workspace, explicit_config)?;
+
+    // Resolve relative Lua script_path relative to the config file directory or workspace.
+    if let Some(ref script_rel) = loaded.config.lua_policy.script_path {
+        let script_path = Path::new(script_rel);
+        if script_path.is_relative() {
+            let base = loaded
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(workspace);
+            loaded.config.lua_policy.script_path =
+                Some(base.join(script_path).to_string_lossy().into_owned());
+        }
+    }
+
+    Ok(loaded)
 }
 
 pub fn build_policy_engine(config: &LuaPolicyConfig) -> Result<LuaPolicyEngine, AgyLazyError> {
@@ -348,6 +651,12 @@ fn resolve_telemetry_path(workspace: &Path, configured: &Option<String>) -> Path
 pub fn default_global_config_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".gemini").join("config"))
+}
+
+pub fn resolve_oauth_auth_dir(workspace: &Path) -> PathBuf {
+    default_global_config_dir()
+        .map(|dir| dir.join(".agy-lazy").join("auth"))
+        .unwrap_or_else(|| workspace.join(".agy-lazy").join("auth"))
 }
 
 /// Ensures every entry in `inventory.vaulted_skills` is present in `inventory.skills`
@@ -591,7 +900,9 @@ mod tests {
         DiscoveryBundle, DiscoveryConfig, ManagedInventory, McpToolDescriptor,
         INVENTORY_SCHEMA_VERSION,
     };
-    use agy_lazy_discovery::{current_unix_sec, merge_inventory, SchemaCache};
+    use agy_lazy_discovery::{
+        cache_scope_for_source, current_unix_ms, merge_inventory, SchemaCache,
+    };
     use chrono::Utc;
     use serde_json::json;
 
@@ -673,11 +984,14 @@ mod tests {
             ttl_ms: None,
             cache_scope: None,
         };
+        let scope = cache_scope_for_source(&hidden_server.source);
         cache
-            .store(
+            .store_scoped(
                 &hidden_server,
+                &scope,
                 std::slice::from_ref(&cached_tool),
-                current_unix_sec(),
+                current_unix_ms(),
+                None,
             )
             .unwrap();
 
@@ -833,5 +1147,47 @@ mod tests {
         assert!(solo.body.contains("# Solo Runbook"));
         assert_eq!(solo.references, vec!["references/guide.md"]);
         assert_eq!(solo.tags, vec!["ops"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn app_runtime_wires_pipeline_runner_and_output_guard() {
+        use agy_lazy_contracts::LazyCallInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".agents").join("skills").join("pipe-demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: pipe-demo\ndescription: Pipeline test skill.\n---\n\n# Demo Body\nHello pipeline.\n",
+        )
+        .unwrap();
+
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[output_guard]\ndefault_max_result_chars = 512\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load(tmp.path().to_path_buf(), None).unwrap();
+        let out = app
+            .router
+            .call(LazyCallInput {
+                id: None,
+                arguments: None,
+                pipeline: Some(
+                    "local r = call('skill:pipe-demo', { msg = 'ok' }); return { body = r.instructions, msg = r.arguments.msg }"
+                        .to_string(),
+                ),
+                select: Some(vec!["msg".to_string()]),
+                max_result_chars: Some(256),
+                timeout_ms: 5_000,
+            })
+            .await;
+
+        assert!(out.ok, "unexpected error: {:?}", out.error);
+        assert_eq!(out.id, "pipeline");
+        assert_eq!(out.content, Some(json!({ "msg": "ok" })));
     }
 }
