@@ -12,6 +12,15 @@ agy plugin install https://github.com/modootoday/antigravity-lazy-hub
 
 The root plugin bundle (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `assets/logo.svg`, `scripts/agy-lazy-mcp.mjs`) self-bootstraps the checksum-verified `agy-lazy` binary from GitHub Releases on first launch (`[[sot:agy-lazy/agy-adapter-contract]]`).
 
+## RC5 Highlights (Phase 1–3)
+
+Per [[plan:agy-lazy/20261227015812]], [[adr:agy-lazy/20261227015807]], [[adr:agy-lazy/20261227015809]], and [[adr:agy-lazy/20261227015810]]:
+
+- **Protection & Safe Vaulting:** `official_marketplace_policy` (`"all" | "capabilities_only" | "none"`, default `"capabilities_only"`), workspace-marker Lua domain profiles (`rust-core`, `cloudflare-worker`, `firebase-app`, `android`, `design`), and dangling-tolerant junction/symlink safe vaulting (`vault_links`).
+- **Hybrid Retrieval & Compact Execution:** `BM25F` + TDWA 256-dim dense vectors + `RRF (k=60)` + KR/EN synonyms, byte-canonical 3 meta-tools (`< 400 tokens`), one-shot `lazy_find` `include_schema`, `OutputGuard` (`select`, `max_result_chars`, offloading), and sandboxed Lua 5.4 `pipeline` batching (mutually exclusive with `id`/`arguments`).
+- **MCP 2025/2026 & Telemetry:** `notifications/tools/list_changed` live updates, `SchemaCache` v2 (`ttlMs`/`cacheScope`), pure-Rust OAuth 2.1 + PKCE (`S256`) broker (`rustls-tls`), and Exponential-Decay LFU session-boundary optimization plans.
+- **CLI Commands:** `agy-lazy optimize`, `agy-lazy profile`, and `agy-lazy auth` alongside `serve`, `index`, `sync`, `restore`, `find`, `inspect`, `call`, `report`, and `doctor`.
+
 ## Canonical Documentation Map
 
 - **Sources of Truth (`sot`):** <!-- spec:count find type=sot -->8<!-- /spec:count --> documents (see [SOT_INDEX.md](SOT_INDEX.md))
