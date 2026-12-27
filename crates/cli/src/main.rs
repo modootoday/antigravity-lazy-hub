@@ -8,6 +8,7 @@
 
 mod commands;
 mod mcp_server;
+mod plugin_cmd;
 mod runtime;
 
 use agy_lazy_contracts::{
@@ -220,6 +221,93 @@ enum Command {
         #[arg(long, value_enum, default_value = "workspace")]
         scope: ScopeArg,
         /// Target Antigravity config directory to inspect (defaults to `<workspace>/.agents` or `~/.gemini/config`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+    },
+
+    /// Symmetric Antigravity plugin management with automatic `agy-lazy` absorption and read-only drift status.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// Install a plugin via `agy plugin install` and immediately absorb it via `index` + `sync`.
+    Install {
+        target: String,
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        /// Skip automatic `index` + `sync` after installing.
+        #[arg(long)]
+        no_sync: bool,
+        /// Skip live MCP `tools/list` indexing during post-install sync.
+        #[arg(long)]
+        no_index: bool,
+    },
+    /// Uninstall a plugin via `agy plugin uninstall` (with self-plugin snapshot guard) and clean up stale entries.
+    Uninstall {
+        target: String,
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        /// Skip automatic `sync` cleanup after uninstalling.
+        #[arg(long)]
+        no_sync: bool,
+        /// Override active-snapshot guard when uninstalling `agy-lazy`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List installed plugins enriched with `agy-lazy` absorption state and drift summary.
+    List {
+        /// Accepted for 1:1 CLI symmetry with `agy plugin list --json` (output is always JSON).
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+    },
+    /// Enable a plugin via `agy plugin enable` and warn if it is currently managed in `disabled_plugins`.
+    Enable {
+        target: String,
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Disable a plugin via `agy plugin disable` (refuses to disable self-plugin `agy-lazy`).
+    Disable { target: String },
+    /// Import plugins from `gemini` or `claude` via `agy plugin import` and absorb them via `index` + `sync`.
+    Import {
+        source: Option<String>,
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        #[arg(long)]
+        no_sync: bool,
+        #[arg(long)]
+        no_index: bool,
+    },
+    /// Validate a plugin manifest and files via `agy plugin validate`.
+    Validate {
+        target: Option<String>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Zero-mutation, zero-spawn drift check reporting unabsorbed external plugins/skills/MCP servers.
+    Status {
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
         #[arg(long)]
         config_root: Option<PathBuf>,
     },
@@ -546,6 +634,128 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 ))
             }
         }
+        Command::Plugin { action } => match action {
+            PluginCommand::Install {
+                target,
+                scope,
+                config_root,
+                no_sync,
+                no_index,
+            } => {
+                let output = plugin_cmd::run_plugin_install(
+                    workspace,
+                    cli.config,
+                    target,
+                    scope.into(),
+                    config_root,
+                    no_sync,
+                    no_index,
+                )
+                .await?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::Uninstall {
+                target,
+                scope,
+                config_root,
+                no_sync,
+                force,
+            } => {
+                let output = plugin_cmd::run_plugin_uninstall(
+                    workspace,
+                    cli.config,
+                    target,
+                    scope.into(),
+                    config_root,
+                    no_sync,
+                    force,
+                )?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::List {
+                json: _,
+                scope,
+                config_root,
+            } => {
+                let output =
+                    plugin_cmd::run_plugin_list(workspace, cli.config, scope.into(), config_root)?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::Enable {
+                target,
+                scope,
+                config_root,
+                no_sync,
+            } => {
+                let output = plugin_cmd::run_plugin_enable(
+                    workspace,
+                    cli.config,
+                    target,
+                    scope.into(),
+                    config_root,
+                    no_sync,
+                )?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::Disable { target } => {
+                let output = plugin_cmd::run_plugin_disable(target)?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::Import {
+                source,
+                scope,
+                config_root,
+                no_sync,
+                no_index,
+            } => {
+                let output = plugin_cmd::run_plugin_import(
+                    workspace,
+                    cli.config,
+                    source,
+                    scope.into(),
+                    config_root,
+                    no_sync,
+                    no_index,
+                )?;
+                commands::write_json_stdout(&output)
+            }
+            PluginCommand::Validate {
+                target,
+                strict,
+                json,
+            } => {
+                let output = plugin_cmd::run_plugin_validate(target, strict, json)?;
+                let mut stdout = std::io::stdout().lock();
+                if !output.is_empty() {
+                    writeln!(stdout, "{output}").map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::RouterTransportError,
+                            format!("failed writing validate output to stdout: {err}"),
+                        )
+                    })?;
+                    stdout.flush().map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::RouterTransportError,
+                            format!("failed flushing stdout: {err}"),
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+            PluginCommand::Status { scope, config_root } => {
+                let global_override = (scope == ScopeArg::Global)
+                    .then(|| config_root.clone())
+                    .flatten();
+                let app = runtime::AppRuntime::load_with_overrides(
+                    workspace,
+                    cli.config,
+                    None,
+                    global_override,
+                )?;
+                let report = plugin_cmd::compute_plugin_drift(&app, scope.into(), config_root)?;
+                commands::write_json_stdout(&report)
+            }
+        },
     }
 }
 

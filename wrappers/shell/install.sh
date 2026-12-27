@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.11"
+DEFAULT_VERSION="0.1.0-rc.12"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -163,8 +163,10 @@ if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plu
     "assets/logo.svg" \
     "rules/AGENTS.md" \
     "mcp_config.json" \
+    "hooks.json" \
     "scripts/agy-lazy-mcp.mjs" \
     "scripts/agy-lazy-hmr.mjs" \
+    "scripts/agy-lazy-session-hook.mjs" \
     ".antigravity-plugin/plugin.json"; do
     src_file="${plugin_src}/${rel_file}"
     if [ -f "$src_file" ]; then

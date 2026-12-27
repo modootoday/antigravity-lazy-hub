@@ -41,6 +41,7 @@ fn main() {
     test_global_scope_sync_inventory_and_restore();
     test_rc2_mixed_env_dry_run_vault_and_tamper_restore();
     test_sync_config_root_index_reloads_cache_and_proxies_plugin_mcp();
+    test_plugin_cli_symmetric_lifecycle_and_drift_status();
     rc5::run_all();
 
     eprintln!("PASS: all 21 E2E integration suites succeeded");
@@ -2459,6 +2460,222 @@ fn test_sync_config_root_index_reloads_cache_and_proxies_plugin_mcp() {
     assert_eq!(
         fs::read(plugin_dir.join("mcp_config.json")).unwrap(),
         orig_plugin_mcp
+    );
+}
+
+fn test_plugin_cli_symmetric_lifecycle_and_drift_status() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let global_root = tmp.path().join("global-root");
+    let plugin_dir = global_root.join("plugins").join("alpha");
+    fs::create_dir_all(fake_home.join(".gemini").join("config")).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(plugin_dir.join("skills").join("a1")).unwrap();
+    fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+    fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+    fs::write(plugin_dir.join("plugin.json"), r#"{"name":"alpha"}"#).unwrap();
+    fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(
+        plugin_dir.join("skills").join("a1").join("SKILL.md"),
+        "---\nname: a1\ndescription: Alpha skill.\n---\n# A1\nBody\n",
+    )
+    .unwrap();
+
+    // Build a tiny mock AGY_BIN script so we never touch the real Antigravity installation.
+    let mock_bin = if cfg!(windows) {
+        let p = tmp.path().join("mock-agy.cmd");
+        fs::write(&p, "@echo off\r\necho mock-agy %*\r\nexit /b 0\r\n").unwrap();
+        p
+    } else {
+        let p = tmp.path().join("mock-agy.sh");
+        fs::write(&p, "#!/bin/sh\necho \"mock-agy $*\"\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    let root_str = global_root.to_string_lossy().into_owned();
+
+    // 1. Before sync: plugin status reports drift on `alpha`.
+    let st_before = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "status",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+        ])
+        .output()
+        .expect("plugin status before sync");
+    assert!(
+        st_before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st_before.stderr)
+    );
+    let before_json: Value = serde_json::from_slice(&st_before.stdout).unwrap();
+    assert_eq!(before_json["has_drift"], json!(true));
+    assert!(before_json["unabsorbed_plugins"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("alpha")));
+
+    // 2. plugin install with --no-sync invokes mock AGY_BIN without creating snapshot.
+    let inst_no_sync = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "install",
+            "alpha",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+            "--no-sync",
+        ])
+        .output()
+        .expect("plugin install --no-sync");
+    assert!(
+        inst_no_sync.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst_no_sync.stderr)
+    );
+    let inst_ns_json: Value = serde_json::from_slice(&inst_no_sync.stdout).unwrap();
+    assert_eq!(inst_ns_json["synced"], json!(false));
+    assert!(inst_ns_json["agy_stdout"]
+        .as_str()
+        .unwrap()
+        .contains("mock-agy plugin install alpha"));
+
+    // 3. plugin install (auto-sync, --no-index) absorbs `alpha`.
+    let inst_sync = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "install",
+            "alpha",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+            "--no-index",
+        ])
+        .output()
+        .expect("plugin install auto-sync");
+    assert!(
+        inst_sync.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst_sync.stderr)
+    );
+    let inst_json: Value = serde_json::from_slice(&inst_sync.stdout).unwrap();
+    assert_eq!(inst_json["synced"], json!(true));
+    assert!(inst_json["vault_entries"].as_u64().unwrap() >= 1);
+
+    // 4. After sync: plugin status reports has_drift == false and plugin list marks absorbed_surgical.
+    let st_after = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "status",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+        ])
+        .output()
+        .expect("plugin status after sync");
+    assert!(st_after.status.success());
+    let after_json: Value = serde_json::from_slice(&st_after.stdout).unwrap();
+    assert_eq!(
+        after_json["has_drift"],
+        json!(false),
+        "unexpected drift: {after_json}"
+    );
+
+    let list_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "list",
+            "--json",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+        ])
+        .output()
+        .expect("plugin list");
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let alpha_entry = list_json["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "alpha")
+        .expect("alpha in plugin list");
+    assert_eq!(alpha_entry["agy_lazy_state"], json!("absorbed_surgical"));
+
+    // 5. Self-plugin uninstall guard & disable guard must fail closed with PolicyDenied.
+    let uninst_self = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "uninstall",
+            "agy-lazy",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+        ])
+        .output()
+        .expect("plugin uninstall agy-lazy");
+    assert!(!uninst_self.status.success());
+    assert!(
+        String::from_utf8_lossy(&uninst_self.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied: {}",
+        String::from_utf8_lossy(&uninst_self.stderr)
+    );
+
+    let dis_self = Command::new(AGY_LAZY_BIN)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["plugin", "disable", "agy-lazy"])
+        .output()
+        .expect("plugin disable agy-lazy");
+    assert!(!dis_self.status.success());
+    assert!(
+        String::from_utf8_lossy(&dis_self.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied: {}",
+        String::from_utf8_lossy(&dis_self.stderr)
     );
 }
 

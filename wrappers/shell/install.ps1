@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.11",
+  [string]$Version = "0.1.0-rc.12",
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin"),
   [string]$PluginDir = (Join-Path $HOME ".gemini\config\plugins\agy-lazy"),
   [switch]$NoPluginUpdate
@@ -129,8 +129,10 @@ try {
         "assets\logo.svg",
         "rules\AGENTS.md",
         "mcp_config.json",
+        "hooks.json",
         "scripts\agy-lazy-mcp.mjs",
         "scripts\agy-lazy-hmr.mjs",
+        "scripts\agy-lazy-session-hook.mjs",
         ".antigravity-plugin\plugin.json"
       )
       foreach ($relFile in $pluginFiles) {

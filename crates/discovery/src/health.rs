@@ -48,19 +48,24 @@ impl HealthFileLock {
                         path: lock_path.to_path_buf(),
                     });
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    let is_stale = fs::metadata(lock_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > LOCK_STALE_AGE);
-                    if is_stale {
-                        let _ = fs::remove_file(lock_path);
-                        continue;
+                Err(err)
+                    if err.kind() == ErrorKind::AlreadyExists
+                        || (cfg!(windows) && err.kind() == ErrorKind::PermissionDenied) =>
+                {
+                    if err.kind() == ErrorKind::AlreadyExists {
+                        let is_stale = fs::metadata(lock_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|modified| modified.elapsed().ok())
+                            .is_some_and(|age| age > LOCK_STALE_AGE);
+                        if is_stale {
+                            let _ = fs::remove_file(lock_path);
+                            continue;
+                        }
                     }
                     if start.elapsed() >= LOCK_TIMEOUT {
                         return Err(parse_err(format!(
-                            "timed out acquiring server health lock '{}'",
+                            "timed out acquiring server health lock '{}': {err}",
                             lock_path.display()
                         )));
                     }
