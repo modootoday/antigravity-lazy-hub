@@ -7,17 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+/// Current on-disk schema version for `SchemaCache` entries (v1 entries cleanly miss).
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
+
+/// Upper bound (24h) applied to downstream MCP `tools/list` `ttlMs` hints.
+pub const MAX_CACHE_TTL_MS: u64 = 86_400_000;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Outcome of consulting the file-backed MCP tool schema cache.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CacheLookup {
-    /// Entry exists, config fingerprint matches, and age is within `ttl_sec`.
+    /// Entry exists, scope and config fingerprint match, and age is within `ttl_ms`.
     Hit(Vec<McpToolDescriptor>),
-    /// Entry exists and config fingerprint matches, but age meets or exceeds `ttl_sec`.
+    /// Entry exists and scope/config fingerprint match, but age meets or exceeds `ttl_ms`.
     Stale(Vec<McpToolDescriptor>),
-    /// No valid cache entry exists for this server config.
+    /// No valid v2 cache entry exists for this scoped server config.
     Miss,
 }
 
@@ -25,40 +30,66 @@ pub enum CacheLookup {
 struct CachedServerSchemas {
     schema_version: u32,
     server_name: String,
+    cache_scope: String,
     config_fingerprint: String,
-    cached_at_unix_sec: u64,
+    cached_at_unix_ms: u64,
+    ttl_ms: u64,
     tools: Vec<McpToolDescriptor>,
 }
 
-/// File-backed MCP tool schema cache keyed by server-name SHA-256 and config fingerprint.
+/// File-backed MCP tool schema cache keyed by `sha256("{scope}\0{server_name}")`
+/// and a scope-aware config fingerprint.
 #[derive(Debug, Clone)]
 pub struct SchemaCache {
     cache_dir: PathBuf,
-    ttl_sec: u64,
+    ttl_ms: u64,
 }
 
 impl SchemaCache {
     pub fn new(cache_dir: PathBuf, ttl_sec: u64) -> Self {
-        Self { cache_dir, ttl_sec }
+        Self {
+            cache_dir,
+            ttl_ms: ttl_sec.saturating_mul(1_000),
+        }
     }
 
     pub fn lookup(&self, server: &McpServerConfig, now_unix_sec: u64) -> CacheLookup {
-        let path = self.entry_path(&server.name);
+        let scope = cache_scope_for_source(&server.source);
+        self.lookup_scoped(server, &scope, now_unix_sec.saturating_mul(1_000))
+    }
+
+    pub fn lookup_ms(&self, server: &McpServerConfig, now_unix_ms: u64) -> CacheLookup {
+        let scope = cache_scope_for_source(&server.source);
+        self.lookup_scoped(server, &scope, now_unix_ms)
+    }
+
+    pub fn lookup_scoped(
+        &self,
+        server: &McpServerConfig,
+        cache_scope: &str,
+        now_unix_ms: u64,
+    ) -> CacheLookup {
+        let scope = normalize_cache_scope(cache_scope);
+        let path = self.entry_path(&scope, &server.name);
         let Ok(raw) = fs::read_to_string(&path) else {
             return CacheLookup::Miss;
         };
         let Ok(entry) = serde_json::from_str::<CachedServerSchemas>(&raw) else {
             return CacheLookup::Miss;
         };
-        if entry.schema_version != CACHE_SCHEMA_VERSION {
+        if entry.schema_version != CACHE_SCHEMA_VERSION
+            || entry.server_name != server.name
+            || entry.cache_scope != scope
+        {
             return CacheLookup::Miss;
         }
-        let expected_fp = config_fingerprint(server);
+        let expected_fp = config_fingerprint(&scope, server);
         if entry.config_fingerprint != expected_fp {
             return CacheLookup::Miss;
         }
-        let age_sec = now_unix_sec.saturating_sub(entry.cached_at_unix_sec);
-        if self.ttl_sec > 0 && age_sec < self.ttl_sec {
+        let age_ms = now_unix_ms.saturating_sub(entry.cached_at_unix_ms);
+        let effective_ttl_ms = if self.ttl_ms == 0 { 0 } else { entry.ttl_ms };
+        if effective_ttl_ms > 0 && age_ms < effective_ttl_ms {
             CacheLookup::Hit(entry.tools)
         } else {
             CacheLookup::Stale(entry.tools)
@@ -71,6 +102,35 @@ impl SchemaCache {
         tools: &[McpToolDescriptor],
         now_unix_sec: u64,
     ) -> Result<(), AgyLazyError> {
+        let scope = cache_scope_for_source(&server.source);
+        self.store_scoped(
+            server,
+            &scope,
+            tools,
+            now_unix_sec.saturating_mul(1_000),
+            None,
+        )
+    }
+
+    pub fn store_ms(
+        &self,
+        server: &McpServerConfig,
+        tools: &[McpToolDescriptor],
+        now_unix_ms: u64,
+        ttl_ms_override: Option<u64>,
+    ) -> Result<(), AgyLazyError> {
+        let scope = cache_scope_for_source(&server.source);
+        self.store_scoped(server, &scope, tools, now_unix_ms, ttl_ms_override)
+    }
+
+    pub fn store_scoped(
+        &self,
+        server: &McpServerConfig,
+        cache_scope: &str,
+        tools: &[McpToolDescriptor],
+        now_unix_ms: u64,
+        ttl_ms_override: Option<u64>,
+    ) -> Result<(), AgyLazyError> {
         fs::create_dir_all(&self.cache_dir).map_err(|err| {
             parse_err(format!(
                 "failed to create schema cache dir '{}': {err}",
@@ -78,11 +138,27 @@ impl SchemaCache {
             ))
         })?;
 
+        let scope = normalize_cache_scope(cache_scope);
+        let ttl_ms = match ttl_ms_override {
+            Some(ms) => ms.min(MAX_CACHE_TTL_MS),
+            None => match tools
+                .iter()
+                .filter_map(|t| t.ttl_ms)
+                .map(|ms| ms.min(MAX_CACHE_TTL_MS))
+                .min()
+            {
+                Some(tool_ttl) => self.ttl_ms.min(tool_ttl),
+                None => self.ttl_ms,
+            },
+        };
+
         let entry = CachedServerSchemas {
             schema_version: CACHE_SCHEMA_VERSION,
             server_name: server.name.clone(),
-            config_fingerprint: config_fingerprint(server),
-            cached_at_unix_sec: now_unix_sec,
+            cache_scope: scope.clone(),
+            config_fingerprint: config_fingerprint(&scope, server),
+            cached_at_unix_ms: now_unix_ms,
+            ttl_ms,
             tools: tools.to_vec(),
         };
 
@@ -93,13 +169,41 @@ impl SchemaCache {
             ))
         })?;
 
-        let target = self.entry_path(&server.name);
+        let target = self.entry_path(&scope, &server.name);
         write_atomic(&target, &bytes)
     }
 
-    fn entry_path(&self, server_name: &str) -> PathBuf {
-        let digest = sha256_hex(server_name.as_bytes());
+    fn entry_path(&self, scope: &str, server_name: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(scope.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(server_name.as_bytes());
+        let digest = hex::encode(hasher.finalize());
         self.cache_dir.join(format!("{digest}.json"))
+    }
+}
+
+/// Derives a deterministic cache scope key (`global`, `workspace`, `workspace:<id>`, or `extra`)
+/// from a discovered server's `source` label.
+pub fn cache_scope_for_source(source: &str) -> String {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed == "global" || trimmed.starts_with("global:") {
+        "global".to_string()
+    } else if trimmed == "extra" || trimmed.starts_with("extra:") {
+        "extra".to_string()
+    } else if trimmed == "workspace" || trimmed.starts_with("workspace:plugin:") {
+        "workspace".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_cache_scope(scope: &str) -> String {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+        "global".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -110,8 +214,15 @@ pub fn current_unix_sec() -> u64 {
         .unwrap_or(0)
 }
 
-fn config_fingerprint(server: &McpServerConfig) -> String {
-    let payload = serde_json::to_vec(&(&server.name, &server.transport)).unwrap_or_default();
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn config_fingerprint(scope: &str, server: &McpServerConfig) -> String {
+    let payload = serde_json::to_vec(&(scope, &server.name, &server.transport)).unwrap_or_default();
     sha256_hex(&payload)
 }
 

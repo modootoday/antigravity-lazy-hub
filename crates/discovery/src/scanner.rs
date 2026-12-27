@@ -1,4 +1,4 @@
-use crate::cache::{current_unix_sec, CacheLookup, SchemaCache};
+use crate::cache::{cache_scope_for_source, current_unix_ms, CacheLookup, SchemaCache};
 use crate::capabilities::{is_plugin_manifest_disabled, read_disabled_plugins_from_config};
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
@@ -133,8 +133,12 @@ impl AntigravityDiscovery {
         if let Some(ref cache_dir) = self.options.cache_dir {
             let cache =
                 SchemaCache::new(cache_dir.clone(), self.options.config.schema_cache_ttl_sec);
-            let now = self.options.now_unix_sec.unwrap_or_else(current_unix_sec);
-            bundle.mcp_tools = load_cached_mcp_tools(&cache, &bundle.servers, now);
+            let now_ms = self
+                .options
+                .now_unix_sec
+                .map(|s| s.saturating_mul(1_000))
+                .unwrap_or_else(current_unix_ms);
+            bundle.mcp_tools = load_cached_mcp_tools(&cache, &bundle.servers, now_ms);
         }
 
         Ok(bundle)
@@ -537,11 +541,12 @@ fn resolve_declared_path(base_dir: &Path, declared: &str) -> PathBuf {
 fn load_cached_mcp_tools(
     cache: &SchemaCache,
     servers: &[McpServerConfig],
-    now_unix_sec: u64,
+    now_unix_ms: u64,
 ) -> Vec<McpToolDescriptor> {
     let mut tools = Vec::new();
     for server in servers {
-        match cache.lookup(server, now_unix_sec) {
+        let scope = cache_scope_for_source(&server.source);
+        match cache.lookup_scoped(server, &scope, now_unix_ms) {
             CacheLookup::Hit(cached) | CacheLookup::Stale(cached) => {
                 tools.extend(cached);
             }

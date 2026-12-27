@@ -13,6 +13,35 @@ pub const OFFICIAL_MARKETPLACES: &[&str] = &[
     "antigravity-plugins-partners",
 ];
 
+/// Shallow root workspace markers grounded in installed Antigravity plugins and repository layout.
+const WORKSPACE_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "next.config.js",
+    "next.config.mjs",
+    "next.config.ts",
+    "tsconfig.json",
+    "wrangler.toml",
+    "wrangler.json",
+    "wrangler.jsonc",
+    "firebase.json",
+    "apphosting.yaml",
+    ".firebaserc",
+    "firestore.rules",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "AndroidManifest.xml",
+    ".stitch",
+    "DESIGN.md",
+    "app.yaml",
+    "cloudbuild.yaml",
+    ".gcloudignore",
+    ".arks",
+    ".spec",
+];
+
 /// External metadata retrieved for an installed Antigravity plugin (e.g. from `agy plugin list --json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginExternalMeta {
@@ -125,7 +154,7 @@ pub fn scan_plugin_capabilities(
             continue;
         }
 
-        let plugin_json = read_optional_json_object(&plugin_dir.join("plugin.json"));
+        let plugin_json = read_plugin_manifest(&plugin_dir);
         let marketplace = external_meta
             .get(plugin_name)
             .and_then(|m| m.marketplace.clone())
@@ -156,12 +185,18 @@ pub fn scan_plugin_capabilities(
 
         let skill_count = count_plugin_skills(&plugin_dir.join("skills"));
 
+        let mut auth_provider_set = BTreeSet::new();
+        for rel in ["auth.json", "remote_auth.json"] {
+            collect_provider_keys(&plugin_dir.join(rel), &mut auth_provider_set);
+        }
+
         let mut mcp_server_count = 0usize;
         let mut oauth_managed_servers = Vec::new();
         let mcp_path = plugin_dir.join("mcp_config.json");
         if mcp_path.is_file() {
             match fs::read_to_string(&mcp_path) {
                 Ok(raw) => {
+                    collect_mcp_auth_provider_types_from_str(&raw, &mut auth_provider_set);
                     let source = format!("global:plugin:{plugin_name}");
                     match parse_mcp_config_detailed(&raw, &source, Some(&plugin_dir)) {
                         Ok(parsed) => {
@@ -191,6 +226,16 @@ pub fn scan_plugin_capabilities(
             }
         }
 
+        collect_mcp_auth_provider_types(
+            &plugin_dir
+                .join("com.google.antigravity")
+                .join("mcp_config.json"),
+            &mut auth_provider_set,
+        );
+
+        let auth_providers: Vec<String> = auth_provider_set.into_iter().collect();
+        let has_auth_providers = !auth_providers.is_empty();
+
         summaries.push(PluginCapabilitySummary {
             plugin_name: plugin_name.to_string(),
             marketplace,
@@ -200,8 +245,8 @@ pub fn scan_plugin_capabilities(
             has_sidecars,
             has_themes,
             oauth_managed_servers,
-            has_auth_providers: false,
-            auth_providers: Vec::new(),
+            has_auth_providers,
+            auth_providers,
             skill_count,
             mcp_server_count,
         });
@@ -239,6 +284,53 @@ pub fn discover_direct_skill_dirs(config_root: &Path) -> Vec<String> {
     dirs
 }
 
+/// Returns sorted plain directory names directly under `<config_root>/skills/` that are
+/// symlinks or Windows NTFS reparse points/junctions, including dangling links.
+pub fn discover_direct_skill_links(config_root: &Path) -> Vec<String> {
+    let skills_dir = config_root.join("skills");
+    let Ok(entries) = fs::read_dir(&skills_dir) else {
+        return Vec::new();
+    };
+
+    let mut links = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_plain_dir_name(&name) {
+            continue;
+        }
+        links.push(name);
+    }
+    links.sort();
+    links
+}
+
+/// Performs a shallow root inspection of `workspace` (no recursive crawl) and returns sorted,
+/// deduplicated workspace marker names.
+pub fn detect_workspace_markers(workspace: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(workspace) else {
+        return Vec::new();
+    };
+
+    let mut markers = BTreeSet::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if WORKSPACE_MARKERS.contains(&name.as_str()) {
+            markers.insert(name);
+        }
+    }
+    markers.into_iter().collect()
+}
+
 /// Reads `<scope_dir>/config.json` and returns plugin names explicitly disabled via
 /// `plugins.<name>.enabled == false`. Returns an empty set on missing file, read error, or
 /// malformed JSON (emitting a warning to `stderr` on read/parse errors).
@@ -274,14 +366,97 @@ pub fn read_disabled_plugins_from_config(scope_dir: &Path) -> BTreeSet<String> {
     disabled
 }
 
-/// Reads `<plugin_dir>/plugin.json` and returns `true` when the manifest explicitly marks
-/// the plugin as disabled (`"disabled": true` or `"enabled": false`).
+/// Reads `<plugin_dir>/plugin.json` (falling back to `.antigravity-plugin/plugin.json`) and
+/// returns `true` when the manifest explicitly marks the plugin as disabled
+/// (`"disabled": true` or `"enabled": false`).
 pub(crate) fn is_plugin_manifest_disabled(plugin_dir: &Path) -> bool {
-    let Some(obj) = read_optional_json_object(&plugin_dir.join("plugin.json")) else {
+    let Some(obj) = read_plugin_manifest(plugin_dir) else {
         return false;
     };
     obj.get("disabled").and_then(Value::as_bool) == Some(true)
         || obj.get("enabled").and_then(Value::as_bool) == Some(false)
+}
+
+fn read_plugin_manifest(plugin_dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    let primary = plugin_dir.join("plugin.json");
+    if primary.is_file() {
+        return read_optional_json_object(&primary);
+    }
+    let fallback = plugin_dir.join(".antigravity-plugin").join("plugin.json");
+    if fallback.is_file() {
+        return read_optional_json_object(&fallback);
+    }
+    None
+}
+
+/// Extracts only provider key names from `$.providers` without reading or storing secret values.
+fn collect_provider_keys(path: &Path, out: &mut BTreeSet<String>) {
+    let Some(root) = read_optional_json_object(path) else {
+        return;
+    };
+    let Some(providers) = root.get("providers").and_then(Value::as_object) else {
+        return;
+    };
+    for name in providers.keys() {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            out.insert(trimmed.to_string());
+        }
+    }
+}
+
+fn collect_mcp_auth_provider_types(path: &Path, out: &mut BTreeSet<String>) {
+    let Some(root) = read_optional_json_object(path) else {
+        return;
+    };
+    extract_mcp_auth_provider_types(&root, out);
+}
+
+fn collect_mcp_auth_provider_types_from_str(raw: &str, out: &mut BTreeSet<String>) {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    extract_mcp_auth_provider_types(&root, out);
+}
+
+/// Extracts only `mcpServers.<name>.authProviderType` strings without storing headers or env vars.
+fn extract_mcp_auth_provider_types(
+    root: &serde_json::Map<String, Value>,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+        return;
+    };
+    for server_val in servers.values() {
+        let Some(server) = server_val.as_object() else {
+            continue;
+        };
+        if server.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(provider_type) = server
+            .get("authProviderType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(provider_type.to_string());
+        }
+    }
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn read_optional_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
