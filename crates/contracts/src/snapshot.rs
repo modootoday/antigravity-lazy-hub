@@ -208,6 +208,25 @@ pub struct PluginSkillVaultTarget {
     pub skill_dir: Option<String>,
 }
 
+/// Target for surgical demotion of an enabled plugin's `rules/*.md` file to
+/// Antigravity's native `trigger: model_decision` progressive disclosure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRuleDemoteTarget {
+    pub plugin_name: String,
+    pub rel_path: String,
+}
+
+/// Target for reversible proxying of verified-indexable MCP servers inside an enabled
+/// protected plugin's `mcp_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginMcpProxyTarget {
+    pub plugin_name: String,
+    pub mcp_config_rel_path: String,
+    pub server_names: Vec<String>,
+}
+
 /// Zero-mutation preview report returned by `AdapterProjectionPort::dry_run_sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +239,10 @@ pub struct SyncDryRunReport {
     pub would_vault_skills: Vec<String>,
     #[serde(default)]
     pub would_vault_plugin_skills: Vec<String>,
+    #[serde(default)]
+    pub would_demote_plugin_rules: Vec<String>,
+    #[serde(default)]
+    pub would_proxy_plugin_mcp_servers: Vec<String>,
     #[serde(default)]
     pub would_vault_links: Vec<VaultLinkEntry>,
     pub estimated_tokens_before: u64,
@@ -382,6 +405,10 @@ pub struct ProjectionPlan {
     pub vault_skill_dirs: Vec<String>,
     #[serde(default)]
     pub vault_plugin_skill_targets: Vec<PluginSkillVaultTarget>,
+    #[serde(default)]
+    pub demote_plugin_rule_targets: Vec<PluginRuleDemoteTarget>,
+    #[serde(default)]
+    pub proxy_plugin_mcp_targets: Vec<PluginMcpProxyTarget>,
     #[serde(default)]
     pub vault_link_dirs: Vec<String>,
 }

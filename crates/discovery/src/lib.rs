@@ -16,10 +16,11 @@ pub use cache::{
 };
 pub use capabilities::{
     detect_workspace_markers, discover_direct_skill_dirs, discover_direct_skill_links,
+    discover_plugin_mcp_proxy_targets, discover_plugin_rule_demote_targets,
     discover_plugin_skill_vault_targets, is_official_marketplace, is_plugin_manifest_disabled,
-    load_agy_plugin_metadata, measure_plugin_rules_bytes, parse_agy_plugin_list_json,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, PluginExternalMeta,
-    OFFICIAL_MARKETPLACES,
+    load_agy_plugin_metadata, measure_plugin_rules_bytes, measure_rule_file_effective_bytes,
+    parse_agy_plugin_list_json, read_disabled_plugins_from_config, scan_plugin_capabilities,
+    PluginExternalMeta, OFFICIAL_MARKETPLACES,
 };
 pub use frontmatter::{parse_skill_markdown, SkillFrontmatter};
 pub use health::{ServerHealthStore, SERVER_HEALTH_FILENAME};

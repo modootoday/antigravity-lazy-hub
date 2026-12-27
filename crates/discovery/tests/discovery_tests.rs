@@ -4,12 +4,14 @@ use agy_lazy_contracts::{
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, current_unix_sec, detect_workspace_markers,
-    discover_direct_skill_dirs, discover_direct_skill_links, estimate_tokens,
-    is_official_marketplace, is_self_server, merge_inventory, parse_agy_plugin_list_json,
-    parse_mcp_config, parse_mcp_config_detailed, parse_plugins_manifest, parse_skill_markdown,
-    parse_skills_manifest, read_disabled_plugins_from_config, scan_plugin_capabilities,
-    AntigravityDiscovery, CacheLookup, DiscoveryOptions, PluginExternalMeta, SchemaCache,
-    CACHE_SCHEMA_VERSION, MAX_CACHE_TTL_MS, OFFICIAL_MARKETPLACES,
+    discover_direct_skill_dirs, discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
+    discover_plugin_rule_demote_targets, estimate_tokens, is_official_marketplace, is_self_server,
+    measure_plugin_rules_bytes, measure_rule_file_effective_bytes, merge_inventory,
+    parse_agy_plugin_list_json, parse_mcp_config, parse_mcp_config_detailed,
+    parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
+    read_disabled_plugins_from_config, scan_plugin_capabilities, AntigravityDiscovery, CacheLookup,
+    DiscoveryOptions, PluginExternalMeta, SchemaCache, CACHE_SCHEMA_VERSION, MAX_CACHE_TTL_MS,
+    OFFICIAL_MARKETPLACES,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1685,4 +1687,88 @@ async fn flat_root_plugin_skill_discovered_before_vaulting() {
         names.contains(&"sub-skill"),
         "missing child skill: {names:?}"
     );
+}
+
+#[test]
+fn rc10_conditional_rules_and_verified_subplugin_mcp_targets() {
+    use std::collections::BTreeSet;
+    let dir = TempDir::new().unwrap();
+    let global = dir.path().join("global");
+
+    // 1. Plugin `gcd`: always_on rule + cached non-auth.json MCP server (`dev-docs`)
+    fs::create_dir_all(global.join("plugins/gcd/rules")).unwrap();
+    let big_body = "Always follow Google Cloud guidelines.\n".repeat(40);
+    fs::write(
+        global.join("plugins/gcd/rules/auth.md"),
+        format!("---\ntrigger: always_on\ndescription: GCP rules\n---\n\n{big_body}"),
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/gcd/rules/cond.md"),
+        format!("---\ntrigger: model_decision\ndescription: Short cond\n---\n\n{big_body}"),
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/gcd/mcp_config.json"),
+        r#"{"mcpServers":{"dev-docs":{"serverUrl":"https://example.com/mcp"},"oauth-unindexed":{"serverUrl":"https://oauth.example.com/mcp"},"keep-me":{"command":"keep"}}}"#,
+    )
+    .unwrap();
+
+    // 2. Plugin `stitch`: has auth.json -> excluded from MCP proxy.
+    fs::create_dir_all(global.join("plugins/stitch/rules")).unwrap();
+    fs::write(global.join("plugins/stitch/auth.json"), "{}").unwrap();
+    fs::write(
+        global.join("plugins/stitch/mcp_config.json"),
+        r#"{"mcpServers":{"stitch-srv":{"command":"stitch"}}}"#,
+    )
+    .unwrap();
+
+    // Effective bytes: conditional rule counts 1-line pointer, always_on counts full body.
+    let cond_raw = fs::read_to_string(global.join("plugins/gcd/rules/cond.md")).unwrap();
+    let (is_cond, cond_bytes) =
+        measure_rule_file_effective_bytes(&global.join("plugins/gcd/rules/cond.md"), &cond_raw);
+    assert!(is_cond);
+    assert!(cond_bytes < 200);
+    let auth_raw = fs::read_to_string(global.join("plugins/gcd/rules/auth.md")).unwrap();
+    let (is_auth_cond, auth_bytes) =
+        measure_rule_file_effective_bytes(&global.join("plugins/gcd/rules/auth.md"), &auth_raw);
+    assert!(!is_auth_cond);
+    assert_eq!(auth_bytes, auth_raw.len() as u64);
+
+    let rules_summary = measure_plugin_rules_bytes(&global, &["gcd".to_string()]);
+    assert_eq!(rules_summary[0].1, 2);
+    assert_eq!(rules_summary[0].2, auth_bytes + cond_bytes);
+
+    // Demote targets skip already `model_decision` (`cond.md`), `agy-lazy`, and excluded plugins.
+    let demote = discover_plugin_rule_demote_targets(
+        &global,
+        &["gcd".to_string(), "agy-lazy".to_string()],
+        &[],
+    );
+    assert_eq!(demote.len(), 1);
+    assert_eq!(demote[0].rel_path, "plugins/gcd/rules/auth.md");
+
+    // Proxy targets enforce Verified-Indexable Gate + keep_servers + auth.json exclusion.
+    let cached: BTreeSet<String> = ["dev-docs", "stitch-srv", "keep-me"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let keep: BTreeSet<String> = ["keep-me"].into_iter().map(str::to_string).collect();
+    let auth_plugins: BTreeSet<String> = ["stitch"].into_iter().map(str::to_string).collect();
+    let proxy = discover_plugin_mcp_proxy_targets(
+        &global,
+        &[
+            "gcd".to_string(),
+            "stitch".to_string(),
+            "agy-lazy".to_string(),
+        ],
+        &[],
+        &cached,
+        &keep,
+        &auth_plugins,
+        &[],
+    );
+    assert_eq!(proxy.len(), 1);
+    assert_eq!(proxy[0].plugin_name, "gcd");
+    assert_eq!(proxy[0].server_names, vec!["dev-docs".to_string()]);
 }

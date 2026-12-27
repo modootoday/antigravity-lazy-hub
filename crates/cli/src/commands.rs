@@ -14,8 +14,10 @@ use agy_lazy_contracts::{
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, detect_workspace_markers, discover_direct_skill_dirs,
-    discover_direct_skill_links, discover_plugin_skill_vault_targets, is_plugin_manifest_disabled,
-    load_agy_plugin_metadata, measure_plugin_rules_bytes, parse_mcp_config_detailed,
+    discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
+    discover_plugin_rule_demote_targets, discover_plugin_skill_vault_targets,
+    is_plugin_manifest_disabled, load_agy_plugin_metadata, measure_plugin_rules_bytes,
+    measure_rule_file_effective_bytes, parse_mcp_config_detailed,
     read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
     ServerHealthStore,
 };
@@ -238,19 +240,18 @@ fn build_projection_plan(
     let prev_disabled: BTreeSet<&str> = prev_inventory
         .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let active_candidates: Vec<String> = plugin_capabilities
+        .iter()
+        .map(|c| c.plugin_name.clone())
+        .filter(|name| {
+            !name.eq_ignore_ascii_case("agy-lazy")
+                && !(pre_disabled.contains(name.as_str()) && !prev_disabled.contains(name.as_str()))
+        })
+        .collect();
     let vault_plugin_skill_targets = if app.config.adapter.protection.vault_plugin_skills {
-        let candidates: Vec<String> = plugin_capabilities
-            .iter()
-            .map(|c| c.plugin_name.clone())
-            .filter(|name| {
-                name != "agy-lazy"
-                    && !(pre_disabled.contains(name.as_str())
-                        && !prev_disabled.contains(name.as_str()))
-            })
-            .collect();
         discover_plugin_skill_vault_targets(
             config_root,
-            &candidates,
+            &active_candidates,
             &app.config.adapter.protection.vault_plugin_skills_exclude,
         )
     } else {
@@ -274,6 +275,65 @@ fn build_projection_plan(
 
     let disable_plugins =
         collect_disabled_plugins(config_root, &app.servers, &pinned_items, prev_inventory);
+
+    // RC10: Discover always_on plugin rules for reversible `trigger: model_decision` demotion
+    // and verified-indexable sub-plugin MCP servers for reversible proxying.
+    let demote_plugin_rule_targets = if app.config.adapter.protection.demote_plugin_rules {
+        discover_plugin_rule_demote_targets(
+            config_root,
+            &active_candidates,
+            &app.config.adapter.protection.demote_plugin_rules_exclude,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let verified_cached_servers: BTreeSet<String> = app
+        .catalog_items
+        .iter()
+        .filter(|item| item.kind == CatalogItemKind::McpTool)
+        .filter_map(|item| item.server_name.clone())
+        .collect();
+    let mut keep_servers: BTreeSet<String> = pinned_servers
+        .iter()
+        .map(|s| s.name.clone())
+        .chain(
+            app.config
+                .adapter
+                .protection
+                .protected_servers
+                .iter()
+                .cloned(),
+        )
+        .collect();
+    keep_servers.insert("agy-lazy".to_string());
+    // Only exclude plugins carrying an explicit `auth.json` bundle (e.g. `stitch`);
+    // ADC/public HTTP servers proven indexable via live `tools/list` (`>= 1` cached tool)
+    // can safely proxy through `agy-lazy_hub`.
+    let plugins_with_auth: BTreeSet<String> = active_candidates
+        .iter()
+        .filter(|name| {
+            let pdir = config_root.join("plugins").join(name);
+            pdir.join("auth.json").is_file() || pdir.join(".antigravity-plugin/auth.json").is_file()
+        })
+        .cloned()
+        .collect();
+    let prev_inv_servers = prev_inventory
+        .map(|inv| inv.servers.as_slice())
+        .unwrap_or(&[]);
+    let proxy_plugin_mcp_targets = if app.config.adapter.protection.proxy_plugin_mcp_servers {
+        discover_plugin_mcp_proxy_targets(
+            config_root,
+            &active_candidates,
+            &app.config.adapter.protection.proxy_plugin_mcp_exclude,
+            &verified_cached_servers,
+            &keep_servers,
+            &plugins_with_auth,
+            prev_inv_servers,
+        )
+    } else {
+        Vec::new()
+    };
 
     let baseline_static_tokens = prev_inventory
         .map(|inv| inv.baseline_static_tokens)
@@ -327,6 +387,8 @@ fn build_projection_plan(
         whitelisted_servers: Vec::new(),
         vault_skill_dirs,
         vault_plugin_skill_targets,
+        demote_plugin_rule_targets,
+        proxy_plugin_mcp_targets,
         vault_link_dirs,
     })
 }
@@ -757,15 +819,68 @@ pub fn run_audit(
         .collect();
 
     let active_rules = measure_plugin_rules_bytes(&config_root, &enabled_plugins);
-    let before_rules = measure_plugin_rules_bytes(&config_root, &before_plugins);
+    let mut before_rules_by_plugin: std::collections::BTreeMap<String, (usize, u64)> =
+        measure_plugin_rules_bytes(&config_root, &before_plugins)
+            .into_iter()
+            .map(|(p, c, b)| (p, (c, b)))
+            .collect();
+
+    // When snapshot backups exist for demoted plugin rules, measure `before_rules_tokens`
+    // from those original pre-demotion backups so audit reflects real savings accurately.
+    let snap_dir = adapter.snapshot_dir();
+    let snap_path = snap_dir.join("snapshot.json");
+    if let Ok(snap_bytes) = fs::read(&snap_path) {
+        if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&snap_bytes) {
+            let mut backup_rules_by_plugin: std::collections::BTreeMap<String, (usize, u64)> =
+                std::collections::BTreeMap::new();
+            for entry in &manifest.entries {
+                if !entry.original_exists {
+                    continue;
+                }
+                let norm = entry.relative_path.replace('\\', "/");
+                let Some(rest) = norm.strip_prefix("plugins/") else {
+                    continue;
+                };
+                let mut parts = rest.splitn(3, '/');
+                let Some(pname) = parts.next() else {
+                    continue;
+                };
+                if parts.next() != Some("rules") || !norm.to_ascii_lowercase().ends_with(".md") {
+                    continue;
+                }
+                if !before_plugins.iter().any(|p| p == pname) {
+                    continue;
+                }
+                let Some(ref backup_name) = entry.backup_file else {
+                    continue;
+                };
+                let backup_path = snap_dir.join(backup_name);
+                if let Ok(raw) = fs::read_to_string(&backup_path) {
+                    let (_, eff_bytes) =
+                        measure_rule_file_effective_bytes(&config_root.join(&norm), &raw);
+                    let slot = backup_rules_by_plugin
+                        .entry(pname.to_string())
+                        .or_insert((0, 0));
+                    slot.0 += 1;
+                    slot.1 = slot.1.saturating_add(eff_bytes);
+                }
+            }
+            for (pname, (_cnt, backed_up_bytes)) in backup_rules_by_plugin {
+                let slot = before_rules_by_plugin.entry(pname).or_insert((0, 0));
+                if backed_up_bytes > slot.1 {
+                    slot.1 = backed_up_bytes;
+                }
+            }
+        }
+    }
 
     let after_rules_tokens: u64 = active_rules
         .iter()
         .map(|(_, _, b)| PromptAuditCalculator::estimate_bytes_tokens(*b))
         .fold(0u64, u64::saturating_add);
-    let before_rules_tokens: u64 = before_rules
-        .iter()
-        .map(|(_, _, b)| PromptAuditCalculator::estimate_bytes_tokens(*b))
+    let before_rules_tokens: u64 = before_rules_by_plugin
+        .values()
+        .map(|(_, b)| PromptAuditCalculator::estimate_bytes_tokens(*b))
         .fold(0u64, u64::saturating_add);
 
     let mut hogs = Vec::new();
@@ -780,7 +895,8 @@ pub fn run_audit(
                 pname.clone(),
                 *file_count,
                 tok,
-                "active plugin rules/ injected verbatim every turn".to_string(),
+                "active plugin rules/ (effective always_on + model_decision index bytes)"
+                    .to_string(),
             ));
         }
     }

@@ -4,8 +4,8 @@ use crate::integrity::{
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::projection::{
-    merge_disabled_mcp_servers, reconcile_global_config_baseline, render_projected_file,
-    validate_disable_plugins,
+    merge_disabled_mcp_servers, reconcile_global_config_baseline, render_demoted_rule_markdown,
+    render_projected_file, render_proxied_plugin_mcp_config, validate_disable_plugins,
 };
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
@@ -697,6 +697,143 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
+        // RC10: Surgical plugin rule demotion (`trigger: model_decision`) and verified-indexable
+        // sub-plugin MCP proxying, both backed up verbatim in `snapshot.json` `entries[]`.
+        let disabled_plugin_set: BTreeSet<&str> = protection
+            .disable_plugins
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut next_backup_idx = self.target_files.len();
+
+        if plan.protection.demote_plugin_rules {
+            for target in &plan.demote_plugin_rule_targets {
+                if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
+                    || disabled_plugin_set.contains(target.plugin_name.as_str())
+                {
+                    continue;
+                }
+                let rel_path = target.rel_path.replace('\\', "/");
+                let key = path_map_key(&rel_path);
+                if covered_keys.contains(&key) {
+                    continue;
+                }
+                verify_no_symlink_ancestors(&self.config_root, &rel_path)?;
+                let target_path = resolve_contained_path(&self.config_root, &rel_path)?;
+                let preserved = active_resync
+                    .as_ref()
+                    .and_then(|resync| resync.entries_by_key.get(&key));
+                let baseline_ref = active_resync
+                    .as_ref()
+                    .and_then(|resync| resync.baseline_bytes.get(&key))
+                    .map(Vec::as_slice);
+                let source_bytes = if let Some(b) = baseline_ref {
+                    b.to_vec()
+                } else {
+                    match fs::read(&target_path) {
+                        Ok(b) => b,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(AgyLazyError::new(
+                                ErrorCode::AdapterIoError,
+                                format!(
+                                    "failed to read plugin rule '{}': {err}",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                    }
+                };
+                let projected_bytes =
+                    render_demoted_rule_markdown(&source_bytes, &target.plugin_name);
+                if projected_bytes == source_bytes && preserved.is_none() {
+                    continue;
+                }
+                covered_keys.insert(key.clone());
+                projections.push((target_path, projected_bytes));
+                if let Some(p) = preserved {
+                    entries.push(p.clone());
+                } else {
+                    let digest = sha256_hex(&source_bytes);
+                    let backup_file =
+                        make_backup_filename(&checkpoint_id, next_backup_idx, &rel_path);
+                    next_backup_idx += 1;
+                    let backup_path = resolve_contained_path(&self.snapshot_dir, &backup_file)?;
+                    pending_backups.push((backup_path, source_bytes));
+                    entries.push(SnapshotEntry {
+                        relative_path: rel_path,
+                        original_exists: true,
+                        sha256: Some(digest),
+                        backup_file: Some(backup_file),
+                        backed_up_at: now,
+                    });
+                }
+            }
+        }
+
+        if plan.protection.proxy_plugin_mcp_servers {
+            for target in &plan.proxy_plugin_mcp_targets {
+                if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
+                    || disabled_plugin_set.contains(target.plugin_name.as_str())
+                    || target.server_names.is_empty()
+                {
+                    continue;
+                }
+                let rel_path = target.mcp_config_rel_path.replace('\\', "/");
+                let key = path_map_key(&rel_path);
+                if covered_keys.contains(&key) {
+                    continue;
+                }
+                verify_no_symlink_ancestors(&self.config_root, &rel_path)?;
+                let target_path = resolve_contained_path(&self.config_root, &rel_path)?;
+                let preserved = active_resync
+                    .as_ref()
+                    .and_then(|resync| resync.entries_by_key.get(&key));
+                let baseline_ref = active_resync
+                    .as_ref()
+                    .and_then(|resync| resync.baseline_bytes.get(&key))
+                    .map(Vec::as_slice);
+                let source_bytes = if let Some(b) = baseline_ref {
+                    b.to_vec()
+                } else {
+                    match fs::read(&target_path) {
+                        Ok(b) => b,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(AgyLazyError::new(
+                                ErrorCode::AdapterIoError,
+                                format!(
+                                    "failed to read plugin mcp_config '{}': {err}",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                    }
+                };
+                let projected_bytes =
+                    render_proxied_plugin_mcp_config(&source_bytes, &target.server_names)?;
+                covered_keys.insert(key.clone());
+                projections.push((target_path, projected_bytes));
+                if let Some(p) = preserved {
+                    entries.push(p.clone());
+                } else {
+                    let digest = sha256_hex(&source_bytes);
+                    let backup_file =
+                        make_backup_filename(&checkpoint_id, next_backup_idx, &rel_path);
+                    next_backup_idx += 1;
+                    let backup_path = resolve_contained_path(&self.snapshot_dir, &backup_file)?;
+                    pending_backups.push((backup_path, source_bytes));
+                    entries.push(SnapshotEntry {
+                        relative_path: rel_path,
+                        original_exists: true,
+                        sha256: Some(digest),
+                        backup_file: Some(backup_file),
+                        backed_up_at: now,
+                    });
+                }
+            }
+        }
+
         if let Some(ref resync) = active_resync {
             for entry in &resync.manifest.entries {
                 let key = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
@@ -949,6 +1086,42 @@ impl AdapterProjectionPort for AntigravityAdapter {
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(after).unwrap_or(i64::MAX));
 
+        let disabled_set: BTreeSet<&str> = protection
+            .disable_plugins
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut would_demote_plugin_rules: Vec<String> = if plan.protection.demote_plugin_rules {
+            plan.demote_plugin_rule_targets
+                .iter()
+                .filter(|t| {
+                    !t.plugin_name.eq_ignore_ascii_case("agy-lazy")
+                        && !disabled_set.contains(t.plugin_name.as_str())
+                })
+                .map(|t| t.rel_path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        would_demote_plugin_rules.sort();
+        would_demote_plugin_rules.dedup();
+
+        let mut would_proxy_plugin_mcp_servers: Vec<String> =
+            if plan.protection.proxy_plugin_mcp_servers {
+                plan.proxy_plugin_mcp_targets
+                    .iter()
+                    .filter(|t| {
+                        !t.plugin_name.eq_ignore_ascii_case("agy-lazy")
+                            && !disabled_set.contains(t.plugin_name.as_str())
+                    })
+                    .flat_map(|t| t.server_names.iter().cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        would_proxy_plugin_mcp_servers.sort();
+        would_proxy_plugin_mcp_servers.dedup();
+
         Ok(SyncDryRunReport {
             scope: plan.scope,
             would_disable_plugins: protection.disable_plugins,
@@ -957,6 +1130,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
             whitelisted_servers: protection.whitelisted_servers,
             would_vault_skills,
             would_vault_plugin_skills,
+            would_demote_plugin_rules,
+            would_proxy_plugin_mcp_servers,
             would_vault_links,
             estimated_tokens_before: before,
             estimated_tokens_after: after,
@@ -1098,6 +1273,8 @@ mod tests {
             whitelisted_servers: Vec::new(),
             vault_skill_dirs: Vec::new(),
             vault_plugin_skill_targets: Vec::new(),
+            demote_plugin_rule_targets: Vec::new(),
+            proxy_plugin_mcp_targets: Vec::new(),
             vault_link_dirs: Vec::new(),
         }
     }
@@ -1728,6 +1905,10 @@ mod tests {
             vault_links: true,
             vault_plugin_skills: true,
             vault_plugin_skills_exclude: vec![],
+            demote_plugin_rules: true,
+            demote_plugin_rules_exclude: vec![],
+            proxy_plugin_mcp_servers: true,
+            proxy_plugin_mcp_exclude: vec![],
             protected_plugins: vec!["explicit-plugin".to_string()],
             protected_servers: vec!["allowlisted-srv".to_string()],
         };
@@ -2363,6 +2544,10 @@ mod tests {
                 vault_links: true,
                 vault_plugin_skills: true,
                 vault_plugin_skills_exclude: vec![],
+                demote_plugin_rules: true,
+                demote_plugin_rules_exclude: vec![],
+                proxy_plugin_mcp_servers: true,
+                proxy_plugin_mcp_exclude: vec![],
                 protected_plugins: vec!["explicit-plugin".to_string()],
                 protected_servers: vec!["explicit-srv".to_string()],
             };
@@ -3465,5 +3650,115 @@ mod tests {
         let manifest = adapter.sync(&plan).unwrap();
         assert!(manifest.vault_entries.is_empty());
         assert!(sdir.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn demote_plugin_rules_and_proxy_plugin_mcp_round_trip_is_idempotent_and_restores_bit_for_bit()
+    {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/gcd/rules")).unwrap();
+        fs::create_dir_all(config_root.join("plugins/arks/rules")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let gcd_rule_orig =
+            b"---\ntrigger: always_on\ndescription: GCP auth rules\n---\n\n# GCP Rules\nAlways scope project.\n";
+        let arks_rule_orig = b"# Arks Governance\n\nUse arks first.\n";
+        let arks_mcp_orig =
+            br#"{"mcpServers":{"arks":{"command":"arks","args":["mcp"]},"oauth-only":{"serverUrl":"https://example.com/mcp"}}}"#;
+
+        fs::write(
+            config_root.join("plugins/gcd/rules/remote.md"),
+            gcd_rule_orig,
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("plugins/arks/rules/AGENTS.md"),
+            arks_rule_orig,
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("plugins/arks/mcp_config.json"),
+            arks_mcp_orig,
+        )
+        .unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection = AdapterProtectionConfig::default();
+        plan.demote_plugin_rule_targets = vec![
+            agy_lazy_contracts::PluginRuleDemoteTarget {
+                plugin_name: "gcd".to_string(),
+                rel_path: "plugins/gcd/rules/remote.md".to_string(),
+            },
+            agy_lazy_contracts::PluginRuleDemoteTarget {
+                plugin_name: "arks".to_string(),
+                rel_path: "plugins/arks/rules/AGENTS.md".to_string(),
+            },
+        ];
+        plan.proxy_plugin_mcp_targets = vec![agy_lazy_contracts::PluginMcpProxyTarget {
+            plugin_name: "arks".to_string(),
+            mcp_config_rel_path: "plugins/arks/mcp_config.json".to_string(),
+            server_names: vec!["arks".to_string()],
+        }];
+
+        let dry = adapter.dry_run_sync(&plan).unwrap();
+        assert_eq!(
+            dry.would_demote_plugin_rules,
+            vec![
+                "plugins/arks/rules/AGENTS.md",
+                "plugins/gcd/rules/remote.md"
+            ]
+        );
+        assert_eq!(dry.would_proxy_plugin_mcp_servers, vec!["arks"]);
+
+        // Sync 1 demotes rules & removes ONLY `arks` from plugins/arks/mcp_config.json.
+        adapter.sync(&plan).expect("sync1 ok");
+        let gcd_after =
+            fs::read_to_string(config_root.join("plugins/gcd/rules/remote.md")).unwrap();
+        assert!(gcd_after.contains("trigger: model_decision"));
+        assert!(gcd_after.contains("# GCP Rules"));
+        let arks_after =
+            fs::read_to_string(config_root.join("plugins/arks/rules/AGENTS.md")).unwrap();
+        assert!(arks_after.starts_with("---\ntrigger: model_decision\n"));
+        assert!(arks_after.contains("# Arks Governance"));
+        let arks_mcp_after: Value = serde_json::from_slice(
+            &fs::read(config_root.join("plugins/arks/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(arks_mcp_after["mcpServers"].get("arks").is_none());
+        assert!(arks_mcp_after["mcpServers"].get("oauth-only").is_some());
+
+        // Sync 2 is 100% idempotent (no double-prepended frontmatter!).
+        adapter.sync(&plan).expect("sync2 ok");
+        let arks_after2 =
+            fs::read_to_string(config_root.join("plugins/arks/rules/AGENTS.md")).unwrap();
+        assert_eq!(arks_after2, arks_after);
+        assert_eq!(arks_after2.matches("trigger: model_decision").count(), 1);
+        adapter.verify_snapshot_integrity().expect("integrity ok");
+
+        // Restore restores every single file bit-for-bit!
+        adapter.restore().expect("restore ok");
+        assert_eq!(
+            fs::read(config_root.join("plugins/gcd/rules/remote.md")).unwrap(),
+            gcd_rule_orig
+        );
+        assert_eq!(
+            fs::read(config_root.join("plugins/arks/rules/AGENTS.md")).unwrap(),
+            arks_rule_orig
+        );
+        assert_eq!(
+            fs::read(config_root.join("plugins/arks/mcp_config.json")).unwrap(),
+            arks_mcp_orig
+        );
     }
 }

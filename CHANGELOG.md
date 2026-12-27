@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.10] - 2026-12-27
+
+Tenth prerelease candidate implementing [[adr:agy-lazy/20261227074000]]: reversible surgical plugin rule demotion to Antigravity's native `trigger: model_decision` progressive disclosure and verified-indexable sub-plugin MCP proxying ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
+
+### Added
+- **Surgical Plugin Rule Demotion (`adapter.protection.demote_plugin_rules`, `demote_plugin_rules_exclude`):** reversibly converts non-junction, non-`"agy-lazy"`, enabled plugin `rules/*.md` files from `trigger: always_on` (or implicit frontmatter-less always-on) to `trigger: model_decision`, backing up every original file in `snapshot.json` `entries[]` with SHA-256 verification and rendering idempotently from preserved baseline bytes.
+- **Verified-Indexable Sub-Plugin MCP Proxying (`adapter.protection.proxy_plugin_mcp_servers`, `proxy_plugin_mcp_exclude`):** keeps protected plugins enabled while reversibly removing non-whitelisted, non-`"agy-lazy"`, non-junction, non-`auth.json` plugin MCP servers from `plugins/<P>/mcp_config.json` only when `>= 1` verified tool is cached in `SchemaCache`, serving them through `agy-lazy_hub` while keeping OAuth/unindexed servers native.
+- **Conditional Rule Audit Accounting:** upgraded `measure_plugin_rules_bytes` and `agy-lazy audit` to score `trigger: model_decision` rules at their real 1-line conditional pointer byte cost and compute `before_rules_tokens` from snapshot backups when present.
+- **Regression Coverage:** added `rc10_conditional_rules_and_verified_subplugin_mcp_targets`, `demote_plugin_rules_and_proxy_plugin_mcp_round_trip_is_idempotent_and_restores_bit_for_bit`, and `e2e_rc10_rule_demotion_subplugin_mcp_proxy_audit_and_restore`.
+
+### Changed
+- **Version SSOT:** bumped `Cargo.toml`, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `README.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.10`.
+
 ## [0.1.0-rc.9] - 2026-12-27
 
 Ninth prerelease candidate resolving Critical/High/Medium findings from a full multi-crate and live-runtime adversarial audit across snapshot/vault safety, prompt/KV-cache audit accuracy, router/OAuth/Lua sandboxing, `doctor` integrity verification, HMR zero-drop lifecycle handling, installers, and release preflight.

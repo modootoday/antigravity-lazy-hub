@@ -70,6 +70,10 @@ fn config_default_matches_draft_2020_12_schema() {
             vault_links: true,
             vault_plugin_skills: true,
             vault_plugin_skills_exclude: vec![],
+            demote_plugin_rules: true,
+            demote_plugin_rules_exclude: vec![],
+            proxy_plugin_mcp_servers: true,
+            proxy_plugin_mcp_exclude: vec![],
             protected_plugins: vec![],
             protected_servers: vec![],
         }
@@ -839,6 +843,8 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
         }],
         would_vault_skills: vec!["loose-skill".to_string()],
         would_vault_plugin_skills: vec!["cloudflare/wrangler".to_string()],
+        would_demote_plugin_rules: vec!["plugins/gcd/rules/auth.md".to_string()],
+        would_proxy_plugin_mcp_servers: vec!["arks".to_string()],
         would_vault_links: vec![VaultLinkEntry {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling".to_string(),

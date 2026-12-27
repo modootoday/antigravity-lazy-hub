@@ -180,6 +180,26 @@
               "uniqueItems": true,
               "default": []
             },
+            "demote_plugin_rules": {
+              "type": "boolean",
+              "default": true
+            },
+            "demote_plugin_rules_exclude": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true,
+              "default": []
+            },
+            "proxy_plugin_mcp_servers": {
+              "type": "boolean",
+              "default": true
+            },
+            "proxy_plugin_mcp_exclude": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true,
+              "default": []
+            },
             "protected_plugins": {
               "type": "array",
               "items": { "type": "string", "minLength": 1 },
