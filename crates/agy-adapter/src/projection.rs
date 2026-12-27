@@ -14,6 +14,7 @@ pub(crate) fn render_projected_file(
     existing_bytes: Option<&[u8]>,
     effective_keep_servers: &[McpServerConfig],
     effective_disable_plugins: &[String],
+    include_meta_server: bool,
 ) -> Result<Vec<u8>, AgyLazyError> {
     let normalized = relative_path.replace('\\', "/");
     let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
@@ -25,9 +26,14 @@ pub(crate) fn render_projected_file(
         .collect();
 
     let value = match file_name {
-        "mcp_config.json" => render_mcp_config(&plan.meta_server, effective_keep_servers),
+        "mcp_config.json" => render_mcp_config(
+            &plan.meta_server,
+            effective_keep_servers,
+            existing_bytes,
+            include_meta_server,
+        ),
         "skills.json" => render_skills_config(&pinned_only, &plan.inventory),
-        "plugins.json" => render_plugins_config(&pinned_only, effective_keep_servers),
+        "plugins.json" => render_plugins_config(&pinned_only, &plan.pinned_servers),
         "config.json" => merge_global_config(existing_bytes, effective_disable_plugins)?,
         _ => json!({
             "managedBy": plan.meta_server.name,
@@ -66,15 +72,34 @@ pub(crate) fn validate_disable_plugins(disable_plugins: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Renders official `mcp_config.json` containing every retained (pinned + whitelisted) server
-/// and the unified `meta_server`. `meta_server` is inserted last so its canonical config cannot
-/// be shadowed by another entry.
-fn render_mcp_config(meta_server: &McpServerConfig, keep_servers: &[McpServerConfig]) -> Value {
+/// Renders official `mcp_config.json` containing preserved pre-existing `disabled: true`
+/// entries, retained top-level (pinned + whitelisted) servers, and optionally the unified
+/// `meta_server`. `meta_server` is omitted on global scope when `plugins/agy-lazy/mcp_config.json`
+/// is already installed to avoid duplicate registration.
+fn render_mcp_config(
+    meta_server: &McpServerConfig,
+    keep_servers: &[McpServerConfig],
+    existing_bytes: Option<&[u8]>,
+    include_meta_server: bool,
+) -> Value {
     let mut servers = Map::new();
+    if let Some(bytes) = existing_bytes {
+        if let Ok(Value::Object(root_obj)) = serde_json::from_slice::<Value>(bytes) {
+            if let Some(Value::Object(existing_servers)) = root_obj.get("mcpServers") {
+                for (name, spec) in existing_servers {
+                    if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                        servers.insert(name.clone(), spec.clone());
+                    }
+                }
+            }
+        }
+    }
     for server in keep_servers {
         servers.insert(server.name.clone(), encode_mcp_server(server));
     }
-    servers.insert(meta_server.name.clone(), encode_mcp_server(meta_server));
+    if include_meta_server {
+        servers.insert(meta_server.name.clone(), encode_mcp_server(meta_server));
+    }
 
     let mut root = Map::new();
     root.insert("mcpServers".to_string(), Value::Object(servers));

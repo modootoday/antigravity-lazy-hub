@@ -12,8 +12,8 @@ pub mod scanner;
 pub use cache::{current_unix_sec, CacheLookup, SchemaCache};
 pub use capabilities::{
     discover_direct_skill_dirs, is_official_marketplace, load_agy_plugin_metadata,
-    parse_agy_plugin_list_json, scan_plugin_capabilities, PluginExternalMeta,
-    OFFICIAL_MARKETPLACES,
+    parse_agy_plugin_list_json, read_disabled_plugins_from_config, scan_plugin_capabilities,
+    PluginExternalMeta, OFFICIAL_MARKETPLACES,
 };
 pub use frontmatter::{parse_skill_markdown, SkillFrontmatter};
 pub use manifest::{

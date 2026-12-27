@@ -1,5 +1,5 @@
 use crate::cache::{current_unix_sec, CacheLookup, SchemaCache};
-use crate::capabilities::is_plugin_manifest_disabled;
+use crate::capabilities::{is_plugin_manifest_disabled, read_disabled_plugins_from_config};
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
     parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
@@ -193,6 +193,7 @@ impl AntigravityDiscovery {
         }
 
         // 3. Scope plugins/
+        let config_disabled = read_disabled_plugins_from_config(scope_dir);
         let mut plugin_roots: Vec<PathBuf> = Vec::new();
         let plugins_dir = scope_dir.join("plugins");
         if plugins_dir.is_dir() {
@@ -214,7 +215,7 @@ impl AntigravityDiscovery {
             if !plugins_filter.allows(plugin_name, None) {
                 continue;
             }
-            if is_plugin_manifest_disabled(&plugin_dir) {
+            if config_disabled.contains(plugin_name) || is_plugin_manifest_disabled(&plugin_dir) {
                 continue;
             }
             let plugin_source = format!("{scope_label}:plugin:{plugin_name}");

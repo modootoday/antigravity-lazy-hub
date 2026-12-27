@@ -110,8 +110,11 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         let src_plugin = extract_source_plugin(&server.source);
         let mut reasons = BTreeSet::new();
 
-        if plan.protection.whitelist_official_marketplace {
-            if let Some(plugin_name) = src_plugin {
+        if let Some(plugin_name) = src_plugin {
+            if let Some(plugin_r) = plugin_reasons.get(plugin_name) {
+                reasons.extend(plugin_r.iter().copied());
+            }
+            if plan.protection.whitelist_official_marketplace {
                 if let Some(cap) = cap_by_name.get(plugin_name) {
                     if is_official_marketplace(cap.marketplace.as_deref()) {
                         reasons.insert(ProtectionReason::OfficialMarketplace);

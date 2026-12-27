@@ -2,7 +2,7 @@ use crate::frontmatter::parse_err;
 use crate::manifest::parse_mcp_config_detailed;
 use agy_lazy_contracts::{AgyLazyError, PluginCapabilitySummary};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,6 +109,7 @@ pub fn scan_plugin_capabilities(
         return Ok(Vec::new());
     }
 
+    let config_disabled = read_disabled_plugins_from_config(config_root);
     let mut subdirs = sorted_child_dirs(&plugins_dir)?;
     subdirs.sort();
 
@@ -117,6 +118,12 @@ pub fn scan_plugin_capabilities(
         let Some(plugin_name) = plugin_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if config_disabled.contains(plugin_name)
+            || external_meta.get(plugin_name).and_then(|m| m.enabled) == Some(false)
+            || is_plugin_manifest_disabled(&plugin_dir)
+        {
+            continue;
+        }
 
         let plugin_json = read_optional_json_object(&plugin_dir.join("plugin.json"));
         let marketplace = external_meta
@@ -228,6 +235,41 @@ pub fn discover_direct_skill_dirs(config_root: &Path) -> Vec<String> {
     }
     dirs.sort();
     dirs
+}
+
+/// Reads `<scope_dir>/config.json` and returns plugin names explicitly disabled via
+/// `plugins.<name>.enabled == false`. Returns an empty set on missing file, read error, or
+/// malformed JSON (emitting a warning to `stderr` on read/parse errors).
+pub fn read_disabled_plugins_from_config(scope_dir: &Path) -> BTreeSet<String> {
+    let mut disabled = BTreeSet::new();
+    let config_path = scope_dir.join("config.json");
+    let Some(root) = read_optional_json_object(&config_path) else {
+        return disabled;
+    };
+    let Some(plugins_val) = root.get("plugins") else {
+        return disabled;
+    };
+    let Some(plugins) = plugins_val.as_object() else {
+        eprintln!(
+            "agy-lazy: warning: '{}' field 'plugins' must be a JSON object; ignoring",
+            config_path.display()
+        );
+        return disabled;
+    };
+    for (name, val) in plugins {
+        if val
+            .as_object()
+            .and_then(|obj| obj.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                disabled.insert(trimmed.to_string());
+            }
+        }
+    }
+    disabled
 }
 
 /// Reads `<plugin_dir>/plugin.json` and returns `true` when the manifest explicitly marks

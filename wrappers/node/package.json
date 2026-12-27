@@ -1,6 +1,6 @@
 {
   "name": "@modootoday/agy-lazy",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "description": "Thin zero-dependency ESM bootstrapper for the agy-lazy native binary",
   "type": "module",
   "license": "MIT OR Apache-2.0",

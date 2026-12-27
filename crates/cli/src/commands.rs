@@ -11,7 +11,7 @@ use agy_lazy_contracts::{
 };
 use agy_lazy_discovery::{
     current_unix_sec, discover_direct_skill_dirs, load_agy_plugin_metadata,
-    scan_plugin_capabilities, CacheLookup, SchemaCache,
+    read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions};
 use agy_lazy_telemetry::{TelemetryCalculator, TelemetryInput};
@@ -50,11 +50,13 @@ pub async fn run_index(
     app: &AppRuntime,
     server_filter: Option<String>,
     force: bool,
+    allowed_servers: Option<&BTreeSet<String>>,
 ) -> Result<IndexSummary, AgyLazyError> {
     let targets: Vec<&McpServerConfig> = app
         .servers
         .iter()
         .filter(|server| !is_self_server(server))
+        .filter(|server| allowed_servers.is_none_or(|allowed| allowed.contains(&server.name)))
         .filter(|server| {
             server_filter
                 .as_deref()
@@ -128,6 +130,26 @@ pub fn run_sync(
         use_external_meta,
     )?;
     adapter.sync(&plan)
+}
+
+pub fn compute_proxy_server_names(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+) -> Result<BTreeSet<String>, AgyLazyError> {
+    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root.clone(), scope);
+    let prev_inventory = adapter.load_inventory()?;
+    let plan = build_projection_plan(
+        app,
+        scope,
+        &config_root,
+        prev_inventory.as_ref(),
+        use_external_meta,
+    )?;
+    let report = adapter.dry_run_sync(&plan)?;
+    Ok(report.would_proxy_servers.into_iter().collect())
 }
 
 pub fn run_sync_dry_run(
@@ -253,6 +275,11 @@ fn collect_disabled_plugins(
     pinned_items: &[CatalogItem],
     prev_inventory: Option<&ManagedInventory>,
 ) -> Vec<String> {
+    let pre_disabled = read_disabled_plugins_from_config(config_root);
+    let prev_disabled: BTreeSet<&str> = prev_inventory
+        .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
     let mut candidates = BTreeSet::new();
     let plugins_dir = config_root.join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
@@ -260,15 +287,16 @@ fn collect_disabled_plugins(
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if pre_disabled.contains(name) && !prev_disabled.contains(name) {
+                        continue;
+                    }
                     candidates.insert(name.to_string());
                 }
             }
         }
     }
-    if let Some(prev) = prev_inventory {
-        for name in &prev.disabled_plugins {
-            candidates.insert(name.clone());
-        }
+    for name in prev_disabled {
+        candidates.insert(name.to_string());
     }
 
     candidates

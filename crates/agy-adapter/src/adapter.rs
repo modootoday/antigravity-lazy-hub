@@ -128,7 +128,7 @@ fn build_effective_keep_servers(
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for server in pinned_servers {
-        if server.name == meta_server_name {
+        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
             continue;
         }
         if seen.insert(server.name.clone()) {
@@ -136,7 +136,7 @@ fn build_effective_keep_servers(
         }
     }
     for server in inventory_servers {
-        if server.name == meta_server_name {
+        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
             continue;
         }
         if keep_server_names.contains(&server.name) && seen.insert(server.name.clone()) {
@@ -187,6 +187,14 @@ impl AdapterProjectionPort for AntigravityAdapter {
         let mut entries = Vec::with_capacity(self.target_files.len());
         let mut projections = Vec::with_capacity(self.target_files.len());
 
+        let include_meta_server = !(plan.scope == ProjectionScope::Global
+            && self
+                .config_root
+                .join("plugins")
+                .join("agy-lazy")
+                .join("mcp_config.json")
+                .is_file());
+
         for (idx, rel_path) in self.target_files.iter().enumerate() {
             let target_path = resolve_contained_path(&self.config_root, rel_path)?;
             let existing_bytes = if target_path.exists() {
@@ -209,6 +217,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 existing_bytes.as_deref(),
                 &effective_keep_servers,
                 &protection.disable_plugins,
+                include_meta_server,
             )?;
             projections.push((target_path, projected_bytes));
 
@@ -621,7 +630,7 @@ mod tests {
                 url: "https://mcp.example.com/v1".to_string(),
                 headers,
             },
-            source: "global:plugin:cloud".to_string(),
+            source: "workspace".to_string(),
         }
     }
 
@@ -780,7 +789,7 @@ mod tests {
                 "entries": [
                     {
                         "path": "plugins",
-                        "include_only": ["cloud", "team"]
+                        "include_only": ["team"]
                     }
                 ]
             })
@@ -1328,13 +1337,166 @@ mod tests {
                 .unwrap();
         let servers = mcp["mcpServers"].as_object().unwrap();
         assert!(servers.contains_key("agy-lazy"));
-        assert!(servers.contains_key("stitch"));
+        assert!(
+            !servers.contains_key("stitch"),
+            "plugin-owned server must never be copied into top-level mcp_config.json"
+        );
         assert!(!servers.contains_key("noisy-mcp"));
 
         let cfg: Value =
             serde_json::from_slice(&fs::read(config_root.join("config.json")).unwrap()).unwrap();
         assert_eq!(cfg["plugins"]["guard"]["enabled"], true);
+        assert_eq!(cfg["plugins"]["stitch-plugin"]["enabled"], Value::Null);
         assert_eq!(cfg["plugins"]["noisy"]["enabled"], false);
+    }
+
+    #[test]
+    fn rc3_adapter_omits_plugin_copies_preserves_disabled_and_deduplicates_global_meta() {
+        use agy_lazy_contracts::{PluginCapabilitySummary, ProtectionReason};
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(config_root.join("plugins").join("agy-lazy")).unwrap();
+        fs::write(
+            config_root
+                .join("plugins")
+                .join("agy-lazy")
+                .join("mcp_config.json"),
+            br#"{"mcpServers":{"hub":{"command":"node","args":["agy-lazy-mcp.mjs","serve"]}}}"#,
+        )
+        .unwrap();
+
+        let original_mcp = br#"{
+  "mcpServers": {
+    "GitKraken": { "command": "gk", "args": ["mcp"], "disabled": true },
+    "top-keep": { "command": "keep", "args": [] },
+    "top-proxy": { "command": "proxy", "args": [] }
+  }
+}
+"#;
+        fs::write(config_root.join("mcp_config.json"), original_mcp).unwrap();
+
+        let hook_plugin_srv = McpServerConfig {
+            name: "arks-mcp".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "arks".to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:arks".to_string(),
+        };
+        let ws_plugin_srv = McpServerConfig {
+            name: "ws-plugin-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "ws".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "workspace:plugin:team".to_string(),
+        };
+        let top_keep_srv = McpServerConfig {
+            name: "top-keep".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "keep".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let top_proxy_srv = McpServerConfig {
+            name: "top-proxy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "proxy".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.servers = vec![
+            hook_plugin_srv.clone(),
+            ws_plugin_srv.clone(),
+            top_keep_srv.clone(),
+            top_proxy_srv,
+        ];
+        inv.baseline_static_tokens = 4000;
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![hook_plugin_srv, ws_plugin_srv],
+            vec!["arks".to_string()],
+            meta_server(),
+            inv,
+        );
+        plan.protection.protected_servers = vec!["top-keep".to_string()];
+        plan.plugin_capabilities = vec![PluginCapabilitySummary {
+            plugin_name: "arks".to_string(),
+            has_hooks: true,
+            ..Default::default()
+        }];
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let dry = adapter.dry_run_sync(&plan).expect("dry_run ok");
+        assert_eq!(dry.would_proxy_servers, vec!["top-proxy"]);
+        let arks_wl = dry
+            .whitelisted_servers
+            .iter()
+            .find(|r| r.server_name == "arks-mcp")
+            .expect("protected-plugin server must be in whitelisted_servers");
+        assert_eq!(arks_wl.source_plugin.as_deref(), Some("arks"));
+        assert_eq!(arks_wl.reasons, vec![ProtectionReason::HasHooks]);
+
+        adapter.sync(&plan).expect("global sync ok");
+        let mcp: Value =
+            serde_json::from_slice(&fs::read(config_root.join("mcp_config.json")).unwrap())
+                .unwrap();
+        let servers = mcp["mcpServers"].as_object().unwrap();
+        assert!(
+            !servers.contains_key("agy-lazy"),
+            "global sync must omit duplicate top-level agy-lazy when plugin mcp_config.json exists"
+        );
+        assert!(
+            !servers.contains_key("arks-mcp"),
+            "global:plugin server must not be copied to top-level mcp_config.json"
+        );
+        assert!(
+            !servers.contains_key("ws-plugin-srv"),
+            "workspace:plugin server must not be copied to top-level mcp_config.json"
+        );
+        assert!(!servers.contains_key("top-proxy"));
+        assert!(servers.contains_key("top-keep"));
+        assert_eq!(
+            servers["GitKraken"],
+            json!({ "command": "gk", "args": ["mcp"], "disabled": true })
+        );
+
+        adapter.restore().expect("restore ok");
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            original_mcp
+        );
+
+        // Workspace scope still injects `agy-lazy` even when plugins/agy-lazy/mcp_config.json exists.
+        let ws_adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Workspace);
+        let ws_plan = make_plan(
+            ProjectionScope::Workspace,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Workspace),
+        );
+        ws_adapter.sync(&ws_plan).expect("workspace sync ok");
+        let ws_mcp: Value =
+            serde_json::from_slice(&fs::read(config_root.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert!(ws_mcp["mcpServers"]
+            .as_object()
+            .unwrap()
+            .contains_key("agy-lazy"));
     }
 
     #[test]
