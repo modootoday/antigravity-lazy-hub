@@ -187,17 +187,23 @@ const isMain = (() => {
 })();
 
 if (isMain) {
-  // Drain stdin non-blockingly so Antigravity's hook writer never hits EPIPE.
+  // Drain stdin non-blockingly so Antigravity's hook writer never hits EPIPE,
+  // and unref it so an open stdin pipe never keeps the Node.js event loop alive.
   try {
     if (!process.stdin.isTTY) {
       process.stdin.resume();
       process.stdin.on("error", () => {});
+      if (typeof process.stdin.unref === "function") {
+        process.stdin.unref();
+      }
     }
   } catch {
     // Ignore stdin drain errors.
   }
 
   const payload = runSessionHook();
-  process.stdout.write(`${JSON.stringify(payload)}\n`);
   process.exitCode = 0;
+  process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+    process.exit(0);
+  });
 }

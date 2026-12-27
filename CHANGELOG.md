@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.13] - 2026-12-28
+
+Thirteenth prerelease candidate fixing an open-stdin event-loop hang in the `SessionStart` drift hook discovered during live workstation verification.
+
+### Fixed
+- **`SessionStart` Hook Open-Stdin Exit (`scripts/agy-lazy-session-hook.mjs`):** Called `process.stdin.unref()` after starting non-blocking drain and exited cleanly in the `process.stdout.write` callback so an open stdin pipe never holds the Node.js event loop alive after emitting `{}` or `injectSteps`.
+
 ## [0.1.0-rc.12] - 2026-12-27
 
 Twelfth prerelease candidate adding a symmetric `agy-lazy plugin` CLI surface mirroring `agy plugin` with one-step absorption and a strictly read-only `SessionStart` drift notification hook.
