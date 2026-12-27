@@ -50,7 +50,7 @@ export function sha256File(filePath) {
   });
 }
 
-function digestsEqual(a, b) {
+export function digestsEqual(a, b) {
   const bufA = Buffer.from(a, "hex");
   const bufB = Buffer.from(b, "hex");
   if (bufA.length !== 32 || bufB.length !== 32) {

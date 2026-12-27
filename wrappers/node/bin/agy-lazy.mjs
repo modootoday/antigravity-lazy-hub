@@ -7,7 +7,11 @@ import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { verifyArchiveChecksum } from "../lib/checksum.mjs";
+import {
+  digestsEqual,
+  sha256File,
+  verifyArchiveChecksum,
+} from "../lib/checksum.mjs";
 import {
   buildReleaseAsset,
   getCacheDir,
@@ -83,6 +87,40 @@ async function extractArchive(archivePath, outDir, targetInfo) {
   throw new Error(`Unsupported archive extension "${targetInfo.archiveExt}".`);
 }
 
+const LOCK_ERROR_CODES = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
+
+export async function installStagedBinary(
+  stagedBinary,
+  binaryPath,
+  { renameFn = fsp.rename } = {},
+) {
+  try {
+    await renameFn(stagedBinary, binaryPath);
+    return binaryPath;
+  } catch (err) {
+    const code = err && typeof err === "object" ? err.code : undefined;
+    if (!LOCK_ERROR_CODES.has(code)) {
+      throw err;
+    }
+
+    const existingStat = await fsp.stat(binaryPath).catch(() => null);
+    if (!existingStat || !existingStat.isFile()) {
+      throw err;
+    }
+
+    const [stagedDigest, existingDigest] = await Promise.all([
+      sha256File(stagedBinary),
+      sha256File(binaryPath),
+    ]);
+    if (!digestsEqual(stagedDigest, existingDigest)) {
+      throw err;
+    }
+
+    await fsp.rm(stagedBinary, { force: true });
+    return binaryPath;
+  }
+}
+
 async function ensureBinary() {
   if (Object.hasOwn(process.env, "AGY_LAZY_BIN")) {
     const override = process.env.AGY_LAZY_BIN?.trim() ?? "";
@@ -152,7 +190,12 @@ async function ensureBinary() {
     if (!targetInfo.isWindows) {
       await fsp.chmod(stagedBinary, 0o755);
     }
-    await fsp.rename(stagedBinary, binaryPath);
+    try {
+      await installStagedBinary(stagedBinary, binaryPath);
+    } catch (err) {
+      await fsp.rm(stagedBinary, { force: true });
+      throw err;
+    }
 
     return binaryPath;
   } finally {
@@ -203,11 +246,27 @@ function execPassthrough(binaryPath, args) {
   });
 }
 
-try {
-  const binaryPath = await ensureBinary();
-  const exitCode = await execPassthrough(binaryPath, process.argv.slice(2));
-  process.exitCode = exitCode;
-} catch (err) {
-  process.stderr.write(`[agy-lazy] ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exitCode = 1;
+function isMainModule() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  try {
+    const binaryPath = await ensureBinary();
+    const exitCode = await execPassthrough(binaryPath, process.argv.slice(2));
+    process.exitCode = exitCode;
+  } catch (err) {
+    process.stderr.write(`[agy-lazy] ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.3",
+  [string]$Version = "0.1.0-rc.4",
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin")
 )
 
@@ -75,8 +75,40 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   }
 
+  # Sweep stale artifacts left by earlier upgrades whose previous process has exited.
+  Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like "agy-lazy.exe.old-*" -or $_.Name -like "agy-lazy.exe.new-*" } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+
   $binDest = Join-Path $InstallDir "agy-lazy.exe"
-  Copy-Item -LiteralPath $binSrc -Destination $binDest -Force
+  $stagedPath = Join-Path $InstallDir ("agy-lazy.exe.new-" + [System.Guid]::NewGuid().ToString("N"))
+  Copy-Item -LiteralPath $binSrc -Destination $stagedPath -Force
+
+  $oldPath = $null
+  try {
+    if (Test-Path -LiteralPath $binDest -PathType Leaf) {
+      $oldPath = Join-Path $InstallDir ("agy-lazy.exe.old-" + [System.Guid]::NewGuid().ToString("N"))
+      Move-Item -LiteralPath $binDest -Destination $oldPath -Force
+    }
+    Move-Item -LiteralPath $stagedPath -Destination $binDest -Force
+  }
+  catch {
+    if ($null -ne $oldPath -and (Test-Path -LiteralPath $oldPath -PathType Leaf) -and -not (Test-Path -LiteralPath $binDest -PathType Leaf)) {
+      Move-Item -LiteralPath $oldPath -Destination $binDest -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $stagedPath -PathType Leaf) {
+      Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+    }
+    throw
+  }
+
+  if ($null -ne $oldPath -and (Test-Path -LiteralPath $oldPath -PathType Leaf)) {
+    Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $oldPath -PathType Leaf) {
+      Write-Host "Note: previous binary is held by a running process (stays active until restart) and will be cleaned up automatically on next install."
+    }
+  }
+
   Write-Host "Installed agy-lazy $Version to $binDest"
 
   $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }

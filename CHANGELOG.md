@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.4] - 2026-12-27
+
+Fourth prerelease candidate eliminating Windows file-lock upgrade failures across the CLI installers, root plugin launcher, Node.js wrapper, and `agy-lazy serve` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
+
+### Fixed
+- **Windows & POSIX Lock-Free CLI Installers (`wrappers/shell/install.ps1`, `wrappers/shell/install.sh`):**
+  - `install.ps1` sweeps stale `agy-lazy.exe.old-*` and `agy-lazy.exe.new-*` files, stages into `agy-lazy.exe.new-<id>`, performs an NTFS atomic rename-aside swap (`agy-lazy.exe` -> `.old-<id>`, `.new-<id>` -> `agy-lazy.exe`) with automatic rollback on failure, and best-effort deletes `.old-<id>` (printing an informational note if held by a running process).
+  - `install.sh` stages into `.agy-lazy.new.$$` (`chmod 0755`, removed by `cleanup()` trap if still present) and atomically replaces `${INSTALL_DIR}/agy-lazy` via `mv -f`.
+- **Plugin Launcher `cwd` Release, Strict Version Match & Race-Safe Cache Rename (`scripts/agy-lazy-mcp.mjs`):**
+  - Added `releasePluginRootCwd()` to shift `cwd` inside `PLUGIN_ROOT` to `os.homedir()` (case-insensitive on Windows) before spawning `agy-lazy`.
+  - Added `binaryMatchesVersion()` so `PATH` candidates are reused strictly when `--version` outputs `agy-lazy <manifest-version>` (falling back to the versioned cache directory otherwise).
+  - Added `installStagedBinary()` handling `EPERM`/`EACCES`/`EEXIST`/`EBUSY` only after constant-time SHA-256 verification confirms the existing target matches the staged binary (fail-closed on mismatch).
+- **Node.js Wrapper Race-Safe Cache Rename (`wrappers/node/bin/agy-lazy.mjs`, `wrappers/node/lib/checksum.mjs`):** exported `digestsEqual` and applied `installStagedBinary` with SHA-256 verification (zero external dependencies, `node:*` built-ins only), guarding main execution with `isMainModule()`.
+- **Defensive Server `cwd` Release (`crates/cli/src/main.rs`):** added `is_inside_self_plugin_dir` so `agy-lazy serve` without `--workspace` shifts `cwd` and default `workspace` to the user home directory when launched inside `plugins/agy-lazy` (case-insensitive on Windows).
+- **Version SSOT:** bumped workspace package, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap/wrapper tests, bug report template placeholder, and `README.md` to `0.1.0-rc.4`.
+
 ## [0.1.0-rc.3] - 2026-12-27
 
 Third prerelease candidate fixing 5 real-world global `sync --scope global --index` defects: skipping already-disabled plugins across discovery and capability scanning, broadening remote `https://` OAuth/managed MCP detection, eliminating plugin-owned server duplication and duplicate top-level `agy-lazy` entries, preserving pre-existing `disabled: true` top-level MCP servers, scoping `sync --index` strictly to `would_proxy_servers`, and resolving Windows `PATHEXT` executables without shell injection ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]], [[change:agy-lazy/20261227004735]], [[evidence:agy-lazy/20261227004734]]).

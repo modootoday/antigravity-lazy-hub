@@ -15,8 +15,9 @@ use agy_lazy_contracts::{
     DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
 };
 use clap::{Parser, Subcommand, ValueEnum};
+use std::borrow::Cow;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -193,15 +194,63 @@ async fn main() -> ExitCode {
     }
 }
 
+fn is_inside_self_plugin_dir_impl(dir: &Path, case_insensitive: bool) -> bool {
+    let names: Vec<Cow<'_, str>> = dir
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => segment.to_str().map(|s| {
+                if case_insensitive {
+                    Cow::Owned(s.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(s)
+                }
+            }),
+            _ => None,
+        })
+        .collect();
+    names
+        .windows(2)
+        .any(|window| window[0] == "plugins" && window[1] == "agy-lazy")
+}
+
+fn is_inside_self_plugin_dir(dir: &Path) -> bool {
+    is_inside_self_plugin_dir_impl(dir, cfg!(windows))
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let keys = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let keys = ["HOME", "USERPROFILE"];
+
+    keys.iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .next()
+}
+
 async fn run(cli: Cli) -> Result<(), AgyLazyError> {
     let workspace = match cli.workspace {
         Some(path) => path,
-        None => std::env::current_dir().map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to determine current working directory: {err}"),
-            )
-        })?,
+        None => {
+            let cwd = std::env::current_dir().map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to determine current working directory: {err}"),
+                )
+            })?;
+            if matches!(cli.command, Command::Serve) && is_inside_self_plugin_dir(&cwd) {
+                if let Some(home) = resolve_home_dir() {
+                    let _ = std::env::set_current_dir(&home);
+                    home
+                } else {
+                    cwd
+                }
+            } else {
+                cwd
+            }
+        }
     };
 
     match cli.command {
@@ -299,5 +348,48 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_inside_self_plugin_dir, is_inside_self_plugin_dir_impl};
+    use std::path::Path;
+
+    #[test]
+    fn detects_exact_and_nested_self_plugin_dir() {
+        assert!(is_inside_self_plugin_dir(Path::new(
+            "/home/user/.gemini/config/plugins/agy-lazy"
+        )));
+        assert!(is_inside_self_plugin_dir(Path::new(
+            "/home/user/.gemini/config/plugins/agy-lazy/scripts"
+        )));
+    }
+
+    #[test]
+    fn ignores_unrelated_workspace_and_sibling_plugins() {
+        assert!(!is_inside_self_plugin_dir(Path::new(
+            "/workspace/my-project"
+        )));
+        assert!(!is_inside_self_plugin_dir(Path::new(
+            "/home/user/.gemini/config/plugins/other-plugin"
+        )));
+        assert!(!is_inside_self_plugin_dir(Path::new("/home/user/agy-lazy")));
+    }
+
+    #[test]
+    fn handles_windows_case_variation() {
+        assert!(is_inside_self_plugin_dir_impl(
+            Path::new("C:/Users/dev/.gemini/config/Plugins/AGY-LAZY"),
+            true
+        ));
+        assert!(is_inside_self_plugin_dir_impl(
+            Path::new("C:/Users/dev/.gemini/config/PLUGINS/Agy-Lazy/scripts"),
+            true
+        ));
+        assert!(!is_inside_self_plugin_dir_impl(
+            Path::new("C:/Users/dev/.gemini/config/Plugins/AGY-LAZY"),
+            false
+        ));
     }
 }

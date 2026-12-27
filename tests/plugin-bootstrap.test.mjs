@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -9,10 +9,13 @@ import { fileURLToPath } from "node:url";
 
 import {
   RELEASE_BASE_URL,
+  binaryMatchesVersion,
   buildReleaseAsset,
   findOnPath,
   getCacheDir,
+  installStagedBinary,
   parseSha256Sums,
+  releasePluginRootCwd,
   resolveTarget,
   sha256Buffer,
   verifyArchiveChecksum,
@@ -45,7 +48,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.1.0-rc.3");
+  assert.equal(plugin.version, "0.1.0-rc.4");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -220,16 +223,16 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
     [
       "# generated checksums",
       "",
-      `${a}  agy-lazy-v0.1.0-rc.3-x86_64-unknown-linux-musl.tar.gz`,
-      `${b} *agy-lazy-v0.1.0-rc.3-x86_64-pc-windows-msvc.zip`,
+      `${a}  agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip`,
     ].join("\n"),
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.3-x86_64-unknown-linux-musl.tar.gz"),
+    parsed.get("agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz"),
     a,
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.3-x86_64-pc-windows-msvc.zip"),
+    parsed.get("agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip"),
     "b".repeat(64),
   );
   assert.throws(
@@ -244,7 +247,7 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-sum-"));
   try {
     const archiveName =
-      "agy-lazy-v0.1.0-rc.3-x86_64-unknown-linux-musl.tar.gz";
+      "agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz";
     const archivePath = path.join(tmpDir, archiveName);
     const payload = Buffer.from("agy-lazy-plugin-archive-payload");
     await fsp.writeFile(archivePath, payload);
@@ -307,15 +310,15 @@ test("resolveTarget maps all 6 release targets and rejects unsupported platforms
 
 test("buildReleaseAsset and getCacheDir match release workflow naming", () => {
   const win = resolveTarget({ platform: "win32", arch: "x64" });
-  const asset = buildReleaseAsset("0.1.0-rc.3", win);
-  assert.equal(asset.tag, "v0.1.0-rc.3");
+  const asset = buildReleaseAsset("0.1.0-rc.4", win);
+  assert.equal(asset.tag, "v0.1.0-rc.4");
   assert.equal(
     asset.archiveUrl,
-    `${RELEASE_BASE_URL}/v0.1.0-rc.3/agy-lazy-v0.1.0-rc.3-x86_64-pc-windows-msvc.zip`,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.4/agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip`,
   );
-  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.3/SHA256SUMS`);
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.4/SHA256SUMS`);
   assert.throws(
-    () => buildReleaseAsset("v0.1.0-rc.3", win),
+    () => buildReleaseAsset("v0.1.0-rc.4", win),
     /Invalid agy-lazy version/,
   );
 
@@ -344,3 +347,264 @@ test("buildReleaseAsset and getCacheDir match release workflow naming", () => {
     path.join("/Users/u", "Library", "Caches", "agy-lazy"),
   );
 });
+
+test("releasePluginRootCwd shifts cwd inside PLUGIN_ROOT to fallbackDir and handles Windows case-insensitivity", () => {
+  const calls = [];
+  const chdir = (dir) => calls.push(dir);
+
+  assert.equal(
+    releasePluginRootCwd({
+      cwd: "/home/u/.gemini/config/plugins/agy-lazy",
+      pluginRoot: "/home/u/.gemini/config/plugins/agy-lazy",
+      fallbackDir: "/home/u",
+      chdir,
+      platform: "linux",
+    }),
+    true,
+  );
+  assert.equal(
+    releasePluginRootCwd({
+      cwd: "/home/u/.gemini/config/plugins/agy-lazy/scripts",
+      pluginRoot: "/home/u/.gemini/config/plugins/agy-lazy",
+      fallbackDir: "/home/u",
+      chdir,
+      platform: "linux",
+    }),
+    true,
+  );
+  assert.equal(
+    releasePluginRootCwd({
+      cwd: "/workspace/my-app",
+      pluginRoot: "/home/u/.gemini/config/plugins/agy-lazy",
+      fallbackDir: "/home/u",
+      chdir,
+      platform: "linux",
+    }),
+    false,
+  );
+  assert.equal(
+    releasePluginRootCwd({
+      cwd: "C:\\Users\\Dev\\.gemini\\config\\Plugins\\AGY-LAZY\\scripts",
+      pluginRoot: "C:\\Users\\dev\\.gemini\\config\\plugins\\agy-lazy",
+      fallbackDir: "C:\\Users\\dev",
+      chdir,
+      platform: "win32",
+    }),
+    true,
+  );
+  assert.equal(
+    releasePluginRootCwd({
+      cwd: "C:\\Users\\dev\\.gemini\\config\\plugins\\agy-lazy-other",
+      pluginRoot: "C:\\Users\\dev\\.gemini\\config\\plugins\\agy-lazy",
+      fallbackDir: "C:\\Users\\dev",
+      chdir,
+      platform: "win32",
+    }),
+    false,
+  );
+
+  assert.deepEqual(calls, ["/home/u", "/home/u", "C:\\Users\\dev"]);
+});
+
+test("binaryMatchesVersion validates exact stdout match, mismatch, and missing binary", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-ver-"));
+  try {
+    assert.equal(
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.4\n" }),
+      }),
+      true,
+    );
+    assert.equal(
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.3\n" }),
+      }),
+      false,
+    );
+    assert.equal(
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.4-extra\n" }),
+      }),
+      false,
+    );
+    assert.equal(
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
+        spawnSyncFn: () => ({ status: 1, stdout: "agy-lazy 0.1.0-rc.4\n" }),
+      }),
+      false,
+    );
+
+    if (process.platform !== "win32") {
+      const okScript = path.join(tmpDir, "agy-lazy-ok.sh");
+      const wrongScript = path.join(tmpDir, "agy-lazy-wrong.sh");
+      await fsp.writeFile(okScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.4'\n");
+      await fsp.writeFile(wrongScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.3'\n");
+      await fsp.chmod(okScript, 0o755);
+      await fsp.chmod(wrongScript, 0o755);
+      assert.equal(binaryMatchesVersion(okScript, "0.1.0-rc.4"), true);
+      assert.equal(binaryMatchesVersion(wrongScript, "0.1.0-rc.4"), false);
+    }
+
+    assert.equal(binaryMatchesVersion(process.execPath, "0.1.0-rc.4"), false);
+    assert.equal(
+      binaryMatchesVersion(path.join(tmpDir, "missing-binary"), "0.1.0-rc.4"),
+      false,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("installStagedBinary handles normal rename, lock races with SHA-256 verification, and fail-closed errors", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-swap-"));
+  try {
+    // Normal rename
+    const stagedOk = path.join(tmpDir, "ok.tmp");
+    const targetOk = path.join(tmpDir, "ok.bin");
+    await fsp.writeFile(stagedOk, "fresh-binary-bytes");
+    const okResult = await installStagedBinary(stagedOk, targetOk);
+    assert.equal(okResult, targetOk);
+    assert.equal(await fsp.readFile(targetOk, "utf8"), "fresh-binary-bytes");
+    assert.equal(fs.existsSync(stagedOk), false);
+
+    // Simulated lock codes with identical existing file succeed and clean staged file
+    for (const code of ["EPERM", "EEXIST", "EBUSY"]) {
+      const staged = path.join(tmpDir, `race-${code}.tmp`);
+      const target = path.join(tmpDir, `race-${code}.bin`);
+      await fsp.writeFile(staged, "identical-bytes");
+      await fsp.writeFile(target, "identical-bytes");
+      const err = Object.assign(new Error(`simulated ${code}`), { code });
+      const res = await installStagedBinary(staged, target, {
+        renameFn: async () => {
+          throw err;
+        },
+      });
+      assert.equal(res, target);
+      assert.equal(fs.existsSync(staged), false);
+    }
+
+    // Simulated lock with mismatched SHA-256 fails closed
+    const stagedBad = path.join(tmpDir, "mismatch.tmp");
+    const targetBad = path.join(tmpDir, "mismatch.bin");
+    await fsp.writeFile(stagedBad, "expected-bytes");
+    await fsp.writeFile(targetBad, "tampered-bytes");
+    const lockErr = Object.assign(new Error("simulated EBUSY"), {
+      code: "EBUSY",
+    });
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedBad, targetBad, {
+          renameFn: async () => {
+            throw lockErr;
+          },
+        }),
+      /simulated EBUSY/,
+    );
+    assert.equal(fs.existsSync(stagedBad), true);
+
+    // Non-lock error rethrows immediately
+    const stagedOther = path.join(tmpDir, "other.tmp");
+    const targetOther = path.join(tmpDir, "other.bin");
+    await fsp.writeFile(stagedOther, "bytes");
+    await fsp.writeFile(targetOther, "bytes");
+    const otherErr = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedOther, targetOther, {
+          renameFn: async () => {
+            throw otherErr;
+          },
+        }),
+      /disk full/,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "Windows install.ps1 performs lock-free rename-aside swap while previous binary is running and sweeps stale artifacts",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-ps1-swap-"));
+    let holder = null;
+    try {
+      const installDir = path.join(tmpDir, "bin");
+      await fsp.mkdir(installDir, { recursive: true });
+
+      const staleOld = path.join(installDir, "agy-lazy.exe.old-deadbeef");
+      const staleNew = path.join(installDir, "agy-lazy.exe.new-cafebabe");
+      await fsp.writeFile(staleOld, "stale-old");
+      await fsp.writeFile(staleNew, "stale-new");
+
+      const binDest = path.join(installDir, "agy-lazy.exe");
+      const systemCmd = path.join(
+        process.env.SystemRoot || "C:\\Windows",
+        "System32",
+        "cmd.exe",
+      );
+      await fsp.copyFile(systemCmd, binDest);
+
+      const binSrc = path.join(tmpDir, "new-agy-lazy.exe");
+      await fsp.writeFile(binSrc, "new-binary-payload-rc4");
+
+      // Hold the previous binary image open as a running process (cannot be overwritten or deleted on Windows).
+      holder = spawn(binDest, ["/q", "/k"], {
+        stdio: ["pipe", "ignore", "ignore"],
+        windowsHide: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(holder.exitCode, null, "dummy process exited before swap test");
+
+      const installerText = fs.readFileSync(
+        path.join(repoRoot, "wrappers", "shell", "install.ps1"),
+        "utf8",
+      );
+      const startMarker =
+        "# Sweep stale artifacts left by earlier upgrades whose previous process has exited.";
+      const endMarker = 'Write-Host "Installed agy-lazy $Version to $binDest"';
+      const startIdx = installerText.indexOf(startMarker);
+      const endIdx = installerText.indexOf(endMarker);
+      assert.ok(startIdx !== -1 && endIdx > startIdx, "Swap block not found in install.ps1");
+      const swapBlock = installerText.slice(startIdx, endIdx + endMarker.length);
+
+      const harness = [
+        '$ErrorActionPreference = "Stop"',
+        "Set-StrictMode -Version Latest",
+        `$InstallDir = '${installDir.replaceAll("'", "''")}'`,
+        `$binSrc = '${binSrc.replaceAll("'", "''")}'`,
+        '$Version = "0.1.0-rc.4"',
+        swapBlock,
+      ].join("\r\n");
+
+      const psExe =
+        spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+          encoding: "utf8",
+        }).status === 0
+          ? "pwsh"
+          : "powershell.exe";
+      const run = spawnSync(
+        psExe,
+        ["-NoProfile", "-NonInteractive", "-Command", harness],
+        { encoding: "utf8" },
+      );
+      assert.equal(run.status, 0, run.stderr || run.stdout);
+      assert.equal(fs.existsSync(staleOld), false);
+      assert.equal(fs.existsSync(staleNew), false);
+      assert.equal(await fsp.readFile(binDest, "utf8"), "new-binary-payload-rc4");
+      assert.match(run.stdout, /previous binary is held by a running process/);
+      assert.match(run.stdout, /Installed agy-lazy 0\.1\.0-rc\.4/);
+
+      const remainingOld = fs
+        .readdirSync(installDir)
+        .filter((name) => name.startsWith("agy-lazy.exe.old-"));
+      assert.equal(remainingOld.length, 1);
+    } finally {
+      if (holder && holder.exitCode === null) {
+        holder.kill();
+        await new Promise((resolve) => holder.once("close", resolve));
+      }
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
