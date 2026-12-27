@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "e2e_cli/rc5.rs"]
+mod rc5;
+
 const AGY_LAZY_BIN: &str = env!("CARGO_BIN_EXE_agy-lazy");
 const MOCK_ENV_FLAG: &str = "AGY_LAZY_RUN_MOCK_MCP";
 const MOCK_SPAWN_LOG_ENV: &str = "AGY_LAZY_MOCK_SPAWN_LOG";
@@ -37,8 +40,9 @@ fn main() {
     test_idle_reaper_reaps_without_stalling_serve();
     test_global_scope_sync_inventory_and_restore();
     test_rc2_mixed_env_dry_run_vault_and_tamper_restore();
+    rc5::run_all();
 
-    eprintln!("PASS: all 8 E2E integration suites succeeded");
+    eprintln!("PASS: all 16 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +147,34 @@ fn run_mock_mcp_server() {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let payload = match name {
+                    "rc5_items" => json!({
+                        "tag": arguments.get("tag").cloned().unwrap_or(json!("default")),
+                        "items": [
+                            { "id": "a", "val": 10 },
+                            { "id": "b", "val": 20 },
+                            { "id": "c", "val": 30 }
+                        ],
+                        "call_seq": call_seq
+                    }),
+                    "rc5_large" => {
+                        let records: Vec<Value> = (0..60)
+                            .map(|i| {
+                                json!({
+                                    "id": format!("rec-{i:03}"),
+                                    "payload": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                                })
+                            })
+                            .collect();
+                        json!({ "records": records, "call_seq": call_seq })
+                    }
+                    _ => json!({
+                        "tool": name,
+                        "arguments": arguments,
+                        "server_pid": std::process::id(),
+                        "call_seq": call_seq
+                    }),
+                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -150,20 +182,10 @@ fn run_mock_mcp_server() {
                         "content": [
                             {
                                 "type": "text",
-                                "text": serde_json::to_string(&json!({
-                                    "tool": name,
-                                    "arguments": arguments,
-                                    "server_pid": std::process::id(),
-                                    "call_seq": call_seq
-                                })).unwrap()
+                                "text": serde_json::to_string(&payload).unwrap()
                             }
                         ],
-                        "structuredContent": {
-                            "tool": name,
-                            "arguments": arguments,
-                            "server_pid": std::process::id(),
-                            "call_seq": call_seq
-                        }
+                        "structuredContent": payload
                     }
                 })
             }
