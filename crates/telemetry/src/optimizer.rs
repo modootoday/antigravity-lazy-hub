@@ -141,7 +141,6 @@ impl TelemetryOptimizer {
 
         // Phase 1: compute demotions first to reclaim pinned token budget before promotions.
         if demotion_guard_open {
-            let span_days = history_span_days.unwrap_or(0.0);
             for item in input.catalog {
                 if item.tier != PinTier::Pinned || input.protected_ids.contains(&item.id) {
                     continue;
@@ -164,27 +163,22 @@ impl TelemetryOptimizer {
                     None => None,
                 };
 
-                let should_demote = match idle_days {
-                    Some(days) => days >= input.demote_after_idle_days,
-                    None => true,
+                let Some(days) = last_used_at.and(idle_days) else {
+                    continue;
                 };
-                if !should_demote {
+                if days < input.demote_after_idle_days
+                    || decayed_score >= input.promote_score_threshold
+                {
                     continue;
                 }
 
                 projected_pinned_tokens =
                     projected_pinned_tokens.saturating_sub(item.estimated_tokens);
                 let savings_delta = i64::try_from(item.estimated_tokens).unwrap_or(i64::MAX);
-                let reason = match idle_days {
-                    Some(days) => format!(
-                        "idle {days:.2}d >= demote_after_idle_days ({:.2}d); decayed_score={decayed_score:.4}",
-                        input.demote_after_idle_days
-                    ),
-                    None => format!(
-                        "no inspect or successful call across {span_days:.2}d history >= demote_after_idle_days ({:.2}d); decayed_score={decayed_score:.4}",
-                        input.demote_after_idle_days
-                    ),
-                };
+                let reason = format!(
+                    "idle {days:.2}d >= demote_after_idle_days ({:.2}d) and decayed_score ({decayed_score:.4}) < promote_score_threshold ({:.4})",
+                    input.demote_after_idle_days, input.promote_score_threshold
+                );
 
                 recommendations.push(OptimizationRecommendation {
                     id: item.id.clone(),
@@ -220,21 +214,24 @@ impl TelemetryOptimizer {
             if decayed_score < input.promote_score_threshold {
                 continue;
             }
-            let idle_days = match stats.last_used_at {
-                Some(ts) => Some(ensure_finite_non_negative(
-                    compute_age_days(input.generated_at, ts),
-                    "idle_days",
-                    &item.id,
-                )?),
-                None => None,
+            let Some(last_used_ts) = stats.last_used_at else {
+                continue;
             };
+            let days = ensure_finite_non_negative(
+                compute_age_days(input.generated_at, last_used_ts),
+                "idle_days",
+                &item.id,
+            )?;
+            if days >= input.demote_after_idle_days {
+                continue;
+            }
             promote_candidates.push(PromoteCandidate {
                 item,
                 decayed_score,
                 raw_hits: stats.raw_hits,
                 call_count: stats.call_count,
-                last_used_at: stats.last_used_at,
-                idle_days,
+                last_used_at: Some(last_used_ts),
+                idle_days: Some(days),
             });
         }
 

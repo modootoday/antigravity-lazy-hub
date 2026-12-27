@@ -4,19 +4,20 @@ use crate::definitions::{
 use crate::output_guard::{truncate_chars, OutputGuard};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogIndexPort, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
-    LazyCallOutput, LazyFindInput, LazyFindOutput, LazyInspectInput, LazyInspectOutput,
-    McpServerConfig, McpTransportPort, PinTier, SkillCallContent, TelemetryEvent,
-    TelemetrySinkPort, MAX_CALL_TIMEOUT_MS, MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN,
+    LazyCallOutput, LazyFindInput, LazyFindOutput, LazyFindResultItem, LazyInspectInput,
+    LazyInspectOutput, McpServerConfig, McpTransportPort, PinTier, SkillCallContent,
+    TelemetryEvent, TelemetrySinkPort, MAX_CALL_TIMEOUT_MS, MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN,
     MAX_INSPECT_MAX_CHARS, MAX_SUMMARY_CHARS, MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
 };
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 const INCLUDE_SCHEMA_MAX_CHARS: usize = 1024;
+const ROUTER_FILTERED_CURSOR_PREFIX: &str = "rf1:";
 
 tokio::task_local! {
     static IN_PIPELINE_EXECUTION: bool;
@@ -88,47 +89,57 @@ impl MetaToolRouter {
     pub fn find(&self, input: LazyFindInput) -> Result<LazyFindOutput, AgyLazyError> {
         validate_find_input(&input)?;
 
-        // Over-fetch conservatively when filtering out Excluded items so `total` and page
-        // sizes stay accurate without leaking excluded entries.
-        let mut output = self.catalog.search(&input);
-        let original_len = output.items.len();
-        output.items.retain(|item| item.tier != PinTier::Excluded);
-        let removed = original_len.saturating_sub(output.items.len());
-        if removed > 0 {
-            let mut full_input = input.clone();
-            full_input.cursor = None;
-            full_input.limit = 50;
-            let mut visible = Vec::new();
-            loop {
-                let page = self.catalog.search(&full_input);
-                for item in page.items {
-                    if item.tier != PinTier::Excluded {
-                        visible.push(item);
-                    }
+        // Over-fetch conservatively when filtering out Excluded items so `total`, page
+        // slices, and pagination cursors stay accurate without leaking excluded entries.
+        let take = (input.limit as usize).clamp(1, MAX_FIND_LIMIT as usize);
+        let mut output = if let Some(raw_offset) = input
+            .cursor
+            .as_deref()
+            .and_then(|c| c.strip_prefix(ROUTER_FILTERED_CURSOR_PREFIX))
+        {
+            match raw_offset.parse::<usize>() {
+                Ok(offset) => {
+                    let (visible, _) = self.collect_visible_items(&input);
+                    build_filtered_page(visible, offset, take)
                 }
-                if !page.truncated {
-                    break;
-                }
-                match page.next_cursor {
-                    Some(c) => full_input.cursor = Some(c),
-                    None => break,
+                Err(_) => LazyFindOutput {
+                    items: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                    next_cursor: None,
+                },
+            }
+        } else {
+            let mut out = self.catalog.search(&input);
+            let original_len = out.items.len();
+            out.items.retain(|item| item.tier != PinTier::Excluded);
+            let removed = original_len.saturating_sub(out.items.len());
+
+            if removed > 0 || (input.cursor.is_none() && out.truncated) {
+                let (visible, saw_excluded) = self.collect_visible_items(&input);
+                if removed > 0 || saw_excluded {
+                    let offset = if input.cursor.is_none() {
+                        0
+                    } else if let Some(first_visible) = out.items.first() {
+                        visible
+                            .iter()
+                            .position(|item| item.id == first_visible.id)
+                            .unwrap_or(visible.len())
+                    } else {
+                        let probe_cursor = if out.truncated {
+                            out.next_cursor.clone()
+                        } else {
+                            None
+                        };
+                        self.find_first_visible_after_cursor(&input, probe_cursor)
+                            .and_then(|id| visible.iter().position(|item| item.id == id))
+                            .unwrap_or(visible.len())
+                    };
+                    out = build_filtered_page(visible, offset, take);
                 }
             }
-            output.total = visible.len();
-            let take = input.limit.clamp(1, 50) as usize;
-            let offset = if input.cursor.is_none() {
-                0
-            } else {
-                visible
-                    .len()
-                    .saturating_sub(output.items.len().min(visible.len()))
-            };
-            output.items = visible.into_iter().skip(offset).take(take).collect();
-            output.truncated = offset.saturating_add(output.items.len()) < output.total;
-            if !output.truncated {
-                output.next_cursor = None;
-            }
-        }
+            out
+        };
         for item in &mut output.items {
             item.summary = truncate_chars(&item.summary, MAX_SUMMARY_CHARS).0;
             if input.include_schema && item.kind == CatalogItemKind::McpTool {
@@ -176,6 +187,64 @@ impl MetaToolRouter {
         }
 
         Ok(output)
+    }
+
+    fn collect_visible_items(&self, input: &LazyFindInput) -> (Vec<LazyFindResultItem>, bool) {
+        let mut full_input = input.clone();
+        full_input.cursor = None;
+        full_input.limit = MAX_FIND_LIMIT;
+        let mut visible = Vec::new();
+        let mut saw_excluded = false;
+        let mut seen_cursors = HashSet::new();
+        loop {
+            let page = self.catalog.search(&full_input);
+            if page.items.iter().any(|item| item.tier == PinTier::Excluded) {
+                saw_excluded = true;
+            }
+            for item in page.items {
+                if item.tier != PinTier::Excluded {
+                    visible.push(item);
+                }
+            }
+            if !page.truncated {
+                break;
+            }
+            match page.next_cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => full_input.cursor = Some(c),
+                _ => break,
+            }
+        }
+        (visible, saw_excluded)
+    }
+
+    fn find_first_visible_after_cursor(
+        &self,
+        input: &LazyFindInput,
+        start_cursor: Option<String>,
+    ) -> Option<String> {
+        let mut cursor = start_cursor?;
+        let mut seen_cursors = HashSet::new();
+        seen_cursors.insert(cursor.clone());
+        let mut probe_input = input.clone();
+        probe_input.limit = MAX_FIND_LIMIT;
+        loop {
+            probe_input.cursor = Some(cursor);
+            let page = self.catalog.search(&probe_input);
+            if let Some(first) = page
+                .items
+                .into_iter()
+                .find(|item| item.tier != PinTier::Excluded)
+            {
+                return Some(first.id);
+            }
+            if !page.truncated {
+                return None;
+            }
+            match page.next_cursor {
+                Some(next) if seen_cursors.insert(next.clone()) => cursor = next,
+                _ => return None,
+            }
+        }
     }
 
     /// Executes `lazy_inspect` on demand while honoring `max_chars` and `include_examples`.
@@ -599,6 +668,24 @@ fn validate_find_input(input: &LazyFindInput) -> Result<(), AgyLazyError> {
     Ok(())
 }
 
+fn build_filtered_page(
+    visible: Vec<LazyFindResultItem>,
+    offset: usize,
+    take: usize,
+) -> LazyFindOutput {
+    let total = visible.len();
+    let items: Vec<LazyFindResultItem> = visible.into_iter().skip(offset).take(take).collect();
+    let next_offset = offset.saturating_add(items.len());
+    let truncated = next_offset < total;
+    let next_cursor = truncated.then(|| format!("{ROUTER_FILTERED_CURSOR_PREFIX}{next_offset}"));
+    LazyFindOutput {
+        items,
+        total,
+        truncated,
+        next_cursor,
+    }
+}
+
 fn validate_inspect_input(input: &LazyInspectInput) -> Result<(), AgyLazyError> {
     if input.id.trim().is_empty() {
         return Err(AgyLazyError::new(
@@ -714,8 +801,8 @@ fn elapsed_ms(start: Instant) -> u64 {
 mod tests {
     use super::*;
     use agy_lazy_contracts::{
-        CatalogItem, LazyFindKind, LazyFindResultItem, McpCallOutcome, McpToolDescriptor,
-        McpTransportKind, SkillDescriptor,
+        CatalogItem, LazyFindKind, McpCallOutcome, McpToolDescriptor, McpTransportKind,
+        SkillDescriptor,
     };
     use async_trait::async_trait;
     use serde_json::json;
@@ -1325,5 +1412,185 @@ mod tests {
         assert!(offloaded.truncated);
         assert!(offloaded.offloaded_path.is_some());
         assert!(offloaded.original_chars.unwrap() > 800);
+    }
+
+    struct PaginatedMockCatalog {
+        ordered: Vec<CatalogItem>,
+    }
+
+    impl CatalogIndexPort for PaginatedMockCatalog {
+        fn upsert(&mut self, _item: CatalogItem) {}
+
+        fn get(&self, id: &str) -> Option<CatalogItem> {
+            self.ordered.iter().find(|i| i.id == id).cloned()
+        }
+
+        fn search(&self, input: &LazyFindInput) -> LazyFindOutput {
+            let offset = input
+                .cursor
+                .as_deref()
+                .and_then(|c| c.strip_prefix("c:"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            let total = self.ordered.len();
+            let limit = input.limit as usize;
+            let items: Vec<LazyFindResultItem> = self
+                .ordered
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|item| LazyFindResultItem {
+                    id: item.id.clone(),
+                    kind: item.kind,
+                    name: item.name.clone(),
+                    source: non_empty_option(item.source.clone()),
+                    summary: item.summary.clone(),
+                    tier: item.tier,
+                    score: 1.0,
+                    estimated_tokens: Some(item.estimated_tokens),
+                    input_schema: None,
+                })
+                .collect();
+            let next_offset = offset.saturating_add(items.len());
+            let truncated = next_offset < total;
+            LazyFindOutput {
+                items,
+                total,
+                truncated,
+                next_cursor: truncated.then(|| format!("c:{next_offset}")),
+            }
+        }
+
+        fn all(&self) -> Vec<CatalogItem> {
+            self.ordered.clone()
+        }
+    }
+
+    fn make_paginated_tool(name: &str, tier: PinTier) -> CatalogItem {
+        CatalogItem::from_mcp_tool(
+            McpToolDescriptor {
+                id: format!("mcp:demo-mcp/{name}"),
+                server_name: "demo-mcp".to_string(),
+                name: name.to_string(),
+                source: "demo-mcp".to_string(),
+                summary: format!("{name} summary"),
+                description: format!("{name} desc"),
+                input_schema: json!({"type": "object"}),
+                tags: vec![],
+                estimated_tokens: 10,
+                ttl_ms: None,
+                cache_scope: None,
+            },
+            tier,
+        )
+    }
+
+    #[test]
+    fn find_pagination_with_excluded_items_keeps_accurate_total_and_no_skips_or_dupes() {
+        // Case 1: <= 50 items with excluded entries on page 1 and page 2.
+        let small_items = vec![
+            make_paginated_tool("t1", PinTier::Lazy),
+            make_paginated_tool("ex1", PinTier::Excluded),
+            make_paginated_tool("t2", PinTier::Lazy),
+            make_paginated_tool("ex2", PinTier::Excluded),
+            make_paginated_tool("t3", PinTier::Lazy),
+        ];
+        let small_router = MetaToolRouter::new(
+            Arc::new(PaginatedMockCatalog {
+                ordered: small_items,
+            }),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![fixture_server()],
+            30_000,
+        );
+
+        let p1 = small_router
+            .find(LazyFindInput {
+                query: "t".to_string(),
+                kind: LazyFindKind::All,
+                source: None,
+                limit: 2,
+                cursor: None,
+                include_schema: false,
+            })
+            .expect("page 1");
+        assert_eq!(p1.total, 3);
+        assert!(p1.truncated);
+        assert_eq!(
+            p1.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2"]
+        );
+        assert_eq!(p1.next_cursor.as_deref(), Some("rf1:2"));
+
+        let p2 = small_router
+            .find(LazyFindInput {
+                query: "t".to_string(),
+                kind: LazyFindKind::All,
+                source: None,
+                limit: 2,
+                cursor: p1.next_cursor,
+                include_schema: false,
+            })
+            .expect("page 2");
+        assert_eq!(p2.total, 3);
+        assert!(!p2.truncated);
+        assert_eq!(p2.next_cursor, None);
+        assert_eq!(
+            p2.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["t3"]
+        );
+
+        // Case 2: > 50 items where an entire intermediate opaque page is Excluded.
+        let mut large_items = Vec::new();
+        for i in 0..55 {
+            let tier = if i == 2 || i == 3 {
+                PinTier::Excluded
+            } else {
+                PinTier::Lazy
+            };
+            large_items.push(make_paginated_tool(&format!("item_{i:02}"), tier));
+        }
+        let large_router = MetaToolRouter::new(
+            Arc::new(PaginatedMockCatalog {
+                ordered: large_items,
+            }),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![fixture_server()],
+            30_000,
+        );
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = large_router
+                .find(LazyFindInput {
+                    query: "item".to_string(),
+                    kind: LazyFindKind::All,
+                    source: None,
+                    limit: 2,
+                    cursor,
+                    include_schema: false,
+                })
+                .expect("paginated find");
+            for item in page.items {
+                assert_ne!(item.tier, PinTier::Excluded);
+                seen.push(item.name);
+            }
+            if !page.truncated {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            assert_eq!(page.total, 53);
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+
+        let expected: Vec<String> = (0..55)
+            .filter(|i| *i != 2 && *i != 3)
+            .map(|i| format!("item_{i:02}"))
+            .collect();
+        assert_eq!(seen, expected);
     }
 }

@@ -26,6 +26,9 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_LIST_TOOLS_PAGES: usize = 32;
 const MAX_TOOL_TTL_MS: u64 = 86_400_000;
 const LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
+const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Callback invoked when a downstream MCP server emits `notifications/tools/list_changed`.
 pub type ListChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -480,6 +483,17 @@ impl HttpSession {
             if status == reqwest::StatusCode::NOT_FOUND {
                 let mut guard = self.session_id.lock().await;
                 *guard = None;
+                let mut details = serde_json::Map::new();
+                details.insert("http_status".to_string(), Value::from(status.as_u16()));
+                details.insert("http_session_expired".to_string(), Value::Bool(true));
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!(
+                        "Streamable HTTP server '{}' returned HTTP 404 (session expired)",
+                        self.server_name
+                    ),
+                )
+                .with_details(details));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
@@ -510,7 +524,11 @@ impl HttpSession {
                 )
                 .with_details(details));
             }
-            let raw_err_body = response.text().await.unwrap_or_default();
+            let raw_err_bytes =
+                read_bounded_http_body(response, MAX_HTTP_BODY_BYTES, deadline, &self.server_name)
+                    .await
+                    .unwrap_or_default();
+            let raw_err_body = String::from_utf8_lossy(&raw_err_bytes);
             let err_body: String = raw_err_body.chars().take(240).collect();
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTransportError,
@@ -527,8 +545,8 @@ impl HttpSession {
 
         let target_id = expected_id.unwrap_or_default();
         if content_type.contains("text/event-stream") {
-            const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut scan_from = 0usize;
             while let Some(chunk) = {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
@@ -570,10 +588,13 @@ impl HttpSession {
                         ),
                     ));
                 }
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-                if buf.contains("\n\n") || buf.contains("\r\n\r\n") {
-                    if let Ok(val) = parse_sse_response_with_cb(
-                        &buf,
+                buf.extend_from_slice(&chunk);
+                while let Some((delim_pos, delim_len)) = find_sse_event_delimiter(&buf, scan_from) {
+                    let event_bytes: Vec<u8> = buf.drain(..delim_pos + delim_len).collect();
+                    scan_from = 0;
+                    let event_str = String::from_utf8_lossy(&event_bytes[..delim_pos]);
+                    if let Some(val) = process_sse_event_block(
+                        &event_str,
                         target_id,
                         &self.server_name,
                         self.list_changed_cb.as_ref(),
@@ -581,36 +602,31 @@ impl HttpSession {
                         return Ok(val);
                     }
                 }
+                scan_from = buf.len().saturating_sub(3);
             }
-            parse_sse_response_with_cb(
-                &buf,
-                target_id,
-                &self.server_name,
-                self.list_changed_cb.as_ref(),
-            )
+            if !buf.is_empty() {
+                let trailing = String::from_utf8_lossy(&buf);
+                if let Some(val) = process_sse_event_block(
+                    &trailing,
+                    target_id,
+                    &self.server_name,
+                    self.list_changed_cb.as_ref(),
+                ) {
+                    return Ok(val);
+                }
+            }
+            Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!(
+                    "SSE stream from '{}' did not contain a JSON-RPC response for id {target_id}",
+                    self.server_name
+                ),
+            ))
         } else {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let text = tokio::time::timeout(rem, response.text())
-                .await
-                .map_err(|_| {
-                    AgyLazyError::new(
-                        ErrorCode::RouterTimeout,
-                        format!(
-                            "Streamable HTTP body read from '{}' timed out",
-                            self.server_name
-                        ),
-                    )
-                })?
-                .map_err(|err| {
-                    AgyLazyError::new(
-                        ErrorCode::RouterTransportError,
-                        format!(
-                            "failed to read HTTP response from '{}': {err}",
-                            self.server_name
-                        ),
-                    )
-                })?;
-            serde_json::from_str::<Value>(&text).map_err(|err| {
+            let bytes =
+                read_bounded_http_body(response, MAX_HTTP_BODY_BYTES, deadline, &self.server_name)
+                    .await?;
+            serde_json::from_slice::<Value>(&bytes).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::RouterTransportError,
                     format!(
@@ -954,10 +970,25 @@ impl McpTransportPort for LazyMcpTransport {
                 })
             }
             Err(err) => {
-                if matches!(
-                    err.code,
-                    ErrorCode::RouterTimeout | ErrorCode::RouterTransportError
-                ) && matches!(server.transport, McpTransportKind::Stdio { .. })
+                let is_jsonrpc_err = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("jsonrpc_error"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_http_session_expired = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("http_session_expired"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if (!is_jsonrpc_err
+                    && matches!(
+                        err.code,
+                        ErrorCode::RouterTimeout | ErrorCode::RouterTransportError
+                    )
+                    && matches!(server.transport, McpTransportKind::Stdio { .. }))
+                    || is_http_session_expired
                 {
                     self.evict_server(&server.name).await;
                 }
@@ -1265,6 +1296,111 @@ where
     write_json_line(writer, &initialized_note).await
 }
 
+async fn read_bounded_http_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    deadline: Instant,
+    server_name: &str,
+) -> Result<Vec<u8>, AgyLazyError> {
+    let mut buf = Vec::new();
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTimeout,
+                format!("Streamable HTTP body read from '{server_name}' timed out"),
+            ));
+        }
+        let maybe_chunk = tokio::time::timeout(rem, response.chunk())
+            .await
+            .map_err(|_| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTimeout,
+                    format!("Streamable HTTP body read from '{server_name}' timed out"),
+                )
+            })?
+            .map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("failed to read HTTP response from '{server_name}': {err}"),
+                )
+            })?;
+        let Some(chunk) = maybe_chunk else {
+            return Ok(buf);
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("Streamable HTTP response from '{server_name}' exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, AgyLazyError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("failed to read stdio response: {err}"),
+            )
+        })?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let line = String::from_utf8(buf).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("invalid UTF-8 in stdio response: {err}"),
+                )
+            })?;
+            return Ok(Some(line));
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = newline_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("stdio JSON-RPC line exceeded {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let line = String::from_utf8(buf).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("invalid UTF-8 in stdio response: {err}"),
+                )
+            })?;
+            return Ok(Some(line));
+        }
+
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("stdio JSON-RPC line exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+fn matches_jsonrpc_id(id_val: &Value, expected_id: u64) -> bool {
+    id_val.as_u64() == Some(expected_id)
+        || id_val.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(expected_id)
+}
+
 async fn send_stdio_request<W, R>(
     writer: &mut W,
     reader: &mut R,
@@ -1279,21 +1415,13 @@ where
 {
     write_json_line(writer, request).await?;
 
-    let mut line = String::new();
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line).await.map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::RouterTransportError,
-                format!("failed to read stdio response: {err}"),
-            )
-        })?;
-        if bytes == 0 {
+        let Some(line) = read_bounded_line(reader, MAX_JSONRPC_LINE_BYTES).await? else {
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 "downstream stdio MCP server closed stdout unexpectedly",
             ));
-        }
+        };
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1307,7 +1435,34 @@ where
             )
         })?;
 
-        if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
+        if let (Some(req_id), Some(method)) = (
+            value.get("id").filter(|id| !id.is_null()),
+            value.get("method").and_then(Value::as_str),
+        ) {
+            let reply = if method == "ping" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {}
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "method not found"
+                    }
+                })
+            };
+            write_json_line(writer, &reply).await?;
+            continue;
+        }
+
+        if value
+            .get("id")
+            .is_some_and(|id| matches_jsonrpc_id(id, expected_id))
+        {
             return extract_jsonrpc_result(&value, server_name);
         }
 
@@ -1351,7 +1506,10 @@ fn extract_jsonrpc_result(response: &Value, server_name: &str) -> Result<Value, 
             .and_then(Value::as_str)
             .unwrap_or("downstream JSON-RPC error");
         let mut details = serde_json::Map::new();
-        details.insert("jsonrpc_error".to_string(), err_obj.clone());
+        details.insert("jsonrpc_error".to_string(), Value::Bool(true));
+        if let Some(code) = err_obj.get("code") {
+            details.insert("jsonrpc_code".to_string(), code.clone());
+        }
         return Err(AgyLazyError::new(
             ErrorCode::RouterTransportError,
             format!("MCP server '{server_name}' returned error: {message}"),
@@ -1359,6 +1517,65 @@ fn extract_jsonrpc_result(response: &Value, server_name: &str) -> Result<Value, 
         .with_details(details));
     }
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn find_sse_event_delimiter(buf: &[u8], scan_from: usize) -> Option<(usize, usize)> {
+    let mut i = scan_from.min(buf.len());
+    while i < buf.len() {
+        if buf[i..].starts_with(b"\r\n\r\n") {
+            return Some((i, 4));
+        }
+        if buf[i..].starts_with(b"\n\n") {
+            return Some((i, 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn dispatch_sse_event_lines(
+    data_lines: &[&str],
+    expected_id: u64,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
+) -> Option<Value> {
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+        if value
+            .get("id")
+            .is_some_and(|id| matches_jsonrpc_id(id, expected_id))
+        {
+            return Some(value);
+        }
+        if value.get("method").and_then(Value::as_str) == Some(LIST_CHANGED_METHOD) {
+            if let Some(cb) = list_changed_cb {
+                cb(server_name);
+            }
+        }
+    }
+    None
+}
+
+fn process_sse_event_block(
+    event_block: &str,
+    expected_id: u64,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
+) -> Option<Value> {
+    let mut data_lines: Vec<&str> = Vec::new();
+    for raw_line in event_block.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    dispatch_sse_event_lines(&data_lines, expected_id, server_name, list_changed_cb)
 }
 
 /// Parses an MCP Streamable HTTP SSE (`text/event-stream`) body and returns
@@ -1375,6 +1592,7 @@ pub(crate) fn parse_sse_response(
 /// Parses an MCP Streamable HTTP SSE (`text/event-stream`) body, invoking
 /// `list_changed_cb` whenever a downstream `notifications/tools/list_changed`
 /// event is observed before returning the response matching `expected_id`.
+#[cfg(test)]
 pub(crate) fn parse_sse_response_with_cb(
     body: &str,
     expected_id: u64,
@@ -1386,20 +1604,12 @@ pub(crate) fn parse_sse_response_with_cb(
     for raw_line in body.lines().chain(std::iter::once("")) {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
-            if !data_lines.is_empty() {
-                let payload = data_lines.join("\n");
-                data_lines.clear();
-                if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-                    if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
-                        return Ok(value);
-                    }
-                    if value.get("method").and_then(Value::as_str) == Some(LIST_CHANGED_METHOD) {
-                        if let Some(cb) = list_changed_cb {
-                            cb(server_name);
-                        }
-                    }
-                }
+            if let Some(value) =
+                dispatch_sse_event_lines(&data_lines, expected_id, server_name, list_changed_cb)
+            {
+                return Ok(value);
             }
+            data_lines.clear();
             continue;
         }
         if line.starts_with(':') {
@@ -2400,5 +2610,410 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             delete_auth.lock().await.as_deref(),
             Some("Bearer good-token")
         );
+    }
+
+    #[tokio::test]
+    async fn sse_chunked_multibyte_utf8_split_fires_callback_once_and_matches_string_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use tokio::io::AsyncReadExt;
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let req_method = req["method"].as_str().unwrap_or("");
+                    if req_method == "notifications/initialized" {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if req_method == "initialize" {
+                        let rpc = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"protocolVersion": MCP_PROTOCOL_VERSION}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-utf8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc}",
+                            rpc.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let req_id_str = req["id"].as_u64().unwrap().to_string();
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-utf8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = write_half.write_all(headers.as_bytes()).await;
+
+                    async fn write_http_chunk(
+                        w: &mut tokio::net::tcp::OwnedWriteHalf,
+                        data: &[u8],
+                    ) {
+                        let prefix = format!("{:x}\r\n", data.len());
+                        let _ = w.write_all(prefix.as_bytes()).await;
+                        let _ = w.write_all(data).await;
+                        let _ = w.write_all(b"\r\n").await;
+                        let _ = w.flush().await;
+                    }
+
+                    // Chunk 1: complete list_changed event + start of response containing first 2 bytes of '🦀'.
+                    let mut chunk1 = Vec::new();
+                    chunk1.extend_from_slice(
+                        b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+                    );
+                    chunk1.extend_from_slice(
+                        format!(
+                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":\"{req_id_str}\",\"result\":{{\"emoji\":\""
+                        )
+                        .as_bytes(),
+                    );
+                    let crab = "🦀".as_bytes();
+                    chunk1.extend_from_slice(&crab[..2]);
+                    write_http_chunk(&mut write_half, &chunk1).await;
+
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+
+                    // Chunk 2: remaining 2 bytes of '🦀' + closing JSON + SSE delimiter.
+                    let mut chunk2 = Vec::new();
+                    chunk2.extend_from_slice(&crab[2..]);
+                    chunk2.extend_from_slice(b"\"}}\n\n");
+                    write_http_chunk(&mut write_half, &chunk2).await;
+                    let _ = write_half.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_cb = fired.clone();
+        let cb: ListChangedCallback = Arc::new(move |_| {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default())
+            .unwrap()
+            .with_list_changed_callback(cb);
+        let server = McpServerConfig {
+            name: "sse-utf8".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+
+        let out = transport
+            .call_tool(&server, "crab", json!({}), 5_000)
+            .await
+            .expect("chunked utf-8 SSE call ok");
+        assert_eq!(out.content["emoji"], "🦀");
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        transport.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_replies_to_server_ping_and_matches_string_jsonrpc_id() {
+        let (client_io, server_io) = duplex(8192);
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let mut client_buf = BufReader::new(&mut client_read);
+        let mut server_buf = BufReader::new(server_read);
+
+        let srv_task = tokio::spawn(async move {
+            let mut line = String::new();
+            server_buf.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req["id"], 5);
+
+            // Server-initiated ping request.
+            write_json_line(
+                &mut server_write,
+                &json!({"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}),
+            )
+            .await
+            .unwrap();
+            line.clear();
+            server_buf.read_line(&mut line).await.unwrap();
+            let ping_reply: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(ping_reply["id"], "srv-1");
+            assert_eq!(ping_reply["result"], json!({}));
+
+            // Server-initiated unsupported request sharing numeric id 5 must NOT hijack response!
+            write_json_line(
+                &mut server_write,
+                &json!({"jsonrpc": "2.0", "id": 5, "method": "roots/list"}),
+            )
+            .await
+            .unwrap();
+            line.clear();
+            server_buf.read_line(&mut line).await.unwrap();
+            let roots_reply: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(roots_reply["id"], 5);
+            assert_eq!(roots_reply["error"]["code"], -32601);
+
+            // Actual response using stringified JSON-RPC id "5".
+            write_json_line(
+                &mut server_write,
+                &json!({"jsonrpc": "2.0", "id": "5", "result": {"ponged": true}}),
+            )
+            .await
+            .unwrap();
+        });
+
+        let res = send_stdio_request(
+            &mut client_write,
+            &mut client_buf,
+            5,
+            &build_tool_call_request(5, "echo", json!({})),
+            "stdio-ping",
+            None,
+        )
+        .await
+        .expect("should match string id after handling server requests");
+        assert_eq!(res["ponged"], true);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_line_reader_rejects_oversized_line_cleanly() {
+        let data = b"{\"ok\":true}\n".repeat(4);
+        let mut reader = BufReader::new(&data[..]);
+        let err = read_bounded_line(&mut reader, 8)
+            .await
+            .expect_err("line > 8 bytes must fail");
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert!(err.message.contains("exceeded 8 bytes"));
+    }
+
+    #[tokio::test]
+    async fn stdio_preserves_warm_worker_on_jsonrpc_error() {
+        #[cfg(unix)]
+        let (cmd, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}'
+      ;;
+    *'"name":"bad_params"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"
+      ;;
+  esac
+done"#
+                    .to_string(),
+            ],
+        );
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "powershell".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                r#"$ErrorActionPreference='Stop'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $msg = $line | ConvertFrom-Json
+  if ($msg.method -eq 'initialize') {
+    [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":{"protocolVersion":"2025-03-26"}}')
+    [Console]::Out.Flush()
+  } elseif ($msg.method -eq 'tools/call') {
+    if ($msg.params.name -eq 'bad_params') {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"error":{"code":-32602,"message":"invalid params"}}')
+    } else {
+      [Console]::Out.WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":{"ok":true}}')
+    }
+    [Console]::Out.Flush()
+  }
+}"#
+                .to_string(),
+            ],
+        );
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+        let server = McpServerConfig {
+            name: "stdio-warm-err".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: cmd,
+                args,
+                env: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+
+        let err = transport
+            .call_tool(&server, "bad_params", json!({}), 10_000)
+            .await
+            .expect_err("jsonrpc -32602 should return error");
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("jsonrpc_error")),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("jsonrpc_code")),
+            Some(&json!(-32602))
+        );
+        // Warm stdio subprocess must NOT be evicted on application/JSON-RPC errors.
+        assert_eq!(transport.active_count().await, 1);
+
+        let ok = transport
+            .call_tool(&server, "good", json!({}), 10_000)
+            .await
+            .expect("warm follow-up call should succeed");
+        assert!(!ok.spawned_cold);
+        assert_eq!(ok.content["ok"], true);
+        transport.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn http_404_evicts_expired_session_and_reinitializes_on_next_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_count = Arc::new(AtomicU64::new(0));
+        let init_count_clone = init_count.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let inits = init_count_clone.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    let mut req_sid = None;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case(MCP_SESSION_HEADER) {
+                                req_sid = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use tokio::io::AsyncReadExt;
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let req_method = req["method"].as_str().unwrap_or("");
+                    if req_method == "notifications/initialized" {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if req_method == "initialize" {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let rpc = json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"protocolVersion": MCP_PROTOCOL_VERSION}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc}",
+                            rpc.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if req_sid.as_deref() == Some("sess-1") {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    let rpc = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"session": req_sid}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc}",
+                        rpc.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+        let server = McpServerConfig {
+            name: "http-404".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+
+        let err = transport
+            .call_tool(&server, "ping", json!({}), 5_000)
+            .await
+            .expect_err("expired session should return 404 error");
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert_eq!(
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("http_session_expired")),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(transport.active_count().await, 0);
+
+        let ok = transport
+            .call_tool(&server, "ping", json!({}), 5_000)
+            .await
+            .expect("next call should re-initialize cleanly");
+        assert!(ok.spawned_cold);
+        assert_eq!(ok.content["session"], "sess-2");
+        assert_eq!(init_count.load(Ordering::SeqCst), 2);
+        transport.shutdown_all().await;
     }
 }

@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.11] - 2026-12-27
+
+Eleventh prerelease candidate hardening the 3-layer HMR MCP loader, HTTPS bootstrapper/installers, `inventory.schema.json`, release workflow preflight, and version SSOT across the workspace.
+
+### Fixed
+- **HMR Zero-Drop & Lifecycle Hardening (`scripts/agy-lazy-hmr.mjs`, `scripts/agy-lazy-mcp.mjs`):**
+  - Forwarded `initialize` requests arriving during drain through `pendingQueue` without overwriting pre-drain `cachedInitializeFrame` / `cachedInitializeId` (and updated `cachedInitializeFrame` / `cachedInitializeId` only for non-null `id` frames on flush), preventing swallowed client `initialize` replies and notification ID desync.
+  - Marked `workerState.retired = true` on `onExit` / `onError` during `swapping` or `reloadingHmr`, and respawned via `handleUnexpectedExit(oldState, null, null)` in `performHotSwap`'s `finally` when rollback lands on an exited worker instead of writing to a dead stdin pipe.
+  - Added a bounded `suppressedFailedIds` (`4096` cap, preserved across HMR handoff and cleared on ID reuse) to drop late duplicate JSON-RPC responses after drain-timeout `-32000` errors.
+  - Paused child `stdout` before removing the handshake data listener in `replayHandshake`, and drained `bufferedLines` before `attachActiveStdout` (`resume()`) on swap/respawn.
+  - Passed injected `platform` to `stopChildGracefully` and increased the Windows `taskkill` tree-termination fallback wait to `1500ms` with `clearTimeout` cleanup.
+  - Wrapped `runHmrSession` in `runFixedLoader` with `try/catch` + live child tracking so unexpected throws terminate leaked worker processes before rethrowing, and capped `createPersistentLineBus` / `createNdjsonSplitter` lines at `16 MiB` using UTF-8 `Buffer.byteLength`.
+- **HTTPS Redirect & Installer Hardening (`scripts/agy-lazy-mcp.mjs`, `wrappers/node/bin/agy-lazy.mjs`, `wrappers/shell/install.sh`):**
+  - Replaced `redirect: "follow"` with a manual redirect loop (`redirect: "manual"`, max 10 hops) validating `https:` on every hop, cancelling response bodies on redirect/error paths, sharing an `AbortController` across checksum and archive downloads (30s timeout), and setting `windowsHide: true` on archive extraction commands.
+  - Required `--https-only` support when `install.sh` falls back to `wget` (failing closed otherwise), used POSIX/BusyBox-portable `awk` digest validation (`length($1) != 64 || tolower($1) !~ /^[0-9a-f]+$/`), split `HUP` and `TERM` signal traps, and guarded `"${PATH:-}:"` under `set -u`.
+- **Schema & Release CI Hygiene (`schemas/inventory.schema.json`, `.github/workflows/release.yml`):**
+  - Allowed `["string", "null"]` for `vaultedLinkEntry.backed_up_at` in `schemas/inventory.schema.json`.
+  - Used `grep -Fq "## [${tag_version}]"` for fixed-string changelog matching and ensured `chmod +x "$bin_path"` on fallback `specfold` downloads in `.github/workflows/release.yml`.
+
+### Changed
+- **Documentation & Version SSOT:** updated `README.md` highlights to `v0.1.0-rc.11` and bumped `Cargo.toml`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.11`.
+
 ## [0.1.0-rc.10] - 2026-12-27
 
 Tenth prerelease candidate implementing [[adr:agy-lazy/20261227074000]]: reversible surgical plugin rule demotion to Antigravity's native `trigger: model_decision` progressive disclosure and verified-indexable sub-plugin MCP proxying ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).

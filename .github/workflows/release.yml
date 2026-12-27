@@ -119,7 +119,7 @@ jobs:
             echo "::error::wrappers/shell/install.sh ($sh_ver) != Cargo.toml ($ws_version)"
             exit 1
           fi
-          grep -q "## \[${tag_version}\]" CHANGELOG.md || {
+          grep -Fq "## [${tag_version}]" CHANGELOG.md || {
             echo "::error::CHANGELOG.md missing heading '## [${tag_version}]'"
             exit 1
           }
@@ -150,6 +150,7 @@ jobs:
             sha256sum -c "${archive}.sha256"
             tar -xzf "${archive}"
             bin_path="$(find "$SPECFOLD_DIR" -type f -name specfold | head -n 1)"
+            chmod +x "$bin_path"
             cd "$GITHUB_WORKSPACE"
             "$bin_path" --no-local check
             "$bin_path" check --guards

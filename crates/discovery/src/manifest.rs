@@ -14,15 +14,78 @@ pub struct ParsedMcpServer {
 
 /// Filter rules parsed from `skills.json` or `plugins.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "RawManifestFilter")]
 pub struct ManifestFilter {
-    #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
     pub include_only: Option<Vec<String>>,
-    #[serde(default)]
     pub exclude: Vec<String>,
-    #[serde(default)]
     pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawManifestEntry {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawManifestFilter {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    include_only: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    entries: Vec<RawManifestEntry>,
+}
+
+impl From<RawManifestFilter> for ManifestFilter {
+    fn from(raw: RawManifestFilter) -> Self {
+        let mut exclude = raw.exclude;
+        let mut paths = raw.paths;
+
+        for entry in raw.entries {
+            let name = entry
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let path = entry
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if entry.enabled == Some(false) {
+                if let Some(n) = name {
+                    if !exclude.iter().any(|e| e == n) {
+                        exclude.push(n.to_string());
+                    }
+                }
+                if let Some(p) = path {
+                    paths.retain(|existing| existing != p);
+                }
+            } else if let Some(p) = path {
+                if !paths.iter().any(|existing| existing == p) {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+
+        Self {
+            enabled: raw.enabled,
+            include_only: raw.include_only,
+            exclude,
+            paths,
+        }
+    }
 }
 
 impl ManifestFilter {

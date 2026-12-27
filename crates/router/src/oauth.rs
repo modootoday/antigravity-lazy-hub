@@ -252,6 +252,7 @@ impl OAuthBroker {
         resource_url: &str,
         www_authenticate: Option<&str>,
     ) -> Result<ProtectedResourceMetadata, AgyLazyError> {
+        let expected_resource = validate_oauth_url(resource_url)?;
         let challenge = www_authenticate.and_then(parse_www_authenticate);
         let hint = challenge
             .as_ref()
@@ -265,7 +266,17 @@ impl OAuthBroker {
                 .await
             {
                 Ok(meta) => {
-                    validate_oauth_url(&meta.resource)?;
+                    let meta_resource = validate_oauth_url(&meta.resource)?;
+                    if meta_resource.origin() != expected_resource.origin() {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "RFC 9728 resource origin mismatch: expected '{}', got '{}'",
+                                expected_resource.origin().ascii_serialization(),
+                                meta_resource.origin().ascii_serialization()
+                            ),
+                        ));
+                    }
                     if meta.authorization_servers.is_empty() {
                         return Err(AgyLazyError::new(
                             ErrorCode::RouterTransportError,
@@ -483,6 +494,9 @@ impl OAuthBroker {
             return Ok(Some(latest.access_token));
         }
         if latest.refresh_token.is_none() {
+            if latest.is_expiring_within(0) {
+                return Ok(None);
+            }
             return Ok(Some(latest.access_token));
         }
         let refreshed = self.refresh_token_locked(server_name).await?;
@@ -542,18 +556,12 @@ impl OAuthBroker {
 
                 let Some(actual_state) = state else {
                     write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    return Err(AgyLazyError::new(
-                        ErrorCode::PolicyDenied,
-                        "OAuth callback missing state parameter",
-                    ));
+                    continue;
                 };
 
                 if !constant_time_eq(actual_state.as_bytes(), expected_state.as_bytes()) {
                     write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    return Err(AgyLazyError::new(
-                        ErrorCode::PolicyDenied,
-                        "OAuth callback state mismatch",
-                    ));
+                    continue;
                 }
 
                 if let Some(err_code) = oauth_error {
@@ -1726,7 +1734,7 @@ mod tests {
             .expect_err("must reject missing S256");
         assert_eq!(err.code, ErrorCode::PolicyDenied);
 
-        // State mismatch rejection on loopback callback.
+        // State mismatch responds 400 and continues listening until valid callback arrives.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let cb_task = broker.wait_for_loopback_callback(
@@ -1736,20 +1744,107 @@ mod tests {
         );
         let send_task = async move {
             let http = reqwest::Client::new();
-            let resp = http
+            let bad_resp = http
                 .get(format!(
                     "http://127.0.0.1:{port}/callback?code=abc&state=wrong-state-value"
                 ))
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 400);
-            let body = resp.text().await.unwrap();
+            assert_eq!(bad_resp.status().as_u16(), 400);
+            let body = bad_resp.text().await.unwrap();
             assert!(!body.contains("expected-state-value"));
+
+            let good_resp = http
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=good-code&state=expected-state-value"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(good_resp.status().as_u16(), 200);
         };
         let (cb_res, ()) = tokio::join!(cb_task, send_task);
-        let err = cb_res.expect_err("state mismatch must fail");
+        let cb = cb_res.expect("valid callback after mismatch should succeed");
+        assert_eq!(cb.code, "good-code");
+        assert_eq!(cb.state, "expected-state-value");
+    }
+
+    #[tokio::test]
+    async fn discover_protected_resource_rejects_origin_mismatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    let json_body = serde_json::json!({
+                        "resource": "https://evil.example.com/mcp",
+                        "authorization_servers": ["https://auth.example.com"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let err = broker
+            .discover_protected_resource(&format!("{base_url}/mcp"), None)
+            .await
+            .expect_err("origin mismatch must fail");
         assert_eq!(err.code, ErrorCode::PolicyDenied);
+        assert!(err.message.contains("origin mismatch"));
+    }
+
+    #[tokio::test]
+    async fn expired_token_without_refresh_token_returns_none() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "no-refresh".to_string(),
+                issuer: "https://auth.example.com".to_string(),
+                resource: "https://mcp.example.com".to_string(),
+                token_endpoint: "https://auth.example.com/token".to_string(),
+                client_id: "cid".to_string(),
+                access_token: "expired-access-token".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: None,
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(5)),
+            })
+            .unwrap();
+
+        let tok = broker
+            .get_valid_access_token("no-refresh")
+            .await
+            .expect("lookup should succeed");
+        assert_eq!(tok, None);
     }
 
     #[tokio::test]

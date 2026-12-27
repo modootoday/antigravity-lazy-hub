@@ -230,7 +230,10 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
     let mut disable_set = BTreeSet::new();
     for raw in &plan.disable_plugins {
         let name = raw.trim();
-        if !name.is_empty() && !plugin_reasons.contains_key(name) {
+        if !name.is_empty()
+            && !name.eq_ignore_ascii_case("agy-lazy")
+            && !plugin_reasons.contains_key(name)
+        {
             disable_set.insert(name.to_string());
         }
     }

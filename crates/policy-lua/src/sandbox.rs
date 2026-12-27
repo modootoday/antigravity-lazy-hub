@@ -429,9 +429,9 @@ pub(crate) fn sandbox_err(err: mlua::Error) -> AgyLazyError {
 /// Guards Lua's C-side pattern matching (`string.find`, `match`, `gmatch`, `gsub`)
 /// against exponential backtracking (ReDoS), which bypasses Lua VM instruction hooks.
 fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
-    const MAX_INPUT_BYTES: usize = 65_536;
+    const MAX_PATTERN_INPUT_BYTES: usize = 16_384;
     const MAX_PATTERN_BYTES: usize = 256;
-    const MAX_UNBOUNDED_QUANTIFIERS: usize = 2;
+    const MAX_UNBOUNDED_QUANTIFIERS: usize = 1;
 
     let globals = lua.globals();
     let string_tbl: Table = globals.get("string").map_err(sandbox_err)?;
@@ -459,9 +459,9 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
                         }
                     }
                     if let Some(input) = s {
-                        if input.as_bytes().len() > MAX_INPUT_BYTES {
+                        if input.as_bytes().len() > MAX_PATTERN_INPUT_BYTES {
                             return Err(mlua::Error::RuntimeError(format!(
-                                "string.{fn_name} input exceeds {MAX_INPUT_BYTES} bytes"
+                                "string.{fn_name} input exceeds {MAX_PATTERN_INPUT_BYTES} bytes"
                             )));
                         }
                     }
@@ -524,10 +524,12 @@ mod pattern_guard_tests {
 
     #[test]
     fn rejects_catastrophic_backtracking_and_allows_normal_patterns() {
-        assert!(has_dangerous_quantifiers(b".*.*.*$", 2));
-        assert!(has_dangerous_quantifiers(b"a*a*a*b", 2));
-        assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 2));
-        assert!(!has_dangerous_quantifiers(b"skill:.*$", 2));
+        assert!(has_dangerous_quantifiers(b".*.*.*$", 1));
+        assert!(has_dangerous_quantifiers(b"(.*)(.*)b", 1));
+        assert!(has_dangerous_quantifiers(b"a*a*a*b", 1));
+        assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 1));
+        assert!(!has_dangerous_quantifiers(b"skill:.*$", 1));
+        assert!(!has_dangerous_quantifiers(b"^%s*(.-)%s*$", 1));
     }
 
     #[test]
@@ -537,9 +539,23 @@ mod pattern_guard_tests {
         assert!(matches!(rawset_val, Value::Nil));
         let err = vm
             .lua
-            .load(r#"return string.match("aaaaaaaaaaaaaaaaaaaa!", "a*a*a*b")"#)
+            .load(r#"return string.match("aaaaaaaaaaaaaaaaaaaa!", "(.*)(.*)b")"#)
             .eval::<Value>()
             .unwrap_err();
         assert!(err.to_string().contains("backtracking"));
+
+        let oversized_err = vm
+            .lua
+            .load(r#"return string.find(string.rep("a", 16385), "b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(oversized_err.to_string().contains("16384"));
+
+        let trimmed: String = vm
+            .lua
+            .load(r#"return string.gsub("  hello world  ", "^%s*(.-)%s*$", "%1")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(trimmed, "hello world");
     }
 }

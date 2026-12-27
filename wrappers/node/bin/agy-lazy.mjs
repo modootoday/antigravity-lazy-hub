@@ -23,18 +23,52 @@ const pkg = JSON.parse(
   fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"),
 );
 
-function validateHttpsResponseUrl(requestUrl, res) {
-  if (
-    typeof requestUrl === "string" &&
-    requestUrl.startsWith("https://") &&
-    typeof res.url === "string" &&
-    res.url.length > 0 &&
-    !res.url.startsWith("https://")
-  ) {
-    throw new Error(
-      `Refusing non-HTTPS redirect from ${requestUrl} to ${res.url}`,
-    );
+const MAX_REDIRECT_HOPS = 10;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+export async function fetchHttpsWithManualRedirects(
+  url,
+  { signal, maxRedirects = MAX_REDIRECT_HOPS, fetchImpl = fetch } = {},
+) {
+  let currentUrl = new URL(url);
+  if (currentUrl.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS URL: ${currentUrl.href}`);
   }
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetchImpl(currentUrl.href, {
+      redirect: "manual",
+      signal,
+    });
+
+    if (
+      REDIRECT_STATUS_CODES.has(res.status) ||
+      res.type === "opaqueredirect"
+    ) {
+      await res.body?.cancel().catch(() => {});
+      if (hop >= maxRedirects) {
+        throw new Error(`Too many redirects (>${maxRedirects}) fetching ${url}`);
+      }
+      const location = res.headers?.get?.("location");
+      if (!location) {
+        throw new Error(
+          `Redirect response (${res.status}) missing Location header for ${currentUrl.href}`,
+        );
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.protocol !== "https:") {
+        throw new Error(
+          `Refusing non-HTTPS redirect from ${currentUrl.href} to ${nextUrl.href}`,
+        );
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error(`Too many redirects (>${maxRedirects}) fetching ${url}`);
 }
 
 async function closeWriteStream(stream) {
@@ -64,25 +98,27 @@ async function closeWriteStream(stream) {
   });
 }
 
-async function downloadText(url) {
-  const res = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000),
-  });
-  validateHttpsResponseUrl(url, res);
+async function downloadText(
+  url,
+  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+) {
+  const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
   }
   return res.text();
 }
 
-async function downloadFile(url, destPath, onStreamCreated = null) {
-  const res = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000),
-  });
-  validateHttpsResponseUrl(url, res);
+async function downloadFile(
+  url,
+  destPath,
+  onStreamCreated = null,
+  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+) {
+  const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
   const writeStream = fs.createWriteStream(destPath);
@@ -92,6 +128,7 @@ async function downloadFile(url, destPath, onStreamCreated = null) {
   try {
     await pipeline(Readable.fromWeb(res.body), writeStream);
   } catch (err) {
+    await res.body?.cancel().catch(() => {});
     await closeWriteStream(writeStream);
     throw err;
   }
@@ -99,7 +136,10 @@ async function downloadFile(url, destPath, onStreamCreated = null) {
 
 function runCommand(command, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(command, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
     let stderr = "";
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
@@ -219,12 +259,38 @@ async function ensureBinary() {
     process.stderr.write(
       `[agy-lazy] Downloading ${asset.archiveName}...\n`,
     );
-    const [checksumResult, archiveResult] = await Promise.allSettled([
-      downloadText(asset.checksumsUrl),
-      downloadFile(asset.archiveUrl, archivePath, (stream) => {
-        activeWriteStream = stream;
-      }),
-    ]);
+    const downloadController = new AbortController();
+    const downloadTimer = setTimeout(() => {
+      downloadController.abort(new Error("Download timed out after 30000ms"));
+    }, 30_000);
+    if (typeof downloadTimer.unref === "function") {
+      downloadTimer.unref();
+    }
+    let checksumResult;
+    let archiveResult;
+    try {
+      [checksumResult, archiveResult] = await Promise.allSettled([
+        downloadText(asset.checksumsUrl, {
+          signal: downloadController.signal,
+        }).catch((err) => {
+          downloadController.abort(err);
+          throw err;
+        }),
+        downloadFile(
+          asset.archiveUrl,
+          archivePath,
+          (stream) => {
+            activeWriteStream = stream;
+          },
+          { signal: downloadController.signal },
+        ).catch((err) => {
+          downloadController.abort(err);
+          throw err;
+        }),
+      ]);
+    } finally {
+      clearTimeout(downloadTimer);
+    }
     if (checksumResult.status === "rejected") {
       throw checksumResult.reason;
     }

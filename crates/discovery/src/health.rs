@@ -3,14 +3,86 @@ use agy_lazy_contracts::{AgyLazyError, ServerHealthEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Secret-free indexing health state persisted inside each `SchemaCache` directory.
 pub const SERVER_HEALTH_FILENAME: &str = ".server-health.json";
+const SERVER_HEALTH_LOCK_FILENAME: &str = ".server-health.lock";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
 
 const MAX_ERROR_CHARS: usize = 240;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct HealthFileLock {
+    path: PathBuf,
+}
+
+impl HealthFileLock {
+    fn acquire(lock_path: &Path) -> Result<Self, AgyLazyError> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                parse_err(format!(
+                    "failed to create server health dir '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let start = Instant::now();
+        let mut backoff_ms = 5u64;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = std::io::Write::write_all(
+                        &mut file,
+                        format!("{}\n", std::process::id()).as_bytes(),
+                    );
+                    return Ok(Self {
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    let is_stale = fs::metadata(lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > LOCK_STALE_AGE);
+                    if is_stale {
+                        let _ = fs::remove_file(lock_path);
+                        continue;
+                    }
+                    if start.elapsed() >= LOCK_TIMEOUT {
+                        return Err(parse_err(format!(
+                            "timed out acquiring server health lock '{}'",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(50);
+                }
+                Err(err) => {
+                    return Err(parse_err(format!(
+                        "failed to acquire server health lock '{}': {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HealthFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HealthFile {
@@ -44,11 +116,25 @@ impl ServerHealthStore {
         &self.path
     }
 
-    fn load_file(&self) -> HealthFile {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return HealthFile::default();
-        };
-        serde_json::from_str::<HealthFile>(&raw).unwrap_or_default()
+    fn acquire_lock(&self) -> Result<HealthFileLock, AgyLazyError> {
+        let lock_path = self.path.with_file_name(SERVER_HEALTH_LOCK_FILENAME);
+        HealthFileLock::acquire(&lock_path)
+    }
+
+    fn load_file(&self) -> Result<HealthFile, AgyLazyError> {
+        match fs::read_to_string(&self.path) {
+            Ok(raw) => serde_json::from_str::<HealthFile>(&raw).map_err(|err| {
+                parse_err(format!(
+                    "failed to parse server health '{}': {err}",
+                    self.path.display()
+                ))
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(HealthFile::default()),
+            Err(err) => Err(parse_err(format!(
+                "failed to read server health '{}': {err}",
+                self.path.display()
+            ))),
+        }
     }
 
     fn save_file(&self, file: &HealthFile) -> Result<(), AgyLazyError> {
@@ -96,7 +182,13 @@ impl ServerHealthStore {
 
     /// Returns `Some(entry)` when `server_name` currently has an open circuit at `now_ms`.
     pub fn is_circuit_open(&self, server_name: &str, now_ms: u64) -> Option<ServerHealthEntry> {
-        let file = self.load_file();
+        let file = match self.load_file() {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("agy-lazy: warning: {}", err.message);
+                return None;
+            }
+        };
         let stored = file.servers.get(server_name)?;
         let until = stored.open_until_unix_ms?;
         // Guard against clock rollback locking a circuit open indefinitely.
@@ -119,7 +211,8 @@ impl ServerHealthStore {
 
     /// Clears failure history for `server_name` after a successful probe.
     pub fn record_success(&self, server_name: &str) -> Result<(), AgyLazyError> {
-        let mut file = self.load_file();
+        let _lock = self.acquire_lock()?;
+        let mut file = self.load_file()?;
         if file.servers.remove(server_name).is_some() {
             self.save_file(&file)?;
         }
@@ -136,7 +229,8 @@ impl ServerHealthStore {
         threshold: u32,
         cooldown_sec: u64,
     ) -> Result<ServerHealthEntry, AgyLazyError> {
-        let mut file = self.load_file();
+        let _lock = self.acquire_lock()?;
+        let mut file = self.load_file()?;
         let next_failures = file
             .servers
             .get(server_name)
@@ -169,7 +263,13 @@ impl ServerHealthStore {
 
     /// Lists all servers with recorded failures, marking whether each circuit is open at `now_ms`.
     pub fn list_unhealthy(&self, now_ms: u64) -> Vec<ServerHealthEntry> {
-        let file = self.load_file();
+        let file = match self.load_file() {
+            Ok(file) => file,
+            Err(err) => {
+                eprintln!("agy-lazy: warning: {}", err.message);
+                return Vec::new();
+            }
+        };
         file.servers
             .into_iter()
             .map(|(server_name, stored)| {
@@ -192,17 +292,24 @@ impl ServerHealthStore {
 /// Redacts common credential patterns before truncating error text for `.server-health.json`.
 pub fn redact_secrets(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut tokens = raw.split_whitespace().peekable();
+    let mut tokens = raw.split_whitespace();
     while let Some(tok) = tokens.next() {
         if !out.is_empty() {
             out.push(' ');
         }
-        let lower = tok.to_ascii_lowercase();
-        if lower == "bearer" || lower == "basic" {
+        let leading_quote = tok.chars().next().filter(|c| *c == '"' || *c == '\'');
+        let stripped_scheme = tok.trim_start_matches(['"', '\'']);
+        if stripped_scheme.eq_ignore_ascii_case("bearer")
+            || stripped_scheme.eq_ignore_ascii_case("basic")
+        {
             out.push_str(tok);
-            if tokens.peek().is_some() {
-                tokens.next();
+            if let Some(next_tok) = tokens.next() {
                 out.push_str(" [REDACTED]");
+                if let Some(q) = leading_quote {
+                    if let Some(q_pos) = next_tok.rfind(q) {
+                        out.push_str(&next_tok[q_pos..]);
+                    }
+                }
             }
             continue;
         }
@@ -242,6 +349,19 @@ pub fn redact_secrets(raw: &str) -> String {
             {
                 out.push_str(&tok[..=sep_pos]);
                 out.push_str("[REDACTED]");
+                if let Some(q) = val.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let after_q = &val[q.len_utf8()..];
+                    if !after_q.contains(q)
+                        && (after_q.eq_ignore_ascii_case("bearer")
+                            || after_q.eq_ignore_ascii_case("basic"))
+                    {
+                        if let Some(next_tok) = tokens.next() {
+                            if let Some(q_pos) = next_tok.rfind(q) {
+                                out.push_str(&next_tok[q_pos..]);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
         }

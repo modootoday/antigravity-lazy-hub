@@ -360,18 +360,52 @@ export function findOnPath({
   return null;
 }
 
-function validateHttpsResponseUrl(requestUrl, res) {
-  if (
-    typeof requestUrl === "string" &&
-    requestUrl.startsWith("https://") &&
-    typeof res.url === "string" &&
-    res.url.length > 0 &&
-    !res.url.startsWith("https://")
-  ) {
-    throw new Error(
-      `Refusing non-HTTPS redirect from ${requestUrl} to ${res.url}`,
-    );
+const MAX_REDIRECT_HOPS = 10;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+export async function fetchHttpsWithManualRedirects(
+  url,
+  { signal, maxRedirects = MAX_REDIRECT_HOPS, fetchImpl = fetch } = {},
+) {
+  let currentUrl = new URL(url);
+  if (currentUrl.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS URL: ${currentUrl.href}`);
   }
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetchImpl(currentUrl.href, {
+      redirect: "manual",
+      signal,
+    });
+
+    if (
+      REDIRECT_STATUS_CODES.has(res.status) ||
+      res.type === "opaqueredirect"
+    ) {
+      await res.body?.cancel().catch(() => {});
+      if (hop >= maxRedirects) {
+        throw new Error(`Too many redirects (>${maxRedirects}) fetching ${url}`);
+      }
+      const location = res.headers?.get?.("location");
+      if (!location) {
+        throw new Error(
+          `Redirect response (${res.status}) missing Location header for ${currentUrl.href}`,
+        );
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.protocol !== "https:") {
+        throw new Error(
+          `Refusing non-HTTPS redirect from ${currentUrl.href} to ${nextUrl.href}`,
+        );
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error(`Too many redirects (>${maxRedirects}) fetching ${url}`);
 }
 
 async function closeWriteStream(stream) {
@@ -401,25 +435,27 @@ async function closeWriteStream(stream) {
   });
 }
 
-async function downloadText(url) {
-  const res = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000),
-  });
-  validateHttpsResponseUrl(url, res);
+async function downloadText(
+  url,
+  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+) {
+  const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
   }
   return res.text();
 }
 
-async function downloadFile(url, destPath, onStreamCreated = null) {
-  const res = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000),
-  });
-  validateHttpsResponseUrl(url, res);
+async function downloadFile(
+  url,
+  destPath,
+  onStreamCreated = null,
+  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+) {
+  const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
   const writeStream = fs.createWriteStream(destPath);
@@ -429,6 +465,7 @@ async function downloadFile(url, destPath, onStreamCreated = null) {
   try {
     await pipeline(Readable.fromWeb(res.body), writeStream);
   } catch (err) {
+    await res.body?.cancel().catch(() => {});
     await closeWriteStream(writeStream);
     throw err;
   }
@@ -436,7 +473,10 @@ async function downloadFile(url, destPath, onStreamCreated = null) {
 
 function runCommand(command, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(command, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
     let stderr = "";
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
@@ -543,12 +583,38 @@ export async function ensureBinary({
     process.stderr.write(
       `[agy-lazy] Downloading ${asset.archiveName} (${asset.tag})...\n`,
     );
-    const [checksumResult, archiveResult] = await Promise.allSettled([
-      downloadText(asset.checksumsUrl),
-      downloadFile(asset.archiveUrl, archivePath, (stream) => {
-        activeWriteStream = stream;
-      }),
-    ]);
+    const downloadController = new AbortController();
+    const downloadTimer = setTimeout(() => {
+      downloadController.abort(new Error("Download timed out after 30000ms"));
+    }, 30_000);
+    if (typeof downloadTimer.unref === "function") {
+      downloadTimer.unref();
+    }
+    let checksumResult;
+    let archiveResult;
+    try {
+      [checksumResult, archiveResult] = await Promise.allSettled([
+        downloadText(asset.checksumsUrl, {
+          signal: downloadController.signal,
+        }).catch((err) => {
+          downloadController.abort(err);
+          throw err;
+        }),
+        downloadFile(
+          asset.archiveUrl,
+          archivePath,
+          (stream) => {
+            activeWriteStream = stream;
+          },
+          { signal: downloadController.signal },
+        ).catch((err) => {
+          downloadController.abort(err);
+          throw err;
+        }),
+      ]);
+    } finally {
+      clearTimeout(downloadTimer);
+    }
     if (checksumResult.status === "rejected") {
       throw checksumResult.reason;
     }
@@ -664,13 +730,29 @@ export const DEFAULT_HMR_MODULE_PATH = path.resolve(
   "agy-lazy-hmr.mjs",
 );
 
-function createPersistentLineBus(stdin) {
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+function createPersistentLineBus(stdin, onOverflow = null) {
   const decoder = new StringDecoder("utf8");
   let remainder = "";
+  let discardingOversizeLine = false;
   const bufferedLines = [];
   let subscriber = null;
   let ended = false;
   let destroyed = false;
+
+  const reportOverflow = (len) => {
+    const msg = `[agy-lazy] stdin NDJSON line exceeded ${MAX_LINE_BYTES} bytes (${len}); discarding oversized line`;
+    if (typeof onOverflow === "function") {
+      onOverflow(msg);
+    } else {
+      try {
+        process.stderr.write(`${msg}\n`);
+      } catch {
+        // Ignore stderr write errors.
+      }
+    }
+  };
 
   const dispatchLine = (line) => {
     if (subscriber && typeof subscriber.onLine === "function") {
@@ -688,7 +770,10 @@ function createPersistentLineBus(stdin) {
       if (line.endsWith("\r")) {
         line = line.slice(0, -1);
       }
-      if (line.trim().length > 0) {
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (lineBytes > MAX_LINE_BYTES) {
+        reportOverflow(lineBytes);
+      } else if (line.trim().length > 0) {
         dispatchLine(line);
       }
       newlineIdx = remainder.indexOf("\n");
@@ -699,8 +784,25 @@ function createPersistentLineBus(stdin) {
     if (chunk === null || chunk === undefined) {
       return;
     }
-    remainder += typeof chunk === "string" ? chunk : decoder.write(chunk);
-    emitLines();
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    if (discardingOversizeLine) {
+      const nlIdx = text.indexOf("\n");
+      if (nlIdx === -1) {
+        return;
+      }
+      remainder = text.slice(nlIdx + 1);
+      discardingOversizeLine = false;
+      emitLines();
+    } else {
+      remainder += text;
+      emitLines();
+    }
+    const remBytes = Buffer.byteLength(remainder, "utf8");
+    if (remBytes > MAX_LINE_BYTES) {
+      reportOverflow(remBytes);
+      remainder = "";
+      discardingOversizeLine = true;
+    }
   };
 
   const triggerEnd = () => {
@@ -708,9 +810,24 @@ function createPersistentLineBus(stdin) {
       return;
     }
     ended = true;
-    remainder += decoder.end();
+    const tail = decoder.end();
+    if (discardingOversizeLine) {
+      const nlIdx = tail.indexOf("\n");
+      if (nlIdx === -1) {
+        remainder = "";
+      } else {
+        remainder = tail.slice(nlIdx + 1);
+        discardingOversizeLine = false;
+      }
+    } else {
+      remainder += tail;
+    }
     emitLines();
-    if (remainder.length > 0) {
+    const remBytes = Buffer.byteLength(remainder, "utf8");
+    if (remBytes > MAX_LINE_BYTES) {
+      reportOverflow(remBytes);
+      remainder = "";
+    } else if (remainder.length > 0) {
       let line = remainder;
       remainder = "";
       if (line.endsWith("\r")) {
@@ -822,10 +939,41 @@ export async function runFixedLoader({
   let seq = 1;
   let loaded = await loadHmrModule(hmrModulePath, seq);
   let currentMod = loaded.mod;
-  const lineBus = createPersistentLineBus(stdin);
+  const lineBus = createPersistentLineBus(stdin, logStderr);
 
   let shutdownRequested = false;
   let activeShutdownFn = null;
+  const trackedChildren = new Set();
+
+  const trackedSpawnChild = (bin, spawnArgs) => {
+    const child = spawnChild(bin, spawnArgs);
+    if (child && typeof child.once === "function") {
+      trackedChildren.add(child);
+      const untrack = () => trackedChildren.delete(child);
+      child.once("exit", untrack);
+      child.once("close", untrack);
+    }
+    return child;
+  };
+
+  const terminateChild = async (child) => {
+    if (
+      !child ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      return;
+    }
+    if (typeof currentMod?.stopChildGracefully === "function") {
+      await currentMod.stopChildGracefully(child, 500, platform);
+    } else {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore already-exited errors.
+      }
+    }
+  };
 
   const signals =
     platform === "win32"
@@ -849,6 +997,7 @@ export async function runFixedLoader({
     cachedInitializeId: undefined,
     cachedInitializedFrame: null,
     pendingQueue: [],
+    suppressedFailedIds: [],
     currentFingerprint: null,
     lastKnownVersion: null,
     crashTimestamps: [],
@@ -864,28 +1013,38 @@ export async function runFixedLoader({
           ? currentMod.defaultInventoryPaths({ args, env })
           : []);
 
-      const result = await currentMod.runHmrSession({
-        args,
-        hmrModulePath,
-        resolveBinary,
-        spawnChild,
-        lineBus,
-        stdout,
-        stderr,
-        pollIntervalMs,
-        drainTimeoutMs,
-        handshakeTimeoutMs,
-        inventoryPaths: effectiveInventoryPaths,
-        manifestCandidates,
-        env,
-        platform,
-        state: handoffState,
-        isShuttingDown: () => shutdownRequested,
-        onShutdownRegister: (fn) => {
-          activeShutdownFn = fn;
-        },
-        helpers: { findOnPath },
-      });
+      let result;
+      try {
+        result = await currentMod.runHmrSession({
+          args,
+          hmrModulePath,
+          resolveBinary,
+          spawnChild: trackedSpawnChild,
+          lineBus,
+          stdout,
+          stderr,
+          pollIntervalMs,
+          drainTimeoutMs,
+          handshakeTimeoutMs,
+          inventoryPaths: effectiveInventoryPaths,
+          manifestCandidates,
+          env,
+          platform,
+          state: handoffState,
+          isShuttingDown: () => shutdownRequested,
+          onShutdownRegister: (fn) => {
+            activeShutdownFn = fn;
+          },
+          helpers: { findOnPath },
+        });
+      } catch (err) {
+        await terminateChild(handoffState.activeChild);
+        handoffState.activeChild = null;
+        for (const child of [...trackedChildren]) {
+          await terminateChild(child);
+        }
+        throw err;
+      }
 
       if (!result || result.action !== "reload_hmr") {
         return result?.code ?? 0;
@@ -897,12 +1056,8 @@ export async function runFixedLoader({
       };
 
       if (shutdownRequested) {
-        if (
-          handoffState.activeChild &&
-          typeof currentMod.stopChildGracefully === "function"
-        ) {
-          await currentMod.stopChildGracefully(handoffState.activeChild, 500);
-        }
+        await terminateChild(handoffState.activeChild);
+        handoffState.activeChild = null;
         return 0;
       }
 
@@ -926,20 +1081,9 @@ export async function runFixedLoader({
       }
     }
   } finally {
-    if (
-      handoffState.activeChild &&
-      handoffState.activeChild.exitCode === null &&
-      handoffState.activeChild.signalCode === null
-    ) {
-      if (typeof currentMod?.stopChildGracefully === "function") {
-        await currentMod.stopChildGracefully(handoffState.activeChild, 500);
-      } else {
-        try {
-          handoffState.activeChild.kill("SIGKILL");
-        } catch {
-          // Ignore already-exited errors.
-        }
-      }
+    await terminateChild(handoffState.activeChild);
+    for (const child of [...trackedChildren]) {
+      await terminateChild(child);
     }
     for (const [sig, handler] of signalHandlers) {
       process.removeListener(sig, handler);

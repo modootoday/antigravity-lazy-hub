@@ -17,9 +17,9 @@ use agy_lazy_discovery::{
     discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
     discover_plugin_rule_demote_targets, discover_plugin_skill_vault_targets,
     is_plugin_manifest_disabled, load_agy_plugin_metadata, measure_plugin_rules_bytes,
-    measure_rule_file_effective_bytes, parse_mcp_config_detailed,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
-    ServerHealthStore,
+    measure_plugin_rules_files, measure_rule_file_effective_bytes, parse_mcp_config_detailed,
+    parse_skill_markdown, read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup,
+    SchemaCache, ServerHealthStore, PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions, OAuthBroker};
 use agy_lazy_telemetry::{
@@ -29,7 +29,7 @@ use agy_lazy_telemetry::{
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -288,10 +288,17 @@ fn build_projection_plan(
         Vec::new()
     };
 
+    let scope_prefix = match scope {
+        ProjectionScope::Global => "global",
+        ProjectionScope::Workspace => "workspace",
+    };
     let verified_cached_servers: BTreeSet<String> = app
         .catalog_items
         .iter()
         .filter(|item| item.kind == CatalogItemKind::McpTool)
+        .filter(|item| {
+            item.source == scope_prefix || item.source.starts_with(&format!("{scope_prefix}:"))
+        })
         .filter_map(|item| item.server_name.clone())
         .collect();
     let mut keep_servers: BTreeSet<String> = pinned_servers
@@ -305,16 +312,24 @@ fn build_projection_plan(
                 .iter()
                 .cloned(),
         )
+        .chain(
+            plugin_capabilities
+                .iter()
+                .flat_map(|cap| cap.oauth_managed_servers.iter().cloned()),
+        )
         .collect();
     keep_servers.insert("agy-lazy".to_string());
-    // Only exclude plugins carrying an explicit `auth.json` bundle (e.g. `stitch`);
+    // Only exclude plugins carrying an explicit `auth.json` or `remote_auth.json` bundle (e.g. `stitch`);
     // ADC/public HTTP servers proven indexable via live `tools/list` (`>= 1` cached tool)
     // can safely proxy through `agy-lazy_hub`.
     let plugins_with_auth: BTreeSet<String> = active_candidates
         .iter()
         .filter(|name| {
             let pdir = config_root.join("plugins").join(name);
-            pdir.join("auth.json").is_file() || pdir.join(".antigravity-plugin/auth.json").is_file()
+            pdir.join("auth.json").is_file()
+                || pdir.join(".antigravity-plugin/auth.json").is_file()
+                || pdir.join("remote_auth.json").is_file()
+                || pdir.join(".antigravity-plugin/remote_auth.json").is_file()
         })
         .cloned()
         .collect();
@@ -324,6 +339,7 @@ fn build_projection_plan(
     let proxy_plugin_mcp_targets = if app.config.adapter.protection.proxy_plugin_mcp_servers {
         discover_plugin_mcp_proxy_targets(
             config_root,
+            scope_prefix,
             &active_candidates,
             &app.config.adapter.protection.proxy_plugin_mcp_exclude,
             &verified_cached_servers,
@@ -456,7 +472,7 @@ fn collect_disabled_plugins(
 
     candidates
         .into_iter()
-        .filter(|plugin| !plugin.trim().is_empty() && plugin != "agy-lazy")
+        .filter(|plugin| !plugin.trim().is_empty() && !plugin.eq_ignore_ascii_case("agy-lazy"))
         .filter(|plugin| !plugin_has_pinned_item(plugin, servers, pinned_items))
         .collect()
 }
@@ -685,7 +701,8 @@ pub fn run_doctor(
         "mcp_config_exists": mcp_config_file.is_file()
     }));
 
-    // 4. Snapshot & vault SHA-256 integrity verification (when snapshot.json exists).
+    // 4. Snapshot & vault SHA-256 integrity verification (when snapshot.json exists),
+    // plus orphaned/malformed inventory.json validation.
     let adapter = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
         config_root.clone(),
         &adapter_cfg,
@@ -693,13 +710,44 @@ pub fn run_doctor(
     );
     match adapter.verify_snapshot_integrity() {
         Ok((entries, vault_entries, vault_links)) => {
-            checks.push(json!({
-                "name": "snapshot_integrity",
-                "ok": true,
-                "entries": entries,
-                "vault_entries": vault_entries,
-                "vault_links": vault_links
-            }));
+            let snap_exists = adapter
+                .snapshot_dir()
+                .join(agy_lazy_adapter::SNAPSHOT_MANIFEST_FILENAME)
+                .is_file();
+            let inv_exists = adapter
+                .snapshot_dir()
+                .join(agy_lazy_adapter::INVENTORY_FILENAME)
+                .exists();
+            match adapter.load_inventory() {
+                Ok(_) if inv_exists && !snap_exists => {
+                    all_ok = false;
+                    checks.push(json!({
+                        "name": "snapshot_integrity",
+                        "ok": false,
+                        "error": format!(
+                            "{}: active inventory.json exists without snapshot.json; refusing to overwrite baseline",
+                            ErrorCode::AdapterSnapshotInvalid.as_str()
+                        )
+                    }));
+                }
+                Ok(_) => {
+                    checks.push(json!({
+                        "name": "snapshot_integrity",
+                        "ok": true,
+                        "entries": entries,
+                        "vault_entries": vault_entries,
+                        "vault_links": vault_links
+                    }));
+                }
+                Err(err) => {
+                    all_ok = false;
+                    checks.push(json!({
+                        "name": "snapshot_integrity",
+                        "ok": false,
+                        "error": format!("{}: {}", err.code.as_str(), err.message)
+                    }));
+                }
+            }
         }
         Err(err) => {
             all_ok = false;
@@ -779,14 +827,9 @@ pub fn run_audit(
                 continue;
             };
             if let Ok(meta) = fs::symlink_metadata(&path) {
-                #[cfg(windows)]
-                let is_link = {
-                    use std::os::windows::fs::MetadataExt;
-                    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
-                };
-                #[cfg(not(windows))]
-                let is_link = meta.file_type().is_symlink();
-                if is_link && path.join("skills").exists() && !name.eq_ignore_ascii_case("agy-lazy")
+                if is_symlink_or_reparse(&meta)
+                    && path.join("skills").exists()
+                    && !name.eq_ignore_ascii_case("agy-lazy")
                 {
                     warnings.push(format!(
                         "skipped junction/symlink plugin '{name}' skills to protect external repo"
@@ -806,7 +849,9 @@ pub fn run_audit(
     // Enabled plugins currently injecting rules/ into the system prompt.
     let enabled_plugins: Vec<String> = all_plugin_names
         .iter()
-        .filter(|name| !plugin_disabled.contains(name.as_str()))
+        .filter(|name| {
+            !plugin_disabled.contains(name.as_str()) && !name.eq_ignore_ascii_case("agy-lazy")
+        })
         .cloned()
         .collect();
     let before_plugins: Vec<String> = all_plugin_names
@@ -814,25 +859,20 @@ pub fn run_audit(
         .filter(|name| {
             !plugin_disabled.contains(name.as_str()) || agy_lazy_disabled.contains(name.as_str())
         })
-        .filter(|name| name.as_str() != "agy-lazy")
+        .filter(|name| !name.eq_ignore_ascii_case("agy-lazy"))
         .cloned()
         .collect();
 
     let active_rules = measure_plugin_rules_bytes(&config_root, &enabled_plugins);
-    let mut before_rules_by_plugin: std::collections::BTreeMap<String, (usize, u64)> =
-        measure_plugin_rules_bytes(&config_root, &before_plugins)
-            .into_iter()
-            .map(|(p, c, b)| (p, (c, b)))
-            .collect();
+    let mut before_rules_files: BTreeMap<String, BTreeMap<String, u64>> =
+        measure_plugin_rules_files(&config_root, &before_plugins);
 
-    // When snapshot backups exist for demoted plugin rules, measure `before_rules_tokens`
-    // from those original pre-demotion backups so audit reflects real savings accurately.
+    // When snapshot backups exist for demoted plugin rules, substitute per-file effective
+    // bytes from the pre-demotion backup so mixed demoted/undemoted plugins stay accurate.
     let snap_dir = adapter.snapshot_dir();
     let snap_path = snap_dir.join("snapshot.json");
     if let Ok(snap_bytes) = fs::read(&snap_path) {
         if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&snap_bytes) {
-            let mut backup_rules_by_plugin: std::collections::BTreeMap<String, (usize, u64)> =
-                std::collections::BTreeMap::new();
             for entry in &manifest.entries {
                 if !entry.original_exists {
                     continue;
@@ -845,7 +885,13 @@ pub fn run_audit(
                 let Some(pname) = parts.next() else {
                     continue;
                 };
-                if parts.next() != Some("rules") || !norm.to_ascii_lowercase().ends_with(".md") {
+                let Some("rules") = parts.next() else {
+                    continue;
+                };
+                let Some(rule_subpath) = parts.next() else {
+                    continue;
+                };
+                if rule_subpath.is_empty() || !norm.to_ascii_lowercase().ends_with(".md") {
                     continue;
                 }
                 if !before_plugins.iter().any(|p| p == pname) {
@@ -854,21 +900,29 @@ pub fn run_audit(
                 let Some(ref backup_name) = entry.backup_file else {
                     continue;
                 };
+                if !is_valid_backup_filename(backup_name) {
+                    warnings.push(format!(
+                        "skipped unsafe rule backup filename '{backup_name}' for '{norm}'"
+                    ));
+                    continue;
+                }
                 let backup_path = snap_dir.join(backup_name);
+                let Ok(meta) = fs::symlink_metadata(&backup_path) else {
+                    continue;
+                };
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    warnings.push(format!(
+                        "skipped symlink or non-file rule backup '{backup_name}' for '{norm}'"
+                    ));
+                    continue;
+                }
                 if let Ok(raw) = fs::read_to_string(&backup_path) {
                     let (_, eff_bytes) =
                         measure_rule_file_effective_bytes(&config_root.join(&norm), &raw);
-                    let slot = backup_rules_by_plugin
+                    before_rules_files
                         .entry(pname.to_string())
-                        .or_insert((0, 0));
-                    slot.0 += 1;
-                    slot.1 = slot.1.saturating_add(eff_bytes);
-                }
-            }
-            for (pname, (_cnt, backed_up_bytes)) in backup_rules_by_plugin {
-                let slot = before_rules_by_plugin.entry(pname).or_insert((0, 0));
-                if backed_up_bytes > slot.1 {
-                    slot.1 = backed_up_bytes;
+                        .or_default()
+                        .insert(norm, eff_bytes);
                 }
             }
         }
@@ -878,14 +932,17 @@ pub fn run_audit(
         .iter()
         .map(|(_, _, b)| PromptAuditCalculator::estimate_bytes_tokens(*b))
         .fold(0u64, u64::saturating_add);
-    let before_rules_tokens: u64 = before_rules_by_plugin
+    let before_rules_tokens: u64 = before_rules_files
         .values()
-        .map(|(_, b)| PromptAuditCalculator::estimate_bytes_tokens(*b))
+        .map(|files| {
+            let total_bytes = files.values().copied().fold(0u64, u64::saturating_add);
+            PromptAuditCalculator::estimate_bytes_tokens(total_bytes)
+        })
         .fold(0u64, u64::saturating_add);
 
     let mut hogs = Vec::new();
     for (pname, file_count, bytes) in &active_rules {
-        if pname == "agy-lazy" {
+        if pname.eq_ignore_ascii_case("agy-lazy") {
             continue;
         }
         let tok = PromptAuditCalculator::estimate_bytes_tokens(*bytes);
@@ -929,6 +986,16 @@ pub fn run_audit(
                     let clean = dir.trim_end_matches('/');
                     if !clean.is_empty() {
                         ids.insert(format!("skill:{clean}"));
+                    }
+                }
+                let target_skill_md = Path::new(&link.target_path).join("SKILL.md");
+                if target_skill_md.is_file() {
+                    if let Ok(raw) = fs::read_to_string(&target_skill_md) {
+                        if let Ok(fm) = parse_skill_markdown(&raw) {
+                            if let Some(fm_name) = fm.name {
+                                ids.insert(format!("skill:{fm_name}"));
+                            }
+                        }
                     }
                 }
             }
@@ -1091,8 +1158,8 @@ pub fn run_audit(
             if let Some(Value::Object(servers)) = root.get("mcpServers") {
                 for (name, spec) in servers {
                     if spec.get("disabled").and_then(Value::as_bool) == Some(true)
-                        || name == "agy-lazy"
-                        || name == "agy-lazy_hub"
+                        || name.eq_ignore_ascii_case("agy-lazy")
+                        || name.eq_ignore_ascii_case("agy-lazy_hub")
                         || name == "hub"
                     {
                         continue;
@@ -1108,7 +1175,7 @@ pub fn run_audit(
             continue;
         }
         let pdir = plugins_dir.join(pname);
-        for rel in ["mcp_config.json", ".antigravity-plugin/mcp_config.json"] {
+        for rel in PLUGIN_MCP_CONFIG_CANDIDATES {
             let mcp_file = pdir.join(rel);
             if !mcp_file.is_file() {
                 continue;
@@ -1180,6 +1247,28 @@ pub fn run_audit(
         warnings,
         generated_at: Some(Utc::now()),
     }))
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_valid_backup_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+        && !name.contains(':')
 }
 
 /// Builds a session-boundary [`OptimizationPlan`] using Exponential-Decay LFU and,
@@ -1648,5 +1737,197 @@ mod tests {
             .pinning
             .pinned
             .contains(&"skill:stale-skill".to_string()));
+    }
+
+    #[test]
+    fn run_audit_substitutes_per_file_rule_backups_without_overwriting_undemoted_files() {
+        use agy_lazy_contracts::{SnapshotEntry, SNAPSHOT_MANIFEST_VERSION};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let config_root = tmp.path().join("global-root");
+        let rules_dir = config_root.join("plugins").join("mix-plug").join("rules");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let demoted_after = "---\ntrigger: model_decision\ndescription: Short pointer\n---\n";
+        let demoted_path = rules_dir.join("demoted.md");
+        fs::write(&demoted_path, demoted_after).unwrap();
+
+        // AGENTS.md is always_on and NOT backed up / demoted in snapshot.json.
+        let kept_body = "Always enforce strict safety checks.\n".repeat(30);
+        let kept_path = rules_dir.join("AGENTS.md");
+        fs::write(&kept_path, &kept_body).unwrap();
+
+        let demoted_before = format!(
+            "---\ntrigger: always_on\ndescription: Short pointer\n---\n\n{}",
+            "Verbose rule instruction.\n".repeat(80)
+        );
+        let (_, orig_demoted_eff) =
+            measure_rule_file_effective_bytes(&demoted_path, &demoted_before);
+        let (_, post_demoted_eff) = measure_rule_file_effective_bytes(&demoted_path, demoted_after);
+        let (_, kept_eff) = measure_rule_file_effective_bytes(&kept_path, &kept_body);
+
+        let app = AppRuntime::load_with_overrides(workspace, None, None, Some(config_root.clone()))
+            .unwrap();
+        let snap_dir = app
+            .adapter(config_root.clone(), ProjectionScope::Global)
+            .snapshot_dir()
+            .to_path_buf();
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let backup_name = "20261227T090000000Z__000_plugins_mix-plug_rules_demoted.md.bak";
+        fs::write(snap_dir.join(backup_name), &demoted_before).unwrap();
+
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261227T090000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![SnapshotEntry {
+                relative_path: "plugins/mix-plug/rules/demoted.md".to_string(),
+                original_exists: true,
+                sha256: Some("a".repeat(64)),
+                backup_file: Some(backup_name.to_string()),
+                backed_up_at: Utc::now(),
+            }],
+            vault_entries: vec![],
+            vault_links: vec![],
+        };
+        fs::write(
+            snap_dir.join("snapshot.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let report = run_audit(&app, ProjectionScope::Global, Some(config_root), None).unwrap();
+        let expected_before =
+            PromptAuditCalculator::estimate_bytes_tokens(orig_demoted_eff + kept_eff);
+        let expected_after =
+            PromptAuditCalculator::estimate_bytes_tokens(post_demoted_eff + kept_eff);
+        assert_eq!(report.before_per_turn.rules_tokens, expected_before);
+        assert_eq!(report.after_per_turn.rules_tokens, expected_after);
+        assert!(report.before_per_turn.rules_tokens > report.after_per_turn.rules_tokens);
+    }
+
+    #[test]
+    fn run_audit_counts_renamed_vaulted_link_as_vaulted() {
+        use agy_lazy_contracts::{SkillDescriptor, VaultLinkEntry, VaultLinkKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let config_root = tmp.path().join("global-root");
+        let target_dir = tmp.path().join("external-repo").join("real-skill");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(
+            target_dir.join("SKILL.md"),
+            "---\nname: renamed-skill\ndescription: External linked skill.\n---\n\n# Body\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load_with_overrides(workspace, None, None, Some(config_root.clone()))
+            .unwrap();
+        let snap_dir = app
+            .adapter(config_root.clone(), ProjectionScope::Global)
+            .snapshot_dir()
+            .to_path_buf();
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let inventory = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Global,
+            baseline_static_tokens: 100,
+            servers: vec![],
+            skills: vec![SkillDescriptor {
+                id: "skill:renamed-skill".to_string(),
+                name: "renamed-skill".to_string(),
+                source: "global".to_string(),
+                summary: "External linked skill.".to_string(),
+                description: "External linked skill.".to_string(),
+                body: "# Body".to_string(),
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 20,
+            }],
+            disabled_plugins: vec![],
+            vaulted_skills: vec![],
+            vaulted_links: vec![VaultLinkEntry {
+                link_type: VaultLinkKind::Junction,
+                relative_path: "skills/alias-folder".to_string(),
+                target_path: target_dir.to_string_lossy().into_owned(),
+                backed_up_at: Some(Utc::now()),
+            }],
+        };
+        fs::write(
+            snap_dir.join("inventory.json"),
+            serde_json::to_vec_pretty(&inventory).unwrap(),
+        )
+        .unwrap();
+
+        let report = run_audit(&app, ProjectionScope::Global, Some(config_root), None).unwrap();
+        assert!(report.before_per_turn.skill_index_tokens > 0);
+        assert_eq!(report.after_per_turn.skill_index_tokens, 0);
+    }
+
+    #[test]
+    fn run_doctor_catches_orphaned_and_malformed_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let agents_dir = workspace.join(".agents");
+        let snap_dir = agents_dir.join(".agy-lazy").join("snapshots");
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        // 1. Orphaned valid inventory.json without snapshot.json.
+        let orphan = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Workspace,
+            baseline_static_tokens: 10,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec![],
+            vaulted_skills: vec![],
+            vaulted_links: vec![],
+        };
+        fs::write(
+            snap_dir.join(agy_lazy_adapter::INVENTORY_FILENAME),
+            serde_json::to_vec_pretty(&orphan).unwrap(),
+        )
+        .unwrap();
+
+        let report = run_doctor(workspace.clone(), None, ProjectionScope::Workspace, None);
+        assert_eq!(report["ok"], json!(false));
+        let snap_check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "snapshot_integrity")
+            .unwrap();
+        assert_eq!(snap_check["ok"], json!(false));
+        assert!(snap_check["error"]
+            .as_str()
+            .unwrap()
+            .contains("inventory.json"));
+
+        // 2. Malformed inventory.json.
+        fs::write(
+            snap_dir.join(agy_lazy_adapter::INVENTORY_FILENAME),
+            b"{malformed",
+        )
+        .unwrap();
+        let report2 = run_doctor(workspace, None, ProjectionScope::Workspace, None);
+        assert_eq!(report2["ok"], json!(false));
+        let snap_check2 = report2["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "snapshot_integrity")
+            .unwrap();
+        assert_eq!(snap_check2["ok"], json!(false));
     }
 }

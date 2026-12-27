@@ -10,9 +10,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// the full rule body verbatim. Idempotent when the file already declares `model_decision`.
 pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &str) -> Vec<u8> {
     let raw = String::from_utf8_lossy(original_bytes);
-    let use_crlf = raw.contains("\r\n");
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_ref());
+    if without_bom.trim().is_empty() {
+        return original_bytes.to_vec();
+    }
+    let use_crlf = without_bom.contains("\r\n");
     let nl = if use_crlf { "\r\n" } else { "\n" };
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = without_bom.replace("\r\n", "\n");
 
     if let Some(after_open) = normalized.strip_prefix("---\n") {
         let mut lines: Vec<&str> = Vec::new();
@@ -37,14 +41,28 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
                         match k.trim() {
                             "trigger" => {
                                 has_trigger = true;
-                                let val = v.trim().trim_matches('"').trim_matches('\'');
+                                let stripped = strip_yaml_inline_comment(v);
+                                let val = unquote_yaml_scalar(stripped);
                                 if val == "model_decision" {
                                     return original_bytes.to_vec();
                                 }
                                 new_fm.push("trigger: model_decision".to_string());
                                 continue;
                             }
-                            "description" => has_desc = true,
+                            "description" => {
+                                let stripped = strip_yaml_inline_comment(v);
+                                let is_block_scalar = matches!(stripped, ">" | "|" | ">-" | "|-");
+                                if is_block_scalar {
+                                    has_desc = true;
+                                } else {
+                                    let val = unquote_yaml_scalar(stripped);
+                                    if val.trim().is_empty() {
+                                        // Replace empty description with synthesized description below.
+                                        continue;
+                                    }
+                                    has_desc = true;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -74,10 +92,68 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
     let desc = synthesize_rule_description(&normalized, plugin_name);
     let header =
         format!("---{nl}trigger: model_decision{nl}description: \"{desc}\"{nl}---{nl}{nl}");
-    let mut out = Vec::with_capacity(header.len() + original_bytes.len());
+    let body_bytes = original_bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(original_bytes);
+    let mut out = Vec::with_capacity(header.len() + body_bytes.len());
     out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(original_bytes);
+    out.extend_from_slice(body_bytes);
     out
+}
+
+/// Strips an unquoted trailing YAML `# ...` comment while preserving `#` inside quotes.
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return trimmed[..i].trim_end();
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    trimmed
+}
+
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
 }
 
 fn synthesize_rule_description(body: &str, plugin_name: &str) -> String {
@@ -122,8 +198,17 @@ pub(crate) fn render_proxied_plugin_mcp_config(
     };
 
     let remove_set: BTreeSet<&str> = proxy_server_names.iter().map(String::as_str).collect();
+    let mut removed_any = false;
     if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
-        servers.retain(|name, _| !remove_set.contains(name.as_str()));
+        let before = servers.len();
+        servers.retain(|name, spec| {
+            let is_disabled = spec.get("disabled").and_then(Value::as_bool) == Some(true);
+            !remove_set.contains(name.as_str()) || is_disabled
+        });
+        removed_any = servers.len() < before;
+    }
+    if !removed_any {
+        return Ok(original_bytes.to_vec());
     }
 
     let mut out = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| {
@@ -192,7 +277,7 @@ pub(crate) fn validate_disable_plugins(disable_plugins: &[String]) -> Result<(),
                 "disable_plugins entry must not be empty",
             ));
         }
-        if trimmed == "agy-lazy" {
+        if trimmed.eq_ignore_ascii_case("agy-lazy") {
             return Err(AgyLazyError::new(
                 ErrorCode::PolicyDenied,
                 "self-plugin 'agy-lazy' must never be disabled",

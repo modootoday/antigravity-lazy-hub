@@ -90,9 +90,19 @@ impl SchemaCache {
         if entry.config_fingerprint != expected_fp {
             return CacheLookup::Miss;
         }
+        if now_unix_ms < entry.cached_at_unix_ms {
+            return CacheLookup::Stale(entry.tools);
+        }
         let age_ms = now_unix_ms.saturating_sub(entry.cached_at_unix_ms);
-        let effective_ttl_ms = if self.ttl_ms == 0 { 0 } else { entry.ttl_ms };
-        if effective_ttl_ms > 0 && age_ms < effective_ttl_ms {
+        let effective_ttl_ms = if self.ttl_ms == 0 {
+            0
+        } else {
+            entry.ttl_ms.min(self.ttl_ms)
+        };
+        if effective_ttl_ms > 0
+            && age_ms < effective_ttl_ms
+            && now_unix_ms <= entry.cached_at_unix_ms.saturating_add(self.ttl_ms)
+        {
             CacheLookup::Hit(entry.tools)
         } else {
             CacheLookup::Stale(entry.tools)
@@ -239,18 +249,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgyLazyError> {
+    use std::io::Write;
+
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| parse_err("invalid cache target filename"))?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = target.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    fs::write(&tmp_path, bytes).map_err(|err| {
-        parse_err(format!(
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(parse_err(format!(
             "failed to write temporary schema cache file '{}': {err}",
             tmp_path.display()
-        ))
-    })?;
+        )));
+    }
     fs::rename(&tmp_path, target).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         parse_err(format!(
