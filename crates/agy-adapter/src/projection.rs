@@ -272,6 +272,114 @@ fn render_plugins_config(pinned: &[&CatalogItem], keep_servers: &[McpServerConfi
     json!({ "entries": entries })
 }
 
+/// Reconciles live `config.json` against the original baseline during an active re-sync:
+/// restores every plugin in `prev_disabled_plugins` to its baseline `enabled` property (or
+/// removes a synthesized `enabled`-only object) while preserving all unrelated live user edits.
+pub(crate) fn reconcile_global_config_baseline(
+    live_bytes: Option<&[u8]>,
+    baseline_bytes: Option<&[u8]>,
+    prev_disabled_plugins: &[String],
+) -> Result<Option<Vec<u8>>, AgyLazyError> {
+    let Some(live) = live_bytes else {
+        return Ok(None);
+    };
+    if prev_disabled_plugins.is_empty() {
+        return Ok(Some(live.to_vec()));
+    }
+
+    let mut live_root: Map<String, Value> = match serde_json::from_slice::<Value>(live) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "existing config.json root must be a JSON object",
+            ));
+        }
+        Err(err) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("existing config.json is not valid JSON: {err}"),
+            ));
+        }
+    };
+
+    let baseline_plugins = baseline_bytes
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|val| val.get("plugins").and_then(Value::as_object).cloned());
+
+    if let Some(live_plugins) = live_root.get_mut("plugins").and_then(Value::as_object_mut) {
+        for plugin in prev_disabled_plugins {
+            let key = plugin.trim();
+            let base_entry = baseline_plugins.as_ref().and_then(|bp| bp.get(key));
+            match base_entry.and_then(Value::as_object) {
+                Some(base_obj) => {
+                    if let Some(live_obj) = live_plugins.get_mut(key).and_then(Value::as_object_mut)
+                    {
+                        match base_obj.get("enabled") {
+                            Some(orig_enabled) => {
+                                live_obj.insert("enabled".to_string(), orig_enabled.clone());
+                            }
+                            None => {
+                                live_obj.remove("enabled");
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let remove_whole = live_plugins
+                        .get(key)
+                        .and_then(Value::as_object)
+                        .is_some_and(|obj| obj.len() == 1 && obj.contains_key("enabled"));
+                    if remove_whole {
+                        live_plugins.remove(key);
+                    } else if let Some(live_obj) =
+                        live_plugins.get_mut(key).and_then(Value::as_object_mut)
+                    {
+                        live_obj.remove("enabled");
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = serde_json::to_vec_pretty(&Value::Object(live_root)).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to serialize reconciled config.json: {err}"),
+        )
+    })?;
+    out.push(b'\n');
+    Ok(Some(out))
+}
+
+/// Ensures pre-existing `disabled: true` servers from `baseline_bytes` are preserved alongside
+/// `live_bytes` `disabled: true` entries during an active re-sync (live wins on conflict).
+pub(crate) fn merge_disabled_mcp_servers(
+    live_bytes: Option<&[u8]>,
+    baseline_bytes: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let mut merged = Map::new();
+    for src in [baseline_bytes, live_bytes].into_iter().flatten() {
+        if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(src) {
+            if let Some(Value::Object(servers)) = root.get("mcpServers") {
+                for (name, spec) in servers {
+                    if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                        merged.insert(name.clone(), spec.clone());
+                    }
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        return live_bytes.map(|b| b.to_vec());
+    }
+    let mut root = Map::new();
+    root.insert("mcpServers".to_string(), Value::Object(merged));
+    let mut out = serde_json::to_vec_pretty(&Value::Object(root)).ok()?;
+    out.push(b'\n');
+    Some(out)
+}
+
 /// Non-destructively merges `plugins.<name>.enabled = false` into an existing global `config.json`
 /// object while preserving all unrelated top-level and plugin keys.
 fn merge_global_config(

@@ -460,21 +460,27 @@ fn all_error_codes_match_canonical_regex_and_envelope_schema() {
 fn snapshot_manifest_schema_and_path_traversal_validation() {
     let schema = load_schema("snapshot.schema.json");
     let sha = "a".repeat(64);
+    let ts = Utc.with_ymd_and_hms(2026, 12, 26, 19, 40, 0).unwrap();
+    let updated_ts = Utc.with_ymd_and_hms(2026, 12, 26, 19, 45, 0).unwrap();
     let manifest = SnapshotManifest {
         version: SNAPSHOT_MANIFEST_VERSION,
-        created_at: Utc.with_ymd_and_hms(2026, 12, 26, 19, 40, 0).unwrap(),
+        snapshot_id: "20261226T194000000Z".to_string(),
+        created_at: ts,
+        updated_at: updated_ts,
         entries: vec![
             SnapshotEntry {
                 relative_path: "mcp_config.json".to_string(),
                 original_exists: true,
                 sha256: Some(sha),
-                backup_file: Some("000-mcp_config.json.bak".to_string()),
+                backup_file: Some("20261226T194000000Z__000_mcp_config.json.bak".to_string()),
+                backed_up_at: ts,
             },
             SnapshotEntry {
                 relative_path: "plugins.json".to_string(),
                 original_exists: false,
                 sha256: None,
                 backup_file: None,
+                backed_up_at: ts,
             },
         ],
         vault_entries: vec![VaultSnapshotEntry {
@@ -482,17 +488,67 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
             vault_rel_path: "vault/skills/loose-skill/SKILL.md".to_string(),
             sha256: "c".repeat(64),
             size_bytes: 128,
+            backed_up_at: ts,
         }],
         vault_links: vec![VaultLinkEntry {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling-link".to_string(),
             target_path: r"C:\Users\alice\.gemini\config\plugins\missing\skills\foo".to_string(),
+            backed_up_at: Some(ts),
         }],
     };
 
     manifest.validate().expect("valid manifest must pass");
     let val = serde_json::to_value(&manifest).unwrap();
     assert_valid(&schema, &val, "SnapshotManifest");
+
+    // Zero-legacy check: v1 manifest JSON must be rejected by both schema and Rust.
+    let v1_legacy = json!({
+        "version": 1,
+        "created_at": "2026-12-26T19:40:00Z",
+        "entries": [{
+            "relative_path": "plugins.json",
+            "original_exists": false,
+            "sha256": null,
+            "backup_file": null
+        }]
+    });
+    assert_invalid(&schema, &v1_legacy, "legacy v1 snapshot rejected by schema");
+    assert!(
+        serde_json::from_value::<SnapshotManifest>(v1_legacy).is_err(),
+        "legacy v1 snapshot must be rejected by Rust serde"
+    );
+
+    let mut bad_id = manifest.clone();
+    bad_id.snapshot_id = "../escape".to_string();
+    assert_eq!(
+        bad_id.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&bad_id).unwrap(),
+        "invalid snapshot_id rejected by schema",
+    );
+
+    let mut inverted_ts = manifest.clone();
+    inverted_ts.updated_at = Utc.with_ymd_and_hms(2026, 12, 26, 19, 39, 0).unwrap();
+    assert_eq!(
+        inverted_ts.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+
+    let mut missing_link_ts = manifest.clone();
+    missing_link_ts.vault_links[0].backed_up_at = None;
+    assert_eq!(
+        missing_link_ts.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&missing_link_ts).unwrap(),
+        "vault_links missing backed_up_at rejected by snapshot schema",
+    );
 
     let mut traversal = manifest.clone();
     traversal.entries[1].relative_path = "../escape.json".to_string();
@@ -645,6 +701,7 @@ fn managed_inventory_schema_and_validation() {
             link_type: VaultLinkKind::Symlink,
             relative_path: "skills/cua-driver".to_string(),
             target_path: "/opt/skills/cua-driver".to_string(),
+            backed_up_at: Some(Utc.with_ymd_and_hms(2026, 12, 26, 21, 30, 0).unwrap()),
         }],
     };
 
@@ -782,6 +839,7 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling".to_string(),
             target_path: r"C:\does\not\exist\skill".to_string(),
+            backed_up_at: None,
         }],
         estimated_tokens_before: 5_000,
         estimated_tokens_after: 400,
@@ -800,11 +858,13 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling-win".to_string(),
             target_path: r"C:\nonexistent\plugins\arks\skills\arks-merge-order".to_string(),
+            backed_up_at: None,
         },
         VaultLinkEntry {
             link_type: VaultLinkKind::Symlink,
             relative_path: "skills/dangling-posix".to_string(),
             target_path: "/nonexistent/plugins/cua-driver".to_string(),
+            backed_up_at: None,
         },
     ];
     for entry in &valid_cases {
@@ -835,6 +895,7 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: rel.to_string(),
             target_path: r"C:\safe\target".to_string(),
+            backed_up_at: None,
         };
         assert_eq!(
             entry.validate().unwrap_err().code,
@@ -870,6 +931,7 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/ok".to_string(),
             target_path: target.to_string(),
+            backed_up_at: None,
         };
         assert_eq!(
             entry.validate().unwrap_err().code,

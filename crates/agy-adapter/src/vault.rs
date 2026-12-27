@@ -6,6 +6,7 @@ use agy_lazy_contracts::{
     AgyLazyError, ErrorCode, ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
     VaultedSkillEntry,
 };
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -305,6 +306,7 @@ pub(crate) fn prepare_vault_plans(
     config_root: &Path,
     snapshot_dir: &Path,
     dir_names: &[String],
+    backed_up_at: DateTime<Utc>,
 ) -> Result<(Vec<PreparedVaultSkill>, Vec<String>), AgyLazyError> {
     let mut unique = BTreeSet::new();
     for name in dir_names {
@@ -388,6 +390,7 @@ pub(crate) fn prepare_vault_plans(
                 vault_rel_path,
                 sha256: sha.clone(),
                 size_bytes: bytes.len() as u64,
+                backed_up_at,
             });
             files.push(PreparedVaultFile {
                 vault_path,
@@ -740,7 +743,7 @@ pub(crate) fn preview_vault_link_dirs(
     config_root: &Path,
     dir_names: &[String],
 ) -> Result<(Vec<VaultLinkEntry>, Vec<String>), AgyLazyError> {
-    let (plans, warnings) = prepare_vault_link_plans(config_root, dir_names)?;
+    let (plans, warnings) = prepare_vault_link_plans(config_root, dir_names, None)?;
     let entries = plans.into_iter().map(|p| p.entry).collect();
     Ok((entries, warnings))
 }
@@ -751,6 +754,7 @@ pub(crate) fn preview_vault_link_dirs(
 pub(crate) fn prepare_vault_link_plans(
     config_root: &Path,
     dir_names: &[String],
+    backed_up_at: Option<DateTime<Utc>>,
 ) -> Result<(Vec<PreparedVaultLink>, Vec<String>), AgyLazyError> {
     let mut unique = BTreeSet::new();
     for name in dir_names {
@@ -792,6 +796,7 @@ pub(crate) fn prepare_vault_link_plans(
             link_type,
             relative_path: rel_path,
             target_path,
+            backed_up_at,
         };
         entry.validate()?;
 

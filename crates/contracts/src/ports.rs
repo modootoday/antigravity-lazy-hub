@@ -4,7 +4,9 @@ use crate::catalog::{
 };
 use crate::error::AgyLazyError;
 use crate::meta_tools::{LazyFindInput, LazyFindOutput};
-use crate::snapshot::{ManagedInventory, ProjectionPlan, SnapshotManifest, SyncDryRunReport};
+use crate::snapshot::{
+    ManagedInventory, ProjectionPlan, SnapshotManifest, SnapshotSummary, SyncDryRunReport,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -105,6 +107,8 @@ pub trait AdapterProjectionPort: Send + Sync {
     fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError>;
     fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError>;
     fn restore(&self) -> Result<SnapshotManifest, AgyLazyError>;
+    fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>, AgyLazyError>;
+    fn restore_snapshot(&self, snapshot_id: &str) -> Result<SnapshotManifest, AgyLazyError>;
 }
 
 /// Port for persisting and reading telemetry usage events.

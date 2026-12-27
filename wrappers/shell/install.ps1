@@ -1,8 +1,10 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.5",
-  [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin")
+  [string]$Version = "0.1.0-rc.6",
+  [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin"),
+  [string]$PluginDir = (Join-Path $HOME ".gemini\config\plugins\agy-lazy"),
+  [switch]$NoPluginUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -110,6 +112,34 @@ try {
   }
 
   Write-Host "Installed agy-lazy $Version to $binDest"
+
+  # In-place live plugin update (never renames $PluginDir so Antigravity directory watchers stay unblocked).
+  # Writes .antigravity-plugin\plugin.json LAST so Layer 2/3 HMR reloads cleanly once companion files are in place.
+  if (-not $NoPluginUpdate -and (Test-Path -LiteralPath (Join-Path $PluginDir ".antigravity-plugin\plugin.json") -PathType Leaf)) {
+    $pluginSrc = Join-Path $extractDir (Join-Path $dirName "plugin")
+    if (Test-Path -LiteralPath $pluginSrc -PathType Container) {
+      $pluginFiles = @(
+        "assets\logo.svg",
+        "rules\AGENTS.md",
+        "mcp_config.json",
+        "scripts\agy-lazy-mcp.mjs",
+        "scripts\agy-lazy-hmr.mjs",
+        ".antigravity-plugin\plugin.json"
+      )
+      foreach ($relFile in $pluginFiles) {
+        $srcFile = Join-Path $pluginSrc $relFile
+        if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
+          $dstFile = Join-Path $PluginDir $relFile
+          $dstParent = Split-Path -Parent $dstFile
+          if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+          }
+          Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+        }
+      }
+      Write-Host "Updated Antigravity plugin in-place at $PluginDir ($Version); running HMR will hot-reload automatically."
+    }
+  }
 
   $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
   if ($pathEntries -notcontains $InstallDir.TrimEnd('\')) {

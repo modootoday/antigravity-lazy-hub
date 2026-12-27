@@ -1,8 +1,11 @@
 use crate::integrity::{
-    atomic_write_bytes, make_backup_filename, resolve_contained_path, sha256_hex,
-    validate_manifest_strict, validate_safe_relative_path,
+    atomic_write_bytes, generate_snapshot_id, make_backup_filename, resolve_contained_path,
+    sha256_hex, validate_manifest_strict, validate_safe_relative_path, SNAPSHOT_HISTORY_DIR,
 };
-use crate::projection::{render_projected_file, validate_disable_plugins};
+use crate::projection::{
+    merge_disabled_mcp_servers, reconcile_global_config_baseline, render_projected_file,
+    validate_disable_plugins,
+};
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
     apply_vault_links_restore, apply_vault_restore, detect_duplicate_direct_skill_warnings,
@@ -11,12 +14,12 @@ use crate::vault::{
     verify_vault_for_restore, verify_vault_links_for_restore, write_and_verify_vault,
 };
 use agy_lazy_contracts::{
-    AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory,
-    McpServerConfig, PinTier, ProjectionPlan, ProjectionScope, SnapshotEntry, SnapshotManifest,
-    SyncDryRunReport, SNAPSHOT_MANIFEST_VERSION,
+    validate_snapshot_id, AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode,
+    ManagedInventory, McpServerConfig, PinTier, ProjectionPlan, ProjectionScope, SnapshotEntry,
+    SnapshotManifest, SnapshotSummary, SyncDryRunReport, SNAPSHOT_MANIFEST_VERSION,
 };
 use chrono::Utc;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -106,360 +109,12 @@ impl AntigravityAdapter {
         }
         Ok(())
     }
-}
 
-fn validate_inventory_strict(inventory: &ManagedInventory) -> Result<(), AgyLazyError> {
-    inventory.validate()?;
-    for plugin in &inventory.disabled_plugins {
-        if plugin.trim() == "agy-lazy" {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                "self-plugin 'agy-lazy' must never appear in disabled_plugins",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn build_effective_keep_servers(
-    meta_server_name: &str,
-    pinned_servers: &[McpServerConfig],
-    inventory_servers: &[McpServerConfig],
-    keep_server_names: &BTreeSet<String>,
-) -> Vec<McpServerConfig> {
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut out = Vec::new();
-    for server in pinned_servers {
-        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
-            continue;
-        }
-        if seen.insert(server.name.clone()) {
-            out.push(server.clone());
-        }
-    }
-    for server in inventory_servers {
-        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
-            continue;
-        }
-        if keep_server_names.contains(&server.name) && seen.insert(server.name.clone()) {
-            out.push(server.clone());
-        }
-    }
-    out
-}
-
-impl AdapterProjectionPort for AntigravityAdapter {
-    fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError> {
-        self.validate_target_files()?;
-        validate_disable_plugins(&plan.disable_plugins)?;
-        validate_inventory_strict(&plan.inventory)?;
-
-        let protection = evaluate_protection(plan);
-        let effective_keep_servers = build_effective_keep_servers(
-            &plan.meta_server.name,
-            &plan.pinned_servers,
-            &plan.inventory.servers,
-            &protection.keep_server_names,
-        );
-
-        let (vault_plans, vault_warnings) =
-            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
-                prepare_vault_plans(
-                    &self.config_root,
-                    &self.snapshot_dir,
-                    &plan.vault_skill_dirs,
-                )?
-            } else {
-                (Vec::new(), Vec::new())
-            };
-        let (vault_link_plans, vault_link_warnings) =
-            if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
-                prepare_vault_link_plans(&self.config_root, &plan.vault_link_dirs)?
-            } else {
-                (Vec::new(), Vec::new())
-            };
-        let dup_skill_warnings = detect_duplicate_direct_skill_warnings(
-            &self.config_root,
-            plan,
-            &protection.disable_plugins,
-        );
-        for warning in vault_warnings
-            .into_iter()
-            .chain(vault_link_warnings)
-            .chain(dup_skill_warnings)
-        {
-            eprintln!("agy-lazy: warning: {warning}");
-        }
-
-        fs::create_dir_all(&self.snapshot_dir).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!(
-                    "failed to create snapshot directory '{}': {err}",
-                    self.snapshot_dir.display()
-                ),
-            )
-        })?;
-
-        let mut entries = Vec::with_capacity(self.target_files.len());
-        let mut projections = Vec::with_capacity(self.target_files.len());
-
-        let include_meta_server = !(plan.scope == ProjectionScope::Global
-            && self
-                .config_root
-                .join("plugins")
-                .join("agy-lazy")
-                .join("mcp_config.json")
-                .is_file());
-
-        for (idx, rel_path) in self.target_files.iter().enumerate() {
-            let target_path = resolve_contained_path(&self.config_root, rel_path)?;
-            let existing_bytes = if target_path.exists() {
-                Some(fs::read(&target_path).map_err(|err| {
-                    AgyLazyError::new(
-                        ErrorCode::AdapterIoError,
-                        format!(
-                            "failed to read target file '{}': {err}",
-                            target_path.display()
-                        ),
-                    )
-                })?)
-            } else {
-                None
-            };
-
-            let projected_bytes = render_projected_file(
-                rel_path,
-                plan,
-                existing_bytes.as_deref(),
-                &effective_keep_servers,
-                &protection.disable_plugins,
-                include_meta_server,
-            )?;
-            projections.push((target_path, projected_bytes));
-
-            if let Some(original_bytes) = existing_bytes {
-                let digest = sha256_hex(&original_bytes);
-                let backup_file = make_backup_filename(idx, rel_path);
-                let backup_path = resolve_contained_path(&self.snapshot_dir, &backup_file)?;
-                atomic_write_bytes(&backup_path, &original_bytes)?;
-
-                entries.push(SnapshotEntry {
-                    relative_path: rel_path.clone(),
-                    original_exists: true,
-                    sha256: Some(digest),
-                    backup_file: Some(backup_file),
-                });
-            } else {
-                entries.push(SnapshotEntry {
-                    relative_path: rel_path.clone(),
-                    original_exists: false,
-                    sha256: None,
-                    backup_file: None,
-                });
-            }
-        }
-
-        // Copy and SHA-256 verify all vaulted files BEFORE writing manifests or removing originals.
-        write_and_verify_vault(&vault_plans)?;
-
-        let mut vault_entries = Vec::new();
-        let mut vaulted_skills = Vec::new();
-        for vp in &vault_plans {
-            vault_entries.extend(vp.snapshot_entries.clone());
-            vaulted_skills.push(vp.skill_entry.clone());
-        }
-        let vault_links: Vec<_> = vault_link_plans.iter().map(|p| p.entry.clone()).collect();
-
-        let mut persisted_inventory = plan.inventory.clone();
-        persisted_inventory.disabled_plugins = protection.disable_plugins.clone();
-        persisted_inventory.vaulted_skills = vaulted_skills;
-        persisted_inventory.vaulted_links = vault_links.clone();
-        validate_inventory_strict(&persisted_inventory)?;
-
-        let manifest = SnapshotManifest {
-            version: SNAPSHOT_MANIFEST_VERSION,
-            created_at: Utc::now(),
-            entries,
-            vault_entries,
-            vault_links,
-        };
-        validate_manifest_strict(&manifest)?;
-
-        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to serialize snapshot manifest: {err}"),
-            )
-        })?;
-        manifest_bytes.push(b'\n');
-
-        let mut inventory_bytes =
-            serde_json::to_vec_pretty(&persisted_inventory).map_err(|err| {
-                AgyLazyError::new(
-                    ErrorCode::AdapterIoError,
-                    format!("failed to serialize managed inventory: {err}"),
-                )
-            })?;
-        inventory_bytes.push(b'\n');
-
-        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
-        let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
-        atomic_write_bytes(&manifest_path, &manifest_bytes)?;
-        atomic_write_bytes(&inventory_path, &inventory_bytes)?;
-
-        // Remove originals and unlink reparse-point links ONLY AFTER vault copies and manifests
-        // are committed.
-        remove_vaulted_originals(&vault_plans)?;
-        unlink_vaulted_links(&vault_link_plans)?;
-
-        for (target_path, projected_bytes) in projections {
-            atomic_write_bytes(&target_path, &projected_bytes)?;
-        }
-
-        tracing::debug!(
-            snapshot = %manifest_path.display(),
-            inventory = %inventory_path.display(),
-            count = manifest.entries.len(),
-            vaulted = manifest.vault_entries.len(),
-            "agy-lazy sync projection complete"
-        );
-        Ok(manifest)
-    }
-
-    fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError> {
-        let protection = evaluate_protection(plan);
-        let mut warnings = Vec::new();
-
-        let would_vault_skills =
-            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
-                let (valid, vault_warnings) =
-                    preview_vault_skill_dirs(&self.config_root, &plan.vault_skill_dirs)?;
-                warnings.extend(vault_warnings);
-                valid
-            } else {
-                Vec::new()
-            };
-
-        let would_vault_links = if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
-            let (valid_links, link_warnings) =
-                preview_vault_link_dirs(&self.config_root, &plan.vault_link_dirs)?;
-            warnings.extend(link_warnings);
-            valid_links
-        } else {
-            Vec::new()
-        };
-
-        warnings.extend(detect_duplicate_direct_skill_warnings(
-            &self.config_root,
-            plan,
-            &protection.disable_plugins,
-        ));
-
-        if self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME).exists() {
-            warnings.push(
-                "existing snapshot.json detected; running sync will overwrite the current snapshot"
-                    .to_string(),
-            );
-        }
-
-        let mut proxy_set = BTreeSet::new();
-        for server in &plan.inventory.servers {
-            if !protection.keep_server_names.contains(&server.name) {
-                proxy_set.insert(server.name.clone());
-            }
-        }
-        let would_proxy_servers: Vec<String> = proxy_set.into_iter().collect();
-
-        let protected_plugin_names: BTreeSet<&str> = protection
-            .protected_plugins
-            .iter()
-            .map(|r| r.plugin_name.as_str())
-            .collect();
-
-        let mut pinned_skill_ids = BTreeSet::new();
-        let mut pinned_tokens = 0u64;
-        for item in &plan.pinned_items {
-            if item.tier == PinTier::Pinned {
-                pinned_tokens = pinned_tokens.saturating_add(item.estimated_tokens);
-                pinned_skill_ids.insert(item.id.as_str());
-            }
-        }
-
-        let mut protected_skill_tokens = 0u64;
-        for skill in &plan.inventory.skills {
-            if pinned_skill_ids.contains(skill.id.as_str()) {
-                continue;
-            }
-            if let Some(plugin_name) = extract_source_plugin(&skill.source) {
-                if protected_plugin_names.contains(plugin_name) {
-                    protected_skill_tokens =
-                        protected_skill_tokens.saturating_add(skill.estimated_tokens);
-                }
-            }
-        }
-
-        let retained_non_meta_servers = protection
-            .keep_server_names
-            .iter()
-            .filter(|name| name.as_str() != plan.meta_server.name.as_str())
-            .count() as u64;
-        let retained_server_tokens =
-            retained_non_meta_servers.saturating_mul(RETAINED_SERVER_OVERHEAD_TOKENS);
-
-        let before = plan.inventory.baseline_static_tokens;
-        let after = META_TOOL_OVERHEAD_TOKENS
-            .saturating_add(pinned_tokens)
-            .saturating_add(protected_skill_tokens)
-            .saturating_add(retained_server_tokens);
-        let saved = i64::try_from(before)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(after).unwrap_or(i64::MAX));
-
-        Ok(SyncDryRunReport {
-            scope: plan.scope,
-            would_disable_plugins: protection.disable_plugins,
-            protected_plugins: protection.protected_plugins,
-            would_proxy_servers,
-            whitelisted_servers: protection.whitelisted_servers,
-            would_vault_skills,
-            would_vault_links,
-            estimated_tokens_before: before,
-            estimated_tokens_after: after,
-            estimated_tokens_saved: saved,
-            warnings,
-        })
-    }
-
-    fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError> {
-        let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
-        let bytes = match fs::read(&inventory_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(AgyLazyError::new(
-                    ErrorCode::AdapterIoError,
-                    format!(
-                        "failed to read managed inventory '{}': {err}",
-                        inventory_path.display()
-                    ),
-                ));
-            }
-        };
-
-        let inventory: ManagedInventory = serde_json::from_slice(&bytes).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                format!("malformed managed inventory: {err}"),
-            )
-        })?;
-        validate_inventory_strict(&inventory)?;
-        Ok(Some(inventory))
-    }
-
-    fn restore(&self) -> Result<SnapshotManifest, AgyLazyError> {
-        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
-        let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
+    fn restore_from_manifest_path(
+        &self,
+        manifest_path: &Path,
+    ) -> Result<SnapshotManifest, AgyLazyError> {
+        let manifest_bytes = fs::read(manifest_path).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
@@ -581,11 +236,666 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         tracing::debug!(
             snapshot = %manifest_path.display(),
+            snapshot_id = %manifest.snapshot_id,
             count = manifest.entries.len(),
             vaulted = manifest.vault_entries.len(),
             "agy-lazy restore complete"
         );
         Ok(manifest)
+    }
+
+    fn verify_active_resync_state(
+        &self,
+        manifest_path: &Path,
+        inventory_path: &Path,
+    ) -> Result<ActiveResyncState, AgyLazyError> {
+        let manifest_bytes = fs::read(manifest_path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "failed to read existing snapshot manifest '{}': {err}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let manifest: SnapshotManifest =
+            serde_json::from_slice(&manifest_bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("malformed existing snapshot manifest: {err}"),
+                )
+            })?;
+        validate_manifest_strict(&manifest)?;
+
+        let inv_bytes = fs::read(inventory_path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "failed to read existing managed inventory '{}': {err}",
+                    inventory_path.display()
+                ),
+            )
+        })?;
+        let inventory: ManagedInventory = serde_json::from_slice(&inv_bytes).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("malformed existing managed inventory: {err}"),
+            )
+        })?;
+        validate_inventory_strict(&inventory)?;
+
+        let mut baseline_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut entries_by_key: BTreeMap<String, SnapshotEntry> = BTreeMap::new();
+        for entry in &manifest.entries {
+            let key = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
+            if entry.original_exists {
+                let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!("missing backup_file for '{}'", entry.relative_path),
+                    )
+                })?;
+                let expected_sha = entry.sha256.as_deref().ok_or_else(|| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!("missing sha256 for '{}'", entry.relative_path),
+                    )
+                })?;
+                let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
+                let bytes = fs::read(&backup_path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "missing or unreadable baseline backup '{}': {err}",
+                            backup_path.display()
+                        ),
+                    )
+                })?;
+                if self.verify_checksums_on_restore {
+                    let actual_sha = sha256_hex(&bytes);
+                    if actual_sha != expected_sha {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::AdapterChecksumMismatch,
+                            format!(
+                                "baseline SHA-256 mismatch for '{}' (backup '{}'): expected {expected_sha}, got {actual_sha}",
+                                entry.relative_path, backup_name
+                            ),
+                        ));
+                    }
+                }
+                baseline_bytes.insert(key.clone(), bytes);
+            }
+            entries_by_key.insert(key, entry.clone());
+        }
+
+        // Fail closed if any previously vaulted file is missing or corrupted before re-syncing.
+        let _ = verify_vault_for_restore(
+            &self.config_root,
+            &self.snapshot_dir,
+            &manifest.vault_entries,
+            self.verify_checksums_on_restore,
+        )?;
+
+        Ok(ActiveResyncState {
+            manifest,
+            inventory,
+            baseline_bytes,
+            entries_by_key,
+        })
+    }
+}
+
+struct ActiveResyncState {
+    manifest: SnapshotManifest,
+    inventory: ManagedInventory,
+    baseline_bytes: BTreeMap<String, Vec<u8>>,
+    entries_by_key: BTreeMap<String, SnapshotEntry>,
+}
+
+fn validate_inventory_strict(inventory: &ManagedInventory) -> Result<(), AgyLazyError> {
+    inventory.validate()?;
+    for plugin in &inventory.disabled_plugins {
+        if plugin.trim() == "agy-lazy" {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "self-plugin 'agy-lazy' must never appear in disabled_plugins",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_effective_keep_servers(
+    meta_server_name: &str,
+    pinned_servers: &[McpServerConfig],
+    inventory_servers: &[McpServerConfig],
+    keep_server_names: &BTreeSet<String>,
+) -> Vec<McpServerConfig> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for server in pinned_servers {
+        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
+            continue;
+        }
+        if seen.insert(server.name.clone()) {
+            out.push(server.clone());
+        }
+    }
+    for server in inventory_servers {
+        if server.name == meta_server_name || extract_source_plugin(&server.source).is_some() {
+            continue;
+        }
+        if keep_server_names.contains(&server.name) && seen.insert(server.name.clone()) {
+            out.push(server.clone());
+        }
+    }
+    out
+}
+
+impl AdapterProjectionPort for AntigravityAdapter {
+    fn sync(&self, plan: &ProjectionPlan) -> Result<SnapshotManifest, AgyLazyError> {
+        self.validate_target_files()?;
+        validate_disable_plugins(&plan.disable_plugins)?;
+        validate_inventory_strict(&plan.inventory)?;
+
+        let now = Utc::now();
+        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
+        let active_resync = match (inventory_path.exists(), manifest_path.exists()) {
+            (true, false) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "active inventory.json exists without snapshot.json; refusing to overwrite baseline",
+                ));
+            }
+            (true, true) => Some(self.verify_active_resync_state(&manifest_path, &inventory_path)?),
+            (false, _) => None,
+        };
+
+        let protection = evaluate_protection(plan);
+        let effective_keep_servers = build_effective_keep_servers(
+            &plan.meta_server.name,
+            &plan.pinned_servers,
+            &plan.inventory.servers,
+            &protection.keep_server_names,
+        );
+
+        let (vault_plans, vault_warnings) =
+            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
+                prepare_vault_plans(
+                    &self.config_root,
+                    &self.snapshot_dir,
+                    &plan.vault_skill_dirs,
+                    now,
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let (vault_link_plans, vault_link_warnings) =
+            if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
+                prepare_vault_link_plans(&self.config_root, &plan.vault_link_dirs, Some(now))?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let dup_skill_warnings = detect_duplicate_direct_skill_warnings(
+            &self.config_root,
+            plan,
+            &protection.disable_plugins,
+        );
+        for warning in vault_warnings
+            .into_iter()
+            .chain(vault_link_warnings)
+            .chain(dup_skill_warnings)
+        {
+            eprintln!("agy-lazy: warning: {warning}");
+        }
+
+        fs::create_dir_all(&self.snapshot_dir).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to create snapshot directory '{}': {err}",
+                    self.snapshot_dir.display()
+                ),
+            )
+        })?;
+
+        let (baseline_snapshot_id, baseline_created_at, checkpoint_id) = match active_resync {
+            Some(ref resync) => (
+                resync.manifest.snapshot_id.clone(),
+                resync.manifest.created_at,
+                generate_snapshot_id(&self.snapshot_dir, now),
+            ),
+            None => {
+                let id = generate_snapshot_id(&self.snapshot_dir, now);
+                (id.clone(), now, id)
+            }
+        };
+
+        let mut entries = Vec::with_capacity(self.target_files.len());
+        let mut covered_keys: HashSet<String> = HashSet::new();
+        let mut projections = Vec::with_capacity(self.target_files.len());
+        let mut pending_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+
+        let include_meta_server = !(plan.scope == ProjectionScope::Global
+            && self
+                .config_root
+                .join("plugins")
+                .join("agy-lazy")
+                .join("mcp_config.json")
+                .is_file());
+
+        for (idx, rel_path) in self.target_files.iter().enumerate() {
+            let key = rel_path.replace('\\', "/").to_ascii_lowercase();
+            covered_keys.insert(key.clone());
+            let target_path = resolve_contained_path(&self.config_root, rel_path)?;
+            let live_bytes = if target_path.exists() {
+                Some(fs::read(&target_path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to read target file '{}': {err}",
+                            target_path.display()
+                        ),
+                    )
+                })?)
+            } else {
+                None
+            };
+
+            let file_name = key.rsplit('/').next().unwrap_or(key.as_str());
+            let projected_bytes = if let Some(ref resync) = active_resync {
+                let baseline_ref = resync.baseline_bytes.get(&key).map(Vec::as_slice);
+                let effective_existing: Option<Vec<u8>> = match file_name {
+                    "config.json" => reconcile_global_config_baseline(
+                        live_bytes.as_deref(),
+                        baseline_ref,
+                        &resync.inventory.disabled_plugins,
+                    )?,
+                    "mcp_config.json" => {
+                        merge_disabled_mcp_servers(live_bytes.as_deref(), baseline_ref)
+                    }
+                    _ => live_bytes.clone(),
+                };
+                render_projected_file(
+                    rel_path,
+                    plan,
+                    effective_existing.as_deref(),
+                    &effective_keep_servers,
+                    &protection.disable_plugins,
+                    include_meta_server,
+                )?
+            } else {
+                render_projected_file(
+                    rel_path,
+                    plan,
+                    live_bytes.as_deref(),
+                    &effective_keep_servers,
+                    &protection.disable_plugins,
+                    include_meta_server,
+                )?
+            };
+            projections.push((target_path, projected_bytes));
+
+            if let Some(preserved) = active_resync
+                .as_ref()
+                .and_then(|resync| resync.entries_by_key.get(&key))
+            {
+                // Preserve original pre-first-sync backup entry & backed_up_at timestamp verbatim.
+                entries.push(preserved.clone());
+            } else if let Some(original_bytes) = live_bytes {
+                let digest = sha256_hex(&original_bytes);
+                let backup_file = make_backup_filename(&checkpoint_id, idx, rel_path);
+                let backup_path = resolve_contained_path(&self.snapshot_dir, &backup_file)?;
+                pending_backups.push((backup_path, original_bytes));
+
+                entries.push(SnapshotEntry {
+                    relative_path: rel_path.clone(),
+                    original_exists: true,
+                    sha256: Some(digest),
+                    backup_file: Some(backup_file),
+                    backed_up_at: now,
+                });
+            } else {
+                entries.push(SnapshotEntry {
+                    relative_path: rel_path.clone(),
+                    original_exists: false,
+                    sha256: None,
+                    backup_file: None,
+                    backed_up_at: now,
+                });
+            }
+        }
+
+        if let Some(ref resync) = active_resync {
+            for entry in &resync.manifest.entries {
+                let key = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
+                if !covered_keys.contains(&key) {
+                    entries.push(entry.clone());
+                }
+            }
+        }
+
+        // Write new immutable timestamped backups only after all projections succeed.
+        for (backup_path, bytes) in pending_backups {
+            atomic_write_bytes(&backup_path, &bytes)?;
+        }
+
+        // Copy and SHA-256 verify all vaulted files BEFORE writing manifests or removing originals.
+        write_and_verify_vault(&vault_plans)?;
+
+        let mut vault_entries_map: BTreeMap<String, _> = BTreeMap::new();
+        let mut vaulted_skills_map: BTreeMap<String, _> = BTreeMap::new();
+        let mut vault_links_map: BTreeMap<String, _> = BTreeMap::new();
+
+        if let Some(ref resync) = active_resync {
+            for ve in &resync.manifest.vault_entries {
+                let k = ve.relative_path.replace('\\', "/").to_ascii_lowercase();
+                vault_entries_map.insert(k, ve.clone());
+            }
+            for vs in &resync.inventory.vaulted_skills {
+                vaulted_skills_map.insert(vs.dir_name.to_ascii_lowercase(), vs.clone());
+            }
+            for vl in &resync.manifest.vault_links {
+                let k = vl.relative_path.replace('\\', "/").to_ascii_lowercase();
+                vault_links_map.insert(k, vl.clone());
+            }
+        }
+
+        for vp in &vault_plans {
+            for ve in &vp.snapshot_entries {
+                let k = ve.relative_path.replace('\\', "/").to_ascii_lowercase();
+                vault_entries_map.insert(k, ve.clone());
+            }
+            vaulted_skills_map.insert(
+                vp.skill_entry.dir_name.to_ascii_lowercase(),
+                vp.skill_entry.clone(),
+            );
+        }
+        for lp in &vault_link_plans {
+            let k = lp
+                .entry
+                .relative_path
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            vault_links_map.insert(k, lp.entry.clone());
+        }
+
+        let vault_entries: Vec<_> = vault_entries_map.into_values().collect();
+        let vaulted_skills: Vec<_> = vaulted_skills_map.into_values().collect();
+        let vault_links: Vec<_> = vault_links_map.into_values().collect();
+
+        let mut persisted_inventory = plan.inventory.clone();
+        persisted_inventory.disabled_plugins = protection.disable_plugins.clone();
+        persisted_inventory.vaulted_skills = vaulted_skills;
+        persisted_inventory.vaulted_links = vault_links.clone();
+        validate_inventory_strict(&persisted_inventory)?;
+
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: baseline_snapshot_id,
+            created_at: baseline_created_at,
+            updated_at: now,
+            entries,
+            vault_entries,
+            vault_links,
+        };
+        validate_manifest_strict(&manifest)?;
+
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to serialize snapshot manifest: {err}"),
+            )
+        })?;
+        manifest_bytes.push(b'\n');
+
+        let mut inventory_bytes =
+            serde_json::to_vec_pretty(&persisted_inventory).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to serialize managed inventory: {err}"),
+                )
+            })?;
+        inventory_bytes.push(b'\n');
+
+        // Persist immutable timestamped history copy BEFORE updating active snapshot.json.
+        let history_rel = format!("{SNAPSHOT_HISTORY_DIR}/{checkpoint_id}.snapshot.json");
+        let history_path = resolve_contained_path(&self.snapshot_dir, &history_rel)?;
+        atomic_write_bytes(&history_path, &manifest_bytes)?;
+        atomic_write_bytes(&manifest_path, &manifest_bytes)?;
+        atomic_write_bytes(&inventory_path, &inventory_bytes)?;
+
+        // Remove originals and unlink reparse-point links ONLY AFTER vault copies and manifests
+        // are committed.
+        remove_vaulted_originals(&vault_plans)?;
+        unlink_vaulted_links(&vault_link_plans)?;
+
+        for (target_path, projected_bytes) in projections {
+            atomic_write_bytes(&target_path, &projected_bytes)?;
+        }
+
+        tracing::debug!(
+            snapshot = %manifest_path.display(),
+            history = %history_path.display(),
+            snapshot_id = %manifest.snapshot_id,
+            checkpoint_id = %checkpoint_id,
+            count = manifest.entries.len(),
+            vaulted = manifest.vault_entries.len(),
+            "agy-lazy sync projection complete"
+        );
+        Ok(manifest)
+    }
+
+    fn dry_run_sync(&self, plan: &ProjectionPlan) -> Result<SyncDryRunReport, AgyLazyError> {
+        let protection = evaluate_protection(plan);
+        let mut warnings = Vec::new();
+
+        let would_vault_skills =
+            if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
+                let (valid, vault_warnings) =
+                    preview_vault_skill_dirs(&self.config_root, &plan.vault_skill_dirs)?;
+                warnings.extend(vault_warnings);
+                valid
+            } else {
+                Vec::new()
+            };
+
+        let would_vault_links = if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
+            let (valid_links, link_warnings) =
+                preview_vault_link_dirs(&self.config_root, &plan.vault_link_dirs)?;
+            warnings.extend(link_warnings);
+            valid_links
+        } else {
+            Vec::new()
+        };
+
+        warnings.extend(detect_duplicate_direct_skill_warnings(
+            &self.config_root,
+            plan,
+            &protection.disable_plugins,
+        ));
+
+        let manifest_exists = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME).exists();
+        let inventory_exists = self.snapshot_dir.join(INVENTORY_FILENAME).exists();
+        if inventory_exists && manifest_exists {
+            warnings.push(
+                "existing active snapshot.json detected; running sync will preserve original pre-sync backups and merge any newly vaulted entries"
+                    .to_string(),
+            );
+        } else if manifest_exists {
+            warnings.push(
+                "previous post-restore snapshot.json detected; running sync will capture a fresh timestamped baseline snapshot"
+                    .to_string(),
+            );
+        }
+
+        let mut proxy_set = BTreeSet::new();
+        for server in &plan.inventory.servers {
+            if !protection.keep_server_names.contains(&server.name) {
+                proxy_set.insert(server.name.clone());
+            }
+        }
+        let would_proxy_servers: Vec<String> = proxy_set.into_iter().collect();
+
+        let protected_plugin_names: BTreeSet<&str> = protection
+            .protected_plugins
+            .iter()
+            .map(|r| r.plugin_name.as_str())
+            .collect();
+
+        let mut pinned_skill_ids = BTreeSet::new();
+        let mut pinned_tokens = 0u64;
+        for item in &plan.pinned_items {
+            if item.tier == PinTier::Pinned {
+                pinned_tokens = pinned_tokens.saturating_add(item.estimated_tokens);
+                pinned_skill_ids.insert(item.id.as_str());
+            }
+        }
+
+        let mut protected_skill_tokens = 0u64;
+        for skill in &plan.inventory.skills {
+            if pinned_skill_ids.contains(skill.id.as_str()) {
+                continue;
+            }
+            if let Some(plugin_name) = extract_source_plugin(&skill.source) {
+                if protected_plugin_names.contains(plugin_name) {
+                    protected_skill_tokens =
+                        protected_skill_tokens.saturating_add(skill.estimated_tokens);
+                }
+            }
+        }
+
+        let retained_non_meta_servers = protection
+            .keep_server_names
+            .iter()
+            .filter(|name| name.as_str() != plan.meta_server.name.as_str())
+            .count() as u64;
+        let retained_server_tokens =
+            retained_non_meta_servers.saturating_mul(RETAINED_SERVER_OVERHEAD_TOKENS);
+
+        let before = plan.inventory.baseline_static_tokens;
+        let after = META_TOOL_OVERHEAD_TOKENS
+            .saturating_add(pinned_tokens)
+            .saturating_add(protected_skill_tokens)
+            .saturating_add(retained_server_tokens);
+        let saved = i64::try_from(before)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(after).unwrap_or(i64::MAX));
+
+        Ok(SyncDryRunReport {
+            scope: plan.scope,
+            would_disable_plugins: protection.disable_plugins,
+            protected_plugins: protection.protected_plugins,
+            would_proxy_servers,
+            whitelisted_servers: protection.whitelisted_servers,
+            would_vault_skills,
+            would_vault_links,
+            estimated_tokens_before: before,
+            estimated_tokens_after: after,
+            estimated_tokens_saved: saved,
+            warnings,
+        })
+    }
+
+    fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError> {
+        let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
+        let bytes = match fs::read(&inventory_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to read managed inventory '{}': {err}",
+                        inventory_path.display()
+                    ),
+                ));
+            }
+        };
+
+        let inventory: ManagedInventory = serde_json::from_slice(&bytes).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("malformed managed inventory: {err}"),
+            )
+        })?;
+        validate_inventory_strict(&inventory)?;
+        Ok(Some(inventory))
+    }
+
+    fn restore(&self) -> Result<SnapshotManifest, AgyLazyError> {
+        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        self.restore_from_manifest_path(&manifest_path)
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>, AgyLazyError> {
+        let history_dir = self.snapshot_dir.join(SNAPSHOT_HISTORY_DIR);
+        let entries = match fs::read_dir(&history_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to read snapshot history directory '{}': {err}",
+                        history_dir.display()
+                    ),
+                ));
+            }
+        };
+
+        let mut summaries = Vec::new();
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to iterate snapshot history: {err}"),
+                )
+            })?;
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem_id) = file_name.strip_suffix(".snapshot.json") else {
+                continue;
+            };
+            validate_snapshot_id(stem_id)?;
+            let path = entry.path();
+            let bytes = fs::read(&path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("failed to read archived snapshot '{file_name}': {err}"),
+                )
+            })?;
+            let manifest: SnapshotManifest = serde_json::from_slice(&bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("malformed archived snapshot '{file_name}': {err}"),
+                )
+            })?;
+            validate_manifest_strict(&manifest)?;
+            summaries.push(SnapshotSummary {
+                snapshot_id: stem_id.to_string(),
+                created_at: manifest.created_at,
+                updated_at: manifest.updated_at,
+                entry_count: manifest.entries.len(),
+                vault_entry_count: manifest.vault_entries.len(),
+                vault_link_count: manifest.vault_links.len(),
+                history_file: file_name,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+        });
+        Ok(summaries)
+    }
+
+    fn restore_snapshot(&self, snapshot_id: &str) -> Result<SnapshotManifest, AgyLazyError> {
+        validate_snapshot_id(snapshot_id)?;
+        let rel = format!("{SNAPSHOT_HISTORY_DIR}/{snapshot_id}.snapshot.json");
+        let manifest_path = resolve_contained_path(&self.snapshot_dir, &rel)?;
+        self.restore_from_manifest_path(&manifest_path)
     }
 }
 
@@ -1074,14 +1384,18 @@ mod tests {
         ];
 
         for bad in bad_paths {
+            let now = Utc::now();
             let manifest = SnapshotManifest {
-                version: 1,
-                created_at: Utc::now(),
+                version: SNAPSHOT_MANIFEST_VERSION,
+                snapshot_id: "20261227T040000000Z".to_string(),
+                created_at: now,
+                updated_at: now,
                 entries: vec![SnapshotEntry {
                     relative_path: bad.to_string(),
                     original_exists: false,
                     sha256: None,
                     backup_file: None,
+                    backed_up_at: now,
                 }],
                 vault_entries: vec![],
                 vault_links: vec![],
@@ -1093,14 +1407,18 @@ mod tests {
 
         let bad_backups = ["../x.bak", "sub/x.bak", "x.bak:stream", "x\0.bak", "."];
         for bad in bad_backups {
+            let now = Utc::now();
             let manifest = SnapshotManifest {
-                version: 1,
-                created_at: Utc::now(),
+                version: SNAPSHOT_MANIFEST_VERSION,
+                snapshot_id: "20261227T040000000Z".to_string(),
+                created_at: now,
+                updated_at: now,
                 entries: vec![SnapshotEntry {
                     relative_path: "mcp_config.json".to_string(),
                     original_exists: true,
                     sha256: Some("a".repeat(64)),
                     backup_file: Some(bad.to_string()),
+                    backed_up_at: now,
                 }],
                 vault_entries: vec![],
                 vault_links: vec![],
@@ -1110,21 +1428,26 @@ mod tests {
             assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
         }
 
+        let now = Utc::now();
         let dup_manifest = SnapshotManifest {
-            version: 1,
-            created_at: Utc::now(),
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261227T040000000Z".to_string(),
+            created_at: now,
+            updated_at: now,
             entries: vec![
                 SnapshotEntry {
                     relative_path: "mcp_config.json".to_string(),
                     original_exists: false,
                     sha256: None,
                     backup_file: None,
+                    backed_up_at: now,
                 },
                 SnapshotEntry {
                     relative_path: "MCP_CONFIG.JSON".to_string(),
                     original_exists: false,
                     sha256: None,
                     backup_file: None,
+                    backed_up_at: now,
                 },
             ],
             vault_entries: vec![],
@@ -1142,14 +1465,18 @@ mod tests {
         fs::create_dir_all(&config_root).unwrap();
         fs::create_dir_all(&snapshot_dir).unwrap();
 
+        let now = Utc::now().to_rfc3339();
         let bad_manifest = json!({
-            "version": 1,
-            "created_at": Utc::now().to_rfc3339(),
+            "version": 2,
+            "snapshot_id": "20261227T040000000Z",
+            "created_at": now,
+            "updated_at": now,
             "entries": [{
                 "relative_path": "mcp_config.json:hidden",
                 "original_exists": false,
                 "sha256": null,
-                "backup_file": null
+                "backup_file": null,
+                "backed_up_at": now
             }]
         });
         fs::write(
@@ -2285,9 +2612,12 @@ mod tests {
     fn manifest_validation_rejects_invalid_and_duplicate_vault_links() {
         use agy_lazy_contracts::{VaultLinkEntry, VaultLinkKind};
 
+        let now = Utc::now();
         let dup = SnapshotManifest {
-            version: 1,
-            created_at: Utc::now(),
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261227T040000000Z".to_string(),
+            created_at: now,
+            updated_at: now,
             entries: vec![],
             vault_entries: vec![],
             vault_links: vec![
@@ -2295,11 +2625,13 @@ mod tests {
                     link_type: VaultLinkKind::Junction,
                     relative_path: "skills/dup".to_string(),
                     target_path: r"C:\target\a".to_string(),
+                    backed_up_at: Some(now),
                 },
                 VaultLinkEntry {
                     link_type: VaultLinkKind::Junction,
                     relative_path: "SKILLS/DUP".to_string(),
                     target_path: r"C:\target\b".to_string(),
+                    backed_up_at: Some(now),
                 },
             ],
         };
@@ -2323,15 +2655,19 @@ mod tests {
             r"\\??\C:\target",
             r"C:\a:stream",
         ] {
+            let now = Utc::now();
             let bad = SnapshotManifest {
-                version: 1,
-                created_at: Utc::now(),
+                version: SNAPSHOT_MANIFEST_VERSION,
+                snapshot_id: "20261227T040000000Z".to_string(),
+                created_at: now,
+                updated_at: now,
                 entries: vec![],
                 vault_entries: vec![],
                 vault_links: vec![VaultLinkEntry {
                     link_type: VaultLinkKind::Junction,
                     relative_path: "skills/bad".to_string(),
                     target_path: bad_target.to_string(),
+                    backed_up_at: Some(now),
                 }],
             };
             assert_eq!(
@@ -2373,6 +2709,313 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix(r"C:\plain\path"),
             r"C:\plain\path"
+        );
+    }
+
+    #[test]
+    fn double_sync_preserves_original_backups_timestamps_vault_entries_and_links() {
+        use crate::vault::is_reparse_or_symlink;
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(config_root.join("skills").join("alpha")).unwrap();
+        fs::create_dir_all(config_root.join("plugins").join("plugin-a")).unwrap();
+        fs::create_dir_all(config_root.join("plugins").join("plugin-b")).unwrap();
+
+        let target_a = dir.path().join("target-a");
+        fs::create_dir_all(&target_a).unwrap();
+        fs::write(target_a.join("SKILL.md"), b"---\nname: link-a\n---\n# A\n").unwrap();
+        let link_a = config_root.join("skills").join("link-a");
+        create_test_dir_link(&link_a, &target_a);
+
+        let orig_mcp = b"{\n  \"mcpServers\": {\n    \"active-srv\": { \"command\": \"node\", \"args\": [\"a.js\"] },\n    \"pre-disabled\": { \"command\": \"node\", \"args\": [\"d.js\"], \"disabled\": true }\n  }\n}\n";
+        let orig_plugins = b"{\"entries\": []}\n";
+        let orig_cfg = b"{\n  \"theme\": \"dark\",\n  \"plugins\": {\n    \"plugin-a\": { \"enabled\": true },\n    \"plugin-b\": { \"enabled\": true }\n  }\n}\n";
+        let orig_alpha = b"---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n";
+        fs::write(config_root.join("mcp_config.json"), orig_mcp).unwrap();
+        fs::write(config_root.join("plugins.json"), orig_plugins).unwrap();
+        fs::write(config_root.join("config.json"), orig_cfg).unwrap();
+        fs::write(config_root.join("skills/alpha/SKILL.md"), orig_alpha).unwrap();
+        // skills.json intentionally absent before Sync #1
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+
+        // Sync #1 disables plugin-a and vaults alpha + link-a.
+        let mut plan1 = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["plugin-a".to_string()],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan1.vault_skill_dirs = vec!["alpha".to_string()];
+        plan1.vault_link_dirs = vec!["link-a".to_string()];
+        let m1 = adapter.sync(&plan1).expect("sync #1 ok");
+        assert_eq!(m1.version, SNAPSHOT_MANIFEST_VERSION);
+        assert_eq!(m1.created_at, m1.updated_at);
+        let skills_entry_1 = m1
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "skills.json")
+            .unwrap();
+        assert!(!skills_entry_1.original_exists);
+        let mcp_entry_1 = m1
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "mcp_config.json")
+            .unwrap();
+        let cfg_entry_1 = m1
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "config.json")
+            .unwrap();
+        let mcp_bak_1 = snapshot_dir.join(mcp_entry_1.backup_file.as_deref().unwrap());
+        let cfg_bak_1 = snapshot_dir.join(cfg_entry_1.backup_file.as_deref().unwrap());
+        assert_eq!(fs::read(&mcp_bak_1).unwrap(), orig_mcp);
+        assert_eq!(fs::read(&cfg_bak_1).unwrap(), orig_cfg);
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Simulate user adding beta + link-b and editing unrelated theme key in live config.json.
+        fs::create_dir_all(config_root.join("skills").join("beta")).unwrap();
+        let orig_beta = b"---\nname: beta\ndescription: Beta skill\n---\n# Beta\n";
+        fs::write(config_root.join("skills/beta/SKILL.md"), orig_beta).unwrap();
+        let target_b = dir.path().join("target-b");
+        fs::create_dir_all(&target_b).unwrap();
+        fs::write(target_b.join("SKILL.md"), b"---\nname: link-b\n---\n# B\n").unwrap();
+        let link_b = config_root.join("skills").join("link-b");
+        create_test_dir_link(&link_b, &target_b);
+
+        let mut live_cfg: Value =
+            serde_json::from_slice(&fs::read(config_root.join("config.json")).unwrap()).unwrap();
+        live_cfg["theme"] = json!("light");
+        fs::write(
+            config_root.join("config.json"),
+            serde_json::to_vec_pretty(&live_cfg).unwrap(),
+        )
+        .unwrap();
+
+        // Sync #2 switches disabled plugin from plugin-a to plugin-b and vaults beta + link-b.
+        let mut plan2 = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["plugin-b".to_string()],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan2.vault_skill_dirs = vec!["beta".to_string()];
+        plan2.vault_link_dirs = vec!["link-b".to_string()];
+        let m2 = adapter.sync(&plan2).expect("sync #2 ok");
+
+        assert_eq!(m2.snapshot_id, m1.snapshot_id);
+        assert_eq!(m2.created_at, m1.created_at);
+        assert!(m2.updated_at > m1.updated_at);
+        let skills_entry_2 = m2
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "skills.json")
+            .unwrap();
+        assert!(!skills_entry_2.original_exists);
+        assert_eq!(skills_entry_2.backed_up_at, skills_entry_1.backed_up_at);
+
+        let mcp_entry_2 = m2
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "mcp_config.json")
+            .unwrap();
+        let cfg_entry_2 = m2
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "config.json")
+            .unwrap();
+        assert_eq!(mcp_entry_2, mcp_entry_1);
+        assert_eq!(cfg_entry_2, cfg_entry_1);
+        assert_eq!(fs::read(&mcp_bak_1).unwrap(), orig_mcp);
+        assert_eq!(fs::read(&cfg_bak_1).unwrap(), orig_cfg);
+
+        // Live config.json must re-enable plugin-a, disable plugin-b, and keep theme="light".
+        let live_after_2: Value =
+            serde_json::from_slice(&fs::read(config_root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(live_after_2["theme"], json!("light"));
+        assert_eq!(live_after_2["plugins"]["plugin-a"]["enabled"], json!(true));
+        assert_eq!(live_after_2["plugins"]["plugin-b"]["enabled"], json!(false));
+
+        // Live mcp_config.json still preserves pre-disabled server.
+        let mcp_after_2: Value =
+            serde_json::from_slice(&fs::read(config_root.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            mcp_after_2["mcpServers"]["pre-disabled"]["disabled"],
+            json!(true)
+        );
+
+        // Vault entries, links, and inventory vaulted_skills are unioned with timestamps preserved.
+        assert_eq!(m2.vault_entries.len(), 2);
+        let alpha_ve = m2
+            .vault_entries
+            .iter()
+            .find(|v| v.relative_path == "skills/alpha/SKILL.md")
+            .unwrap();
+        let beta_ve = m2
+            .vault_entries
+            .iter()
+            .find(|v| v.relative_path == "skills/beta/SKILL.md")
+            .unwrap();
+        assert_eq!(alpha_ve.backed_up_at, m1.created_at);
+        assert!(beta_ve.backed_up_at > alpha_ve.backed_up_at);
+        assert_eq!(m2.vault_links.len(), 2);
+        assert!(m2.vault_links.iter().all(|l| l.backed_up_at.is_some()));
+
+        let inv2 = adapter.load_inventory().unwrap().unwrap();
+        assert_eq!(inv2.vaulted_skills.len(), 2);
+        assert_eq!(inv2.vaulted_links.len(), 2);
+
+        // Immutable history archive contains both checkpoints.
+        let history = adapter.list_snapshots().expect("list_snapshots ok");
+        assert_eq!(history.len(), 2);
+        assert!(history[0].updated_at >= history[1].updated_at);
+
+        // Restore returns EVERY file, skill directory, and link to pre-Sync-#1 state.
+        adapter.restore().expect("restore after double sync ok");
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            orig_mcp
+        );
+        assert_eq!(
+            fs::read(config_root.join("plugins.json")).unwrap(),
+            orig_plugins
+        );
+        assert_eq!(fs::read(config_root.join("config.json")).unwrap(), orig_cfg);
+        assert!(!config_root.join("skills.json").exists());
+        assert_eq!(
+            fs::read(config_root.join("skills/alpha/SKILL.md")).unwrap(),
+            orig_alpha
+        );
+        assert_eq!(
+            fs::read(config_root.join("skills/beta/SKILL.md")).unwrap(),
+            orig_beta
+        );
+        assert!(is_reparse_or_symlink(
+            &fs::symlink_metadata(&link_a).unwrap()
+        ));
+        assert!(is_reparse_or_symlink(
+            &fs::symlink_metadata(&link_b).unwrap()
+        ));
+    }
+
+    #[test]
+    fn double_sync_fails_closed_if_existing_backup_or_vault_is_tampered() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("config");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(config_root.join("skills/alpha")).unwrap();
+        fs::write(
+            config_root.join("mcp_config.json"),
+            b"{\"mcpServers\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("skills/alpha/SKILL.md"),
+            b"---\nname: alpha\n---\n# A\n",
+        )
+        .unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Workspace);
+        let mut plan = make_plan(
+            ProjectionScope::Workspace,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Workspace),
+        );
+        plan.vault_skill_dirs = vec!["alpha".to_string()];
+        let m1 = adapter.sync(&plan).expect("sync #1 ok");
+
+        // Corrupt baseline mcp_config backup.
+        let mcp_bak = m1
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "mcp_config.json")
+            .unwrap()
+            .backup_file
+            .as_deref()
+            .unwrap();
+        let mcp_bak_path = snapshot_dir.join(mcp_bak);
+        let good_bak = fs::read(&mcp_bak_path).unwrap();
+        fs::write(&mcp_bak_path, b"corrupted").unwrap();
+        let err = adapter
+            .sync(&plan)
+            .expect_err("corrupted baseline backup must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterChecksumMismatch);
+        fs::write(&mcp_bak_path, &good_bak).unwrap();
+
+        // Corrupt vaulted file.
+        let vault_rel = &m1.vault_entries[0].vault_rel_path;
+        let vault_path = snapshot_dir.join(vault_rel);
+        fs::write(&vault_path, b"tampered-vault").unwrap();
+        let err = adapter
+            .sync(&plan)
+            .expect_err("corrupted vault file must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterChecksumMismatch);
+    }
+
+    #[test]
+    fn sync_after_restore_captures_fresh_timestamped_baseline_and_preserves_history() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("config");
+        let snapshot_dir = dir.path().join("snapshots");
+        fs::create_dir_all(&config_root).unwrap();
+
+        let mcp_v1 = b"{\"mcpServers\":{\"one\":{\"command\":\"node\",\"args\":[\"1.js\"]}}}\n";
+        let mcp_v2 = b"{\"mcpServers\":{\"two\":{\"command\":\"node\",\"args\":[\"2.js\"]}}}\n";
+        fs::write(config_root.join("mcp_config.json"), mcp_v1).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Workspace);
+        let plan = make_plan(
+            ProjectionScope::Workspace,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Workspace),
+        );
+
+        let m1 = adapter.sync(&plan).expect("sync #1 ok");
+        adapter.restore().expect("restore #1 ok");
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            mcp_v1
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(config_root.join("mcp_config.json"), mcp_v2).unwrap();
+        let m2 = adapter.sync(&plan).expect("sync #2 ok");
+        assert_ne!(m1.snapshot_id, m2.snapshot_id);
+
+        let history = adapter.list_snapshots().expect("list_snapshots ok");
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|s| s.snapshot_id == m1.snapshot_id));
+        assert!(history.iter().any(|s| s.snapshot_id == m2.snapshot_id));
+
+        // Point-in-time restore to m1 yields mcp_v1; restore to m2 yields mcp_v2.
+        adapter
+            .restore_snapshot(&m1.snapshot_id)
+            .expect("restore_snapshot m1 ok");
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            mcp_v1
+        );
+
+        adapter
+            .restore_snapshot(&m2.snapshot_id)
+            .expect("restore_snapshot m2 ok");
+        assert_eq!(
+            fs::read(config_root.join("mcp_config.json")).unwrap(),
+            mcp_v2
         );
     }
 }

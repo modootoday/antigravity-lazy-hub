@@ -1,4 +1,5 @@
-use agy_lazy_contracts::{AgyLazyError, ErrorCode, SnapshotManifest};
+use agy_lazy_contracts::{validate_snapshot_id, AgyLazyError, ErrorCode, SnapshotManifest};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -6,7 +7,29 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const SNAPSHOT_HISTORY_DIR: &str = "history";
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a collision-free UTC timestamp snapshot ID (`YYYYMMDDTHHMMSSmmmZ[-NN]`)
+/// safe for Windows and POSIX filenames.
+pub(crate) fn generate_snapshot_id(snapshot_dir: &Path, now: DateTime<Utc>) -> String {
+    let base = now.format("%Y%m%dT%H%M%S%3fZ").to_string();
+    let history_dir = snapshot_dir.join(SNAPSHOT_HISTORY_DIR);
+    if !history_dir.join(format!("{base}.snapshot.json")).exists() {
+        return base;
+    }
+    for seq in 1..=9999u32 {
+        let candidate = format!("{base}-{seq:02}");
+        if !history_dir
+            .join(format!("{candidate}.snapshot.json"))
+            .exists()
+        {
+            return candidate;
+        }
+    }
+    format!("{base}-9999")
+}
 
 /// Computes lowercase 64-character hex SHA-256 digest of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -19,6 +42,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// traversal (`..`), absolute paths, and duplicate `relative_path`/`backup_file` entries.
 pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<(), AgyLazyError> {
     manifest.validate()?;
+    validate_snapshot_id(&manifest.snapshot_id)?;
 
     let mut seen_rel: HashSet<String> = HashSet::new();
     let mut seen_backups: HashSet<String> = HashSet::new();
@@ -210,8 +234,8 @@ pub(crate) fn resolve_contained_path(
     Ok(out)
 }
 
-/// Builds a collision-free, flat, cross-OS-safe backup filename for a snapshot entry.
-pub(crate) fn make_backup_filename(index: usize, relative_path: &str) -> String {
+/// Builds a collision-free, flat, timestamped, cross-OS-safe backup filename for a snapshot entry.
+pub(crate) fn make_backup_filename(snapshot_id: &str, index: usize, relative_path: &str) -> String {
     let mut sanitized = String::with_capacity(relative_path.len());
     for ch in relative_path.chars() {
         if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
@@ -220,7 +244,7 @@ pub(crate) fn make_backup_filename(index: usize, relative_path: &str) -> String 
             sanitized.push('_');
         }
     }
-    format!("{index:03}_{sanitized}.bak")
+    format!("{snapshot_id}__{index:03}_{sanitized}.bak")
 }
 
 /// Atomically writes `bytes` to `target` via a sibling temp file + `sync_all` + `rename`.
