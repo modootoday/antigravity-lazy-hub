@@ -3,7 +3,7 @@ id: sot:agy-lazy/agy-adapter-contract
 title: "Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-27T00:35:00Z
+updated: 2026-12-27T01:10:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -60,6 +60,11 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
 - `.antigravity-plugin/plugin.json` declares `logo: "assets/logo.svg"` and plugin ID `agy-lazy` (avoiding shadowing root contributor docs).
 - `mcp_config.json` registers the MCP server under key `"hub"` using `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` so the plugin self-bootstraps without requiring a pre-installed global binary on `PATH`.
 - `rules/AGENTS.md` holds the concise end-user meta-tool routing rule; Antigravity ignores the repository-root contributor `AGENTS.md` (`[확인]`).
+- **Plugin Launcher Lock-Free & Version-Strict Bootstrap (`scripts/agy-lazy-mcp.mjs`):**
+  - Before resolving or spawning `agy-lazy`, `releasePluginRootCwd` checks whether the process `cwd` sits inside `PLUGIN_ROOT` (case-insensitive on Windows) and shifts it to `os.homedir()` so the child process does not hold an open handle that blocks plugin updates or removal.
+  - When a candidate binary is found on `PATH`, the launcher executes `--version` and reuses it ONLY when stdout strictly equals `agy-lazy <manifest-version>`; otherwise it falls back to the versioned cache directory (`%LOCALAPPDATA%\agy-lazy\cache\v<version>\<target>\agy-lazy.exe` on Windows, OS cache root on POSIX).
+  - Concurrent cache population handles Windows rename contention (`EPERM`, `EACCES`, `EEXIST`, `EBUSY`) via `installStagedBinary`: it accepts the existing target file only after constant-time SHA-256 verification confirms byte equality with the staged binary, removes the staged copy, and fails closed on any mismatch or missing target.
+- **Defensive Server `cwd` Release (`agy-lazy serve`):** When invoked without an explicit `--workspace` from inside its own `plugins/agy-lazy` directory (case-insensitive on Windows), `agy-lazy serve` best-effort shifts `cwd` and default `workspace` to the user home directory (`HOME` / `USERPROFILE`).
 
 ### 4. Schema Indexing, Caching & Lazy Downstream MCP Spawn
 
@@ -71,6 +76,12 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
   - Expands `${PLUGIN_ROOT}` placeholders inside plugin-scoped server commands, arguments, and environment values.
   - Accepts `serverUrl` as an official/remote MCP marker alongside `url` (flagging it for OAuth/managed protection rather than aborting discovery), ignores unknown Antigravity-specific keys, skips servers marked `disabled: true`, and warns-and-continues on malformed third-party `mcp_config.json` files so one broken plugin does not break global discovery (`[확인필요]`).
 - Supported transports match Antigravity MCP support (`[확인]`): **Stdio** and **Streamable HTTP** (MCP 2025-03-26; legacy HTTP+SSE is unsupported for proxied execution).
+
+### 5. Lock-Free CLI Installer & Wrapper Upgrade Contract
+
+- **Windows CLI Installer (`wrappers/shell/install.ps1`):** After verifying the release archive SHA-256 and ensuring `$InstallDir` exists, sweeps stale `agy-lazy.exe.old-*` and `agy-lazy.exe.new-*` files, stages the extracted binary to `agy-lazy.exe.new-<id>`, and performs an NTFS atomic rename-aside swap (existing `agy-lazy.exe` -> `agy-lazy.exe.old-<id>`, then staged `.new-<id>` -> `agy-lazy.exe`). Any swap failure rolls back `agy-lazy.exe.old-<id>` -> `agy-lazy.exe` and removes the staged file. After swap, best-effort removes `.old-<id>`; if still held by a running process, emits an informational note and defers deletion to the next install.
+- **POSIX CLI Installer (`wrappers/shell/install.sh`):** Stages the extracted binary into `.agy-lazy.new.$$` inside `$INSTALL_DIR` (`chmod 0755`, removed by `cleanup()` trap on error or exit if still present) and atomically replaces `${INSTALL_DIR}/agy-lazy` via `mv -f`.
+- **Node.js Wrapper (`wrappers/node/bin/agy-lazy.mjs`):** Uses the same SHA-256-verified, race-safe `installStagedBinary` helper when installing into the versioned cache directory (fail-closed on digest mismatch or non-lock error).
 
 ## Why
 

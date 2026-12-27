@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -55,6 +55,8 @@ export const SUPPORTED_TARGETS = Object.freeze({
 });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const LOCK_ERROR_CODES = new Set(["EPERM", "EACCES", "EEXIST", "EBUSY"]);
 const PLUGIN_MANIFEST_CANDIDATES = [
   path.resolve(__dirname, "..", ".antigravity-plugin", "plugin.json"),
   path.resolve(__dirname, "..", "plugin.json"),
@@ -219,6 +221,83 @@ export async function verifyArchiveChecksum(
   return actual;
 }
 
+export function releasePluginRootCwd({
+  cwd = process.cwd(),
+  pluginRoot = PLUGIN_ROOT,
+  fallbackDir = os.homedir(),
+  chdir = process.chdir,
+  platform = process.platform,
+} = {}) {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const normalize = (value) => {
+    const resolved = pathMod.resolve(value);
+    const rootLen = pathMod.parse(resolved).root.length;
+    const trimmed =
+      resolved.length > rootLen ? resolved.replace(/[\\/]+$/, "") : resolved;
+    return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+  };
+
+  const normCwd = normalize(cwd);
+  const normRoot = normalize(pluginRoot);
+  const rootPrefix = normRoot.endsWith(pathMod.sep)
+    ? normRoot
+    : `${normRoot}${pathMod.sep}`;
+
+  if (normCwd === normRoot || normCwd.startsWith(rootPrefix)) {
+    chdir(fallbackDir);
+    return true;
+  }
+  return false;
+}
+
+export function binaryMatchesVersion(
+  binaryPath,
+  expectedVersion,
+  { spawnSyncFn = spawnSync } = {},
+) {
+  const res = spawnSyncFn(binaryPath, ["--version"], {
+    encoding: "utf8",
+    timeout: 3000,
+    windowsHide: true,
+  });
+  if (res.error || res.status !== 0) {
+    return false;
+  }
+  return (res.stdout ?? "").trim() === `agy-lazy ${expectedVersion}`;
+}
+
+export async function installStagedBinary(
+  stagedBinary,
+  binaryPath,
+  { renameFn = fsp.rename } = {},
+) {
+  try {
+    await renameFn(stagedBinary, binaryPath);
+    return binaryPath;
+  } catch (err) {
+    const code = err && typeof err === "object" ? err.code : undefined;
+    if (!LOCK_ERROR_CODES.has(code)) {
+      throw err;
+    }
+
+    const existingStat = await fsp.stat(binaryPath).catch(() => null);
+    if (!existingStat || !existingStat.isFile()) {
+      throw err;
+    }
+
+    const [stagedDigest, existingDigest] = await Promise.all([
+      sha256File(stagedBinary),
+      sha256File(binaryPath),
+    ]);
+    if (!digestsEqual(stagedDigest, existingDigest)) {
+      throw err;
+    }
+
+    await fsp.rm(stagedBinary, { force: true });
+    return binaryPath;
+  }
+}
+
 export function findOnPath({
   env = process.env,
   platform = process.platform,
@@ -344,7 +423,7 @@ export async function ensureBinary({
   }
 
   const fromPath = findOnPath({ env, platform });
-  if (fromPath) {
+  if (fromPath && binaryMatchesVersion(fromPath, version)) {
     return fromPath;
   }
 
@@ -410,7 +489,12 @@ export async function ensureBinary({
     if (!targetInfo.isWindows) {
       await fsp.chmod(stagedBinary, 0o755);
     }
-    await fsp.rename(stagedBinary, binaryPath);
+    try {
+      await installStagedBinary(stagedBinary, binaryPath);
+    } catch (err) {
+      await fsp.rm(stagedBinary, { force: true });
+      throw err;
+    }
 
     return binaryPath;
   } finally {
@@ -477,6 +561,7 @@ function isMainModule() {
 
 if (isMainModule()) {
   try {
+    releasePluginRootCwd();
     const binaryPath = await ensureBinary();
     const exitCode = await execPassthrough(binaryPath, process.argv.slice(2));
     process.exitCode = exitCode;

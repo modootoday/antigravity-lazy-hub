@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.3"
+DEFAULT_VERSION="0.1.0-rc.4"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -76,7 +76,11 @@ archive="${dir_name}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${tag}"
 
 tmp_dir="$(mktemp -d)"
+staged_path=""
 cleanup() {
+  if [ -n "$staged_path" ] && [ -f "$staged_path" ]; then
+    rm -f "$staged_path"
+  fi
   rm -rf "$tmp_dir"
 }
 trap cleanup EXIT INT TERM HUP
@@ -119,12 +123,15 @@ bin_src="${tmp_dir}/${dir_name}/agy-lazy"
 [ -f "$bin_src" ] || fail "archive missing '${dir_name}/agy-lazy'"
 
 mkdir -p "$INSTALL_DIR"
+staged_path="${INSTALL_DIR}/.agy-lazy.new.$$"
 if command -v install >/dev/null 2>&1; then
-  install -m 0755 "$bin_src" "${INSTALL_DIR}/agy-lazy"
+  install -m 0755 "$bin_src" "$staged_path"
 else
-  cp "$bin_src" "${INSTALL_DIR}/agy-lazy"
-  chmod 0755 "${INSTALL_DIR}/agy-lazy"
+  cp "$bin_src" "$staged_path"
+  chmod 0755 "$staged_path"
 fi
+mv -f "$staged_path" "${INSTALL_DIR}/agy-lazy"
+staged_path=""
 
 printf 'Installed agy-lazy %s to %s/agy-lazy\n' "$VERSION" "$INSTALL_DIR"
 case ":${PATH}:" in

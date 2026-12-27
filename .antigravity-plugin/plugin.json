@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-lazy",
   "displayName": "Antigravity Lazy Hub",
-  "version": "0.1.0-rc.3",
+  "version": "0.1.0-rc.4",
   "description": "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
   "logo": "assets/logo.svg",
   "author": {
