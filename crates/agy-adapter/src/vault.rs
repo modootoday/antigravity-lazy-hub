@@ -1,4 +1,6 @@
-use crate::integrity::{atomic_write_bytes, resolve_contained_path, sha256_hex};
+use crate::integrity::{
+    atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
+};
 use crate::protection::extract_source_plugin;
 use agy_lazy_contracts::{
     AgyLazyError, ErrorCode, ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
@@ -745,6 +747,7 @@ pub(crate) fn prepare_vault_link_plans(
         }
 
         let target_path = read_normalized_link_target(&link_path)?;
+        reject_normalized_device_prefix(&target_path, "vault_links.target_path")?;
         let link_type = detect_link_kind(&meta);
         let entry = VaultLinkEntry {
             link_type,
@@ -816,6 +819,8 @@ pub(crate) fn verify_vault_links_for_restore(
     let mut plans = Vec::with_capacity(vault_links.len());
     for entry in vault_links {
         entry.validate()?;
+        reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
+        reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
         let link_path = resolve_contained_path(config_root, &entry.relative_path)?;
 
         let skip_existing = match fs::symlink_metadata(&link_path) {
@@ -929,10 +934,13 @@ fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), 
     match entry.link_type {
         VaultLinkKind::Junction => {
             entry.validate()?;
+            reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
+            reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
             validate_cmd_safe_path(link_path, "vault_links.link_path")?;
             // Normalize `/` to `\` because `cmd.exe`'s `mklink /J` treats `/` as a switch delimiter.
             let win_link = link_path.to_string_lossy().replace('/', "\\");
             let win_target = entry.target_path.replace('/', "\\");
+            reject_normalized_device_prefix(&win_target, "vault_links.target_path")?;
             let output = Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&win_link)

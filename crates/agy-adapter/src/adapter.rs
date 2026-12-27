@@ -2277,6 +2277,13 @@ mod tests {
             r"C:\a%PATH%",
             r"C:\a\..\b",
             r"\\?\C:\target",
+            r"\??\C:\target",
+            r"\/?\C:\target",
+            r"\\?/C:\target",
+            r"/\?\C:\target",
+            r"\/.\C:\target",
+            r"/??/C:/target",
+            r"\\??\C:\target",
             r"C:\a:stream",
         ] {
             let bad = SnapshotManifest {
@@ -2294,6 +2301,14 @@ mod tests {
                 validate_manifest_strict(&bad).unwrap_err().code,
                 ErrorCode::AdapterSnapshotInvalid,
                 "expected rejection for target '{bad_target}'"
+            );
+            assert_eq!(
+                crate::vault::verify_vault_links_for_restore(Path::new("cfg"), &bad.vault_links)
+                    .err()
+                    .expect("verify_vault_links_for_restore must reject")
+                    .code,
+                ErrorCode::AdapterSnapshotInvalid,
+                "expected restore verifier rejection for target '{bad_target}'"
             );
         }
     }

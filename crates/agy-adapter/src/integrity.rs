@@ -87,6 +87,8 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
     let mut seen_vault_links: HashSet<String> = HashSet::new();
     for link in &manifest.vault_links {
         link.validate()?;
+        reject_normalized_device_prefix(&link.relative_path, "vault_links.relative_path")?;
+        reject_normalized_device_prefix(&link.target_path, "vault_links.target_path")?;
         let norm_link = link.relative_path.replace('\\', "/").to_ascii_lowercase();
         if !seen_vault_links.insert(norm_link) {
             return Err(AgyLazyError::new(
@@ -99,6 +101,26 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         }
     }
 
+    Ok(())
+}
+
+/// Rejects Win32 device (`\\?\`, `\\.\`) and NT object manager (`\??\`) prefixes after
+/// normalizing `/` to `\`, catching mixed-slash variants (e.g. `\/?\`, `\\?/`, `/\?\`, `/??/`).
+pub(crate) fn reject_normalized_device_prefix(raw: &str, field: &str) -> Result<(), AgyLazyError> {
+    let norm = raw.replace('/', "\\");
+    if norm.starts_with(r"\??\")
+        || norm.starts_with(r"\\?\")
+        || norm.starts_with(r"\\.\")
+        || norm.starts_with(r"\\??\")
+        || norm == r"\??"
+        || norm == r"\\?"
+        || norm == r"\\."
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden device or NT object prefix: '{raw}'"),
+        ));
+    }
     Ok(())
 }
 
