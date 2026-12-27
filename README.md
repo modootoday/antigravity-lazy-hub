@@ -26,8 +26,8 @@ Per [[plan:agy-lazy/20261227015812]], [[adr:agy-lazy/20261227015807]], [[adr:agy
 - **Sources of Truth (`sot`):** <!-- spec:count find type=sot -->8<!-- /spec:count --> documents (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Architecture Decisions (`adr`):** <!-- spec:count find type=adr -->7<!-- /spec:count --> records (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Roadmaps (`plan`):** <!-- spec:count find type=plan -->2<!-- /spec:count --> active plans ([[plan:agy-lazy/20261226190935]], [[plan:agy-lazy/20261227015812]])
-- **Evidence (`evidence`):** <!-- spec:count find type=evidence -->4<!-- /spec:count --> benchmark records ([[evidence:agy-lazy/20261226200415]], [[evidence:agy-lazy/20261226233950]], [[evidence:agy-lazy/20261227004734]], [[evidence:agy-lazy/20261227013315]])
-- **Changes (`change`):** <!-- spec:count find type=change -->4<!-- /spec:count --> release records ([[change:agy-lazy/20261226200416]], [[change:agy-lazy/20261226233950]], [[change:agy-lazy/20261227004735]], [[change:agy-lazy/20261227013316]])
+- **Evidence (`evidence`):** <!-- spec:count find type=evidence -->5<!-- /spec:count --> benchmark records ([[evidence:agy-lazy/20261226200415]], [[evidence:agy-lazy/20261226233950]], [[evidence:agy-lazy/20261227004734]], [[evidence:agy-lazy/20261227013315]], [[evidence:agy-lazy/20261227032357]])
+- **Changes (`change`):** <!-- spec:count find type=change -->5<!-- /spec:count --> release records ([[change:agy-lazy/20261226200416]], [[change:agy-lazy/20261226233950]], [[change:agy-lazy/20261227004735]], [[change:agy-lazy/20261227013316]], [[change:agy-lazy/20261227032358]])
 
 | Entry Document | Canonical Source | Purpose |
 | --- | --- | --- |
