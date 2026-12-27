@@ -3,7 +3,7 @@ id: sot:agy-lazy/versioning-and-release
 title: "Versioning and Release: SemVer 2.0.0, Pre-1.0 Zero-Legacy, RC-to-GA Gates, and GitHub Releases"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-27T01:10:00Z
+updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -44,7 +44,8 @@ Governing decision: [[adr:agy-lazy/20261226190934]]. Applies Semantic Versioning
 
 ### 4. Standard GitHub Releases Artifacts
 
-- Target matrix: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`.
+- Target matrix: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`. All crates maintain `#![forbid(unsafe_code)]` and zero native OpenSSL / `native-tls` / ONNX dependencies (`rustls-tls` only) so every target cross-compiles cleanly (`[[adr:agy-lazy/20261227015809]]`, `[[adr:agy-lazy/20261227015810]]`).
+- Pre-1.0 Zero-Legacy RC replacements (no shims/aliases): `v0.1.0-rc.5` replaces `official_marketplace_policy` (removing the legacy boolean flag), bumps `SchemaCache` `1 -> 2`, and bumps `CURSOR_VERSION` `1 -> 2` (`[[adr:agy-lazy/20261227015807]]`, `[[adr:agy-lazy/20261227015809]]`, `[[adr:agy-lazy/20261227015810]]`).
 - Standard release assets: per-target `.tar.gz` / `.zip` archive, unified `SHA256SUMS`, and extracted `CHANGELOG.md` release notes, uploaded as a **Draft GitHub Release** (`--prerelease` for `-rc.*`).
 - Lock-free RC-to-RC upgrades: Windows CLI installer (`install.ps1`) uses NTFS atomic rename-aside swap (`agy-lazy.exe` -> `.old-<id>`, `.new-<id>` -> `agy-lazy.exe`, rollback on failure, sweep stale `.old-*`/`.new-*` on next install); POSIX installer (`install.sh`) stages `.agy-lazy.new.$$` and atomically `mv -f`s; plugin launcher releases `PLUGIN_ROOT` `cwd`, verifies `PATH` binary `--version` matches the manifest version before reuse, and uses SHA-256-verified race-safe cache renames (shared with the Node.js wrapper); `agy-lazy serve` defensively shifts `cwd` out of `plugins/agy-lazy` (`[[sot:agy-lazy/agy-adapter-contract]]`).
 

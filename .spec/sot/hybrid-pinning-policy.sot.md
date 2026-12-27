@@ -3,19 +3,19 @@ id: sot:agy-lazy/hybrid-pinning-policy
 title: "Hybrid Pinning Policy, Lua Sandbox Quotas, and Net Token Savings"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-27T00:35:00Z
+updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
 rel:
-  governs: [schemas/config.schema.json, schemas/telemetry-report.schema.json, crates/pinning, crates/policy-lua, crates/telemetry]
+  governs: [schemas/config.schema.json, schemas/telemetry-report.schema.json, schemas/optimization-plan.schema.json, crates/pinning, crates/policy-lua, crates/telemetry]
 ---
 
 # Hybrid Pinning Policy, Lua Sandbox Quotas, and Net Token Savings
 
 ## Rule
 
-Governing decisions: [[adr:agy-lazy/20261226190928]], [[adr:agy-lazy/20261226190930]]. Machine-readable contracts: `schemas/config.schema.json`, `schemas/telemetry-report.schema.json`.
+Governing decisions: [[adr:agy-lazy/20261226190928]], [[adr:agy-lazy/20261226190930]], [[adr:agy-lazy/20261227015807]], [[adr:agy-lazy/20261227015809]], [[adr:agy-lazy/20261227015810]]. Machine-readable contracts: `schemas/config.schema.json`, `schemas/telemetry-report.schema.json`, `schemas/optimization-plan.schema.json`.
 
 ### 1. Three-Tier Hybrid Exposure Policy
 
@@ -37,6 +37,10 @@ Target bar for MVP and GA: **`net_savings_ratio >= 0.30` (30%+) at the 5-turn ba
 
 - If `net_savings_tokens < 0`, telemetry sets `inversion_detected: true`.
 - Any `lazy` item searched at least `promote_after_searches` times (default `3`) is emitted in `pin_candidates[]` so operators can promote it to `pinned`.
+- **Exponential-Decay LFU Optimization Loop (`[[adr:agy-lazy/20261227015810]]`):**
+  - `score(item, now) = sum(weight(e) * 2^(-age_days(e, now) / decay_half_life_days))` with defaults `decay_half_life_days = 7.0`, `Call(ok=true) = 1.0`, `Call(ok=false) = 0.0`, `Inspect = 0.5`, and `Find = 0.25`.
+  - Promotes `lazy` items when `decayed_score >= promote_score_threshold` (default `3.0`, budget-aware against `max_pinned_tokens`, ordering demotions first) and demotes `pinned` items when `idle_days >= demote_after_idle_days` (default `14.0`, tracking `Inspect`/`Call(ok=true)` only and skipping empty/short histories or protected items).
+  - Emits `OptimizationPlan` (`schemas/optimization-plan.schema.json`) with `apply_timing: "session_boundary"`. Live `pinned` sets and MCP tool lists MUST NOT mutate mid-session.
 
 ### 3. Embedded Lua 5.4 Policy Sandbox
 
@@ -61,15 +65,19 @@ Dynamic pinning/filtering rules execute inside a sandboxed Lua 5.4 runtime (`pol
     - `max_pinned_tokens` (`integer`): configured Tier 0 token budget cap
     - `promote_after_searches` (`integer`): configured search-hit threshold for promotion suggestions
     - `baseline_turns` (`integer`): configured evaluation turn window
+    - `workspace_markers` (`string[]`): sorted, deduplicated shallow root markers exposed as a read-only 1-indexed array (`[[adr:agy-lazy/20261227015807]]`)
+    - `active_profile` (`string | nil`): optional normalized workspace profile ID overriding or guiding marker-based rules (`rust-core`, `cloudflare-worker`, `firebase-app`, `android`, `design`)
   - Return value MUST be strictly one of the strings `"pinned"`, `"lazy"`, or `"excluded"`.
 - **Fail-Closed & Precedence:** Explicit static config `excluded` entries always win before Lua evaluation. On Lua syntax error, runtime error, instruction-limit timeout, memory-limit exhaustion, missing `classify` function, or invalid return type/value, the engine fails closed to `"lazy"` (never silently promoting to `"pinned"` or bypassing `excluded`).
+- **Workspace Domain Profiles:** Multi-marker repositories union their active plugin sets; shared core plugins (`agy-lazy`, `agent-guard`, `x-ws-github`, `dev-engineering-kit`, `context-weaver`) stay active-eligible; unmatched Workspace Google and science/bio plugins default to `"lazy"`; unmatched workspaces fall back conservatively (`[[adr:agy-lazy/20261227015807]]`).
 
 ### 4. Adapter Protection & Whitelist Precedence (`adapter.protection`)
 
 Pinning classification governs catalog exposure; projection safety overlays non-negotiable protection rules defined in [[sot:agy-lazy/agy-adapter-contract]] (`schemas/config.schema.json`):
 - `protect_hooks_rules_agents` (default `true`): plugins declaring hooks, rules, agents, sidecars, or themes (plus `agy-lazy` itself) are never auto-disabled during `sync`. Already-disabled plugins in `config.json` (`plugins.<name>.enabled == false`) or `agy plugin list` are excluded from discovery and capability scanning.
-- `whitelist_official_marketplace` (default `true`): plugins from official marketplaces (`antigravity-plugins-official`, `antigravity-plugins-partners`) and OAuth/managed MCP servers (marked with `serverUrl`, `oauth`, `authProviderType`, or any non-loopback `https://` URL without static auth headers `Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`) are protected from auto-disable and proxying. Protected plugins retain native ownership of their MCP servers (never counted as `would_proxy_servers` and never duplicated into top-level `mcp_config.json`).
+- `official_marketplace_policy` (`"all" | "capabilities_only" | "none"`, default `"capabilities_only"`): replaces the legacy boolean flag with zero compatibility shims (`[[adr:agy-lazy/20261227015807]]`). Under `"all"`, official-marketplace plugins (`antigravity-plugins-official`, `antigravity-plugins-partners`) are protected wholesale (`official_marketplace`). Under `"capabilities_only"` (default), only plugins/servers bearing OAuth-managed MCP markers (`oauth_managed_mcp`) or auth-provider manifests (`auth_provider` from `auth.json`, `remote_auth.json`, or `mcp_config.json` `authProviderType`) are auto-protected alongside `protect_hooks_rules_agents`, `self_plugin`, and explicit allowlists. Under `"none"`, official/OAuth/auth auto-protection is skipped. Protected plugins retain native ownership of their MCP servers (never counted as `would_proxy_servers` and never duplicated into top-level `mcp_config.json`).
 - `vault_direct_skills` (default `true`): non-pinned loose direct skill directories are reversibly vaulted under `<snapshot_dir>/vault/skills/<name>` with SHA-256 verification instead of being left exposed or deleted.
+- `vault_links` (default `true`): direct reparse-point/junction/symlink entries (including dangling targets) are recorded in `vault_links[]` / `vaulted_links[]` and unlinked safely without `remove_dir_all` (`[[adr:agy-lazy/20261227015807]]`).
 - `protected_plugins` and `protected_servers` (default `[]`): explicit operator allowlists protecting named plugins and MCP servers regardless of marketplace origin or search frequency.
 - `sync --dry-run` evaluates all protection, whitelist, and vaulting rules with zero filesystem mutation and emits a `SyncDryRunReport`. `sync --index` probes ONLY `would_proxy_servers`.
 

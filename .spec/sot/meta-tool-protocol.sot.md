@@ -3,7 +3,7 @@ id: sot:agy-lazy/meta-tool-protocol
 title: "Unified Meta-Tool Protocol: lazy_find, lazy_inspect, lazy_call"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-26T21:35:00Z
+updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -15,21 +15,22 @@ rel:
 
 ## Rule
 
-Governing decision: [[adr:agy-lazy/20261226190930]]. Machine-readable contract: `schemas/meta-tools.schema.json` (JSON Schema Draft 2020-12).
+Governing decisions: [[adr:agy-lazy/20261226190930]], [[adr:agy-lazy/20261227015809]], [[adr:agy-lazy/20261227015810]]. Machine-readable contract: `schemas/meta-tools.schema.json` (JSON Schema Draft 2020-12).
 
 ### 1. Minimal Unified Surface (3 Tools)
 
-All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools whose combined definition overhead MUST remain **`< 400 tokens`**:
+All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools serialized in byte-canonical ASCII key order (`description`, `inputSchema`, `name`) for Prompt Caching prefix stability. Combined definition overhead is `1,006` bytes (`288` conservative tokens at `ceil(bytes/3.5)`, `198` punct-split tokens), remaining strictly **`< 400 tokens`** (`[[adr:agy-lazy/20261227015809]]`):
 
 | Tool | Purpose | Input Key Fields | Output Key Fields |
 | --- | --- | --- | --- |
-| `lazy_find` | Ranked search across skills and MCP tools | `query`, `kind` (`all`/`skill`/`mcp_tool`), `source`, `limit` (default `5`, max `20`), `cursor` | `items[]` (`id`, `kind`, `name`, `summary <= 200 chars`, `tier`, `score`, `estimated_tokens`), `total`, `truncated`, `next_cursor` |
+| `lazy_find` | Hybrid search (`BM25F` + TDWA 256-dim dense vectors + `RRF k=60`) across skills and MCP tools | `query`, `kind` (`all`/`skill`/`mcp_tool`), `source`, `limit` (default `5`, max `20`), `cursor`, `include_schema` (default `false`) | `items[]` (`id`, `kind`, `name`, `summary <= 200 chars`, `tier`, `score`, `estimated_tokens`, optional `input_schema`), `total`, `truncated`, `next_cursor` |
 | `lazy_inspect` | Load full `input_schema` (MCP) or `SKILL.md` body (skill) on demand | `id`, `include_examples` (default `false`), `max_chars` (default `8192`) | `id`, `kind`, `name`, `description`, `input_schema` or `skill_body`, `references[]`, `truncated`, `estimated_tokens` |
-| `lazy_call` | Execute a skill runbook lookup or forward an MCP tool call | `id`, `arguments`, `timeout_ms` (default `30000`) | `ok`, `id`, `kind`, `content` or `error`, `latency_ms`, `spawned_cold` |
+| `lazy_call` | Execute a skill runbook lookup, forward an MCP tool call, or run a sandboxed Lua 5.4 pipeline | XOR (`id` + `arguments`) vs `pipeline`; optional `timeout_ms` (default `30000`), `max_result_chars` (`256..=65536`, default `16384`), `select` (`string[]`) | `ok`, `id`, `kind`, `content` or `error`, `latency_ms`, `spawned_cold`, optional `truncated`, `offloaded_path`, `original_chars` |
 
 ### 2. Deterministic Pagination & Truncation
 
-- `lazy_find` caps `summary` at 200 characters and returns opaque `next_cursor` tokens whenever `total > limit`.
+- `lazy_find` caps `summary` at 200 characters, uses `CURSOR_VERSION = 2` opaque `next_cursor` tokens whenever `total > limit`, and optionally embeds stripped/bounded `input_schema` when `include_schema: true` (`[[adr:agy-lazy/20261227015809]]`).
+- Hybrid ranking fuses pre-indexed `BM25F` (`name` 3.0x, `tags` 2.5x, `summary` 1.5x, `args` 1.0x), acronym-aware identifier tokens, Unicode `u64` char-trigram typo rescue (`Dice >= 0.40`), 1-hop KR/EN synonyms (literal `1.0` > synonym `0.65`), and ScaleMCP TDWA 256-dim dense vectors (or validated external `embeddings.json`) via `RRF (k = 60)` anchored by exact-match tier (`[[adr:agy-lazy/20261227015809]]`).
 - `lazy_inspect` enforces `max_chars` and sets `truncated: true` rather than silently dumping oversized schemas or skill bodies into context.
 
 ### 3. `lazy_call` Semantics (`skill` vs `mcp_tool`)
@@ -40,6 +41,8 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
   - `arguments` (`object`): echoed caller arguments for agent execution context.
   - `source` (`string`, optional): plugin or workspace namespace owning the skill.
 - **`kind: "mcp_tool"`:** Validates that the item is not `excluded`, lazily spawns the downstream MCP server if not already running (recording `spawned_cold: true` on cold start, `false` when reusing a warm server), forwards `arguments` with `timeout_ms`, and returns the downstream JSON result in `content`.
+- **`pipeline` mode (`LuaPipelineExecutor`):** Wire schema omits `required: ["id", "arguments"]`; XOR between (`id` + `arguments`) and `pipeline` is enforced in `schemas/meta-tools.schema.json` and the dispatcher. Scripts run inside a fresh ephemeral Lua 5.4 VM (`spawn_blocking`, `max_calls = 16`, `instruction_limit`, `memory_limit_bytes`, `max_value_depth = 16`, no `io`/`os`/`debug`/`package`/`require`/`load`/`coroutine`). The injected `call(id, args)` host callback enforces `excluded` blocking and forbids recursive pipelines (`[[adr:agy-lazy/20261227015809]]`).
+- **`OutputGuard`:** Applies dot-path `select` projection (keys, numeric indices, `[]` wildcards; max `32` selectors, depth `16`), UTF-8-safe `max_result_chars` bounding, and oversized JSON offloading with structural summary metadata (`truncated`, `offloaded_path`, `original_chars`) before returning `lazyCallOutput` (`[[adr:agy-lazy/20261227015809]]`).
 - On failure (`ok: false`), `error` is required and conforms to `$defs/errorEnvelope`.
 
 ### 4. Standard Error Envelope
@@ -61,7 +64,9 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
 
 ### 5. Lifecycle Commands & Background Idle Reaper
 
-- **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via `McpTransportPort::list_tools` (`tools/list`) and refreshes `SchemaCache` entries so `lazy_find` and `lazy_inspect` remain zero-spawn.
+- **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via `McpTransportPort::list_tools` (`tools/list`), captures optional `ttlMs` / `cacheScope` hints, and refreshes `SchemaCache` v2 entries so `lazy_find` and `lazy_inspect` remain zero-spawn (`[[adr:agy-lazy/20261227015810]]`).
+- **MCP 2025/2026 `listChanged`:** `agy-lazy serve` advertises `capabilities.tools.listChanged: true`, multiplexes inbound `stdin` and outbound notifications via `tokio::select!`, and emits `notifications/tools/list_changed` strictly when the exposed byte-canonical tool-surface hash changes (`[[adr:agy-lazy/20261227015810]]`).
+- **Pure-Rust OAuth 2.1 + PKCE:** Remote Streamable HTTP endpoints returning `401 Unauthorized` resolve RFC 9728 / RFC 8414 metadata and authenticate via `S256` PKCE + loopback `127.0.0.1:0` callback using `rustls-tls` (zero OpenSSL / `native-tls`; `[[adr:agy-lazy/20261227015810]]`).
 - **`agy-lazy sync --scope <workspace|global> [--index]`** and **`agy-lazy restore --scope <workspace|global>`** follow the official Antigravity projection and `<snapshot_dir>/inventory.json` contracts in [[sot:agy-lazy/agy-adapter-contract]].
 - When running **`agy-lazy serve`**, a background `idle_timeout_sec` reaper task periodically invokes `shutdown_idle()` to reclaim idle downstream MCP servers without blocking stdio JSON-RPC framing.
 - When loaded via the root self-bootstrapping plugin bundle (`.antigravity-plugin/plugin.json` + root `mcp_config.json`), the MCP server is exposed under key `"hub"` via `"command": "node"` and `"args": ["${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", "serve"]` with `logo: "assets/logo.svg"`.
