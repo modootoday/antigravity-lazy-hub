@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.12"
+DEFAULT_VERSION="0.1.0-rc.13"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
