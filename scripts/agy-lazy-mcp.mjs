@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath } from "node:url";
+import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const RELEASE_REPO = "modootoday/antigravity-lazy-hub";
 export const RELEASE_BASE_URL = `https://github.com/${RELEASE_REPO}/releases/download`;
@@ -559,12 +560,292 @@ function isMainModule() {
   }
 }
 
+export const DEFAULT_HMR_MODULE_PATH = path.resolve(
+  __dirname,
+  "agy-lazy-hmr.mjs",
+);
+
+function createPersistentLineBus(stdin) {
+  const decoder = new StringDecoder("utf8");
+  let remainder = "";
+  const bufferedLines = [];
+  let subscriber = null;
+  let ended = false;
+  let destroyed = false;
+
+  const dispatchLine = (line) => {
+    if (subscriber && typeof subscriber.onLine === "function") {
+      subscriber.onLine(line);
+    } else {
+      bufferedLines.push(line);
+    }
+  };
+
+  const emitLines = () => {
+    let newlineIdx = remainder.indexOf("\n");
+    while (newlineIdx !== -1) {
+      let line = remainder.slice(0, newlineIdx);
+      remainder = remainder.slice(newlineIdx + 1);
+      if (line.endsWith("\r")) {
+        line = line.slice(0, -1);
+      }
+      if (line.trim().length > 0) {
+        dispatchLine(line);
+      }
+      newlineIdx = remainder.indexOf("\n");
+    }
+  };
+
+  const onData = (chunk) => {
+    if (chunk === null || chunk === undefined) {
+      return;
+    }
+    remainder += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    emitLines();
+  };
+
+  const triggerEnd = () => {
+    if (ended) {
+      return;
+    }
+    ended = true;
+    remainder += decoder.end();
+    emitLines();
+    if (remainder.length > 0) {
+      let line = remainder;
+      remainder = "";
+      if (line.endsWith("\r")) {
+        line = line.slice(0, -1);
+      }
+      if (line.trim().length > 0) {
+        dispatchLine(line);
+      }
+    }
+    if (subscriber && typeof subscriber.onEnd === "function") {
+      subscriber.onEnd();
+    }
+  };
+
+  if (stdin) {
+    stdin.on("data", onData);
+    stdin.on("end", triggerEnd);
+    stdin.on("close", triggerEnd);
+  }
+
+  return {
+    subscribe(nextSubscriber) {
+      subscriber = nextSubscriber;
+      while (bufferedLines.length > 0 && subscriber === nextSubscriber) {
+        const line = bufferedLines.shift();
+        if (typeof nextSubscriber.onLine === "function") {
+          nextSubscriber.onLine(line);
+        }
+      }
+      if (ended && subscriber === nextSubscriber) {
+        if (typeof nextSubscriber.onEnd === "function") {
+          nextSubscriber.onEnd();
+        }
+      }
+      return () => {
+        if (subscriber === nextSubscriber) {
+          subscriber = null;
+        }
+      };
+    },
+    destroy() {
+      if (destroyed) {
+        return;
+      }
+      destroyed = true;
+      subscriber = null;
+      if (stdin && typeof stdin.removeListener === "function") {
+        stdin.removeListener("data", onData);
+        stdin.removeListener("end", triggerEnd);
+        stdin.removeListener("close", triggerEnd);
+      }
+    },
+  };
+}
+
+async function loadHmrModule(hmrModulePath, seq) {
+  const resolved = path.resolve(hmrModulePath);
+  const stat = await fsp.stat(resolved);
+  if (!stat.isFile()) {
+    throw new Error(`HMR module is not a file: ${resolved}`);
+  }
+  const versionTag = `${stat.mtimeMs}-${seq}`;
+  const moduleUrl = `${pathToFileURL(resolved).href}?v=${encodeURIComponent(versionTag)}`;
+  const mod = await import(moduleUrl);
+  if (!mod || typeof mod.runHmrSession !== "function") {
+    throw new Error(
+      `HMR module "${resolved}" does not export runHmrSession().`,
+    );
+  }
+  return {
+    mod,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    stamp: `${stat.mtimeMs}:${stat.size}`,
+    versionTag,
+  };
+}
+
+export async function runFixedLoader({
+  args = [],
+  hmrModulePath = DEFAULT_HMR_MODULE_PATH,
+  resolveBinary = () => ensureBinary(),
+  spawnChild = (bin, spawnArgs) =>
+    spawn(bin, spawnArgs, {
+      stdio: ["pipe", "pipe", "inherit"],
+      windowsHide: true,
+    }),
+  stdin = process.stdin,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  pollIntervalMs = 2000,
+  drainTimeoutMs = 15_000,
+  handshakeTimeoutMs = 10_000,
+  inventoryPaths,
+  manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const logStderr = (message) => {
+    try {
+      if (stderr && !stderr.destroyed && !stderr.writableEnded) {
+        stderr.write(`${message}\n`);
+      }
+    } catch {
+      // Ignore stderr write errors during teardown.
+    }
+  };
+
+  let seq = 1;
+  let loaded = await loadHmrModule(hmrModulePath, seq);
+  let currentMod = loaded.mod;
+  const lineBus = createPersistentLineBus(stdin);
+
+  let shutdownRequested = false;
+  let activeShutdownFn = null;
+
+  const signals =
+    platform === "win32"
+      ? ["SIGINT", "SIGTERM"]
+      : ["SIGINT", "SIGTERM", "SIGHUP"];
+  const signalHandlers = signals.map((sig) => {
+    const handler = () => {
+      shutdownRequested = true;
+      if (typeof activeShutdownFn === "function") {
+        void activeShutdownFn(0);
+      }
+    };
+    process.on(sig, handler);
+    return [sig, handler];
+  });
+
+  let handoffState = {
+    activeChild: null,
+    activeBinaryPath: null,
+    cachedInitializeFrame: null,
+    cachedInitializeId: undefined,
+    cachedInitializedFrame: null,
+    pendingQueue: [],
+    currentFingerprint: null,
+    lastKnownVersion: null,
+    crashTimestamps: [],
+    loadedHmrStamp: loaded.stamp,
+    failedHmrStamp: null,
+  };
+
+  try {
+    while (true) {
+      const effectiveInventoryPaths =
+        inventoryPaths ??
+        (typeof currentMod.defaultInventoryPaths === "function"
+          ? currentMod.defaultInventoryPaths({ args, env })
+          : []);
+
+      const result = await currentMod.runHmrSession({
+        args,
+        hmrModulePath,
+        resolveBinary,
+        spawnChild,
+        lineBus,
+        stdout,
+        stderr,
+        pollIntervalMs,
+        drainTimeoutMs,
+        handshakeTimeoutMs,
+        inventoryPaths: effectiveInventoryPaths,
+        manifestCandidates,
+        env,
+        platform,
+        state: handoffState,
+        isShuttingDown: () => shutdownRequested,
+        onShutdownRegister: (fn) => {
+          activeShutdownFn = fn;
+        },
+        helpers: { findOnPath },
+      });
+
+      if (!result || result.action !== "reload_hmr") {
+        return result?.code ?? 0;
+      }
+
+      handoffState = {
+        ...handoffState,
+        ...(result.state ?? {}),
+      };
+
+      if (shutdownRequested) {
+        if (
+          handoffState.activeChild &&
+          typeof currentMod.stopChildGracefully === "function"
+        ) {
+          await currentMod.stopChildGracefully(handoffState.activeChild, 500);
+        }
+        return 0;
+      }
+
+      const targetStamp = result.targetStamp ?? null;
+      seq += 1;
+      try {
+        loaded = await loadHmrModule(hmrModulePath, seq);
+        currentMod = loaded.mod;
+        handoffState.loadedHmrStamp = loaded.stamp;
+        handoffState.failedHmrStamp = null;
+        logStderr(
+          `[agy-lazy] hot-reloaded HMR layer -> v=${loaded.versionTag}`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logStderr(`[agy-lazy] HMR module reload rollback: ${msg}`);
+        if (targetStamp) {
+          handoffState.failedHmrStamp = targetStamp;
+        }
+        // Keep the previous HMR module active and resume with handoffState intact.
+      }
+    }
+  } finally {
+    for (const [sig, handler] of signalHandlers) {
+      process.removeListener(sig, handler);
+    }
+    lineBus.destroy();
+  }
+}
+
 if (isMainModule()) {
   try {
     releasePluginRootCwd();
-    const binaryPath = await ensureBinary();
-    const exitCode = await execPassthrough(binaryPath, process.argv.slice(2));
-    process.exitCode = exitCode;
+    const cliArgs = process.argv.slice(2);
+    if (cliArgs[0] === "serve" && process.env.AGY_LAZY_NO_HMR !== "1") {
+      const exitCode = await runFixedLoader({ args: cliArgs });
+      process.exitCode = exitCode;
+    } else {
+      const binaryPath = await ensureBinary();
+      const exitCode = await execPassthrough(binaryPath, cliArgs);
+      process.exitCode = exitCode;
+    }
   } catch (err) {
     process.stderr.write(
       `[agy-lazy] ${err instanceof Error ? err.message : String(err)}\n`,

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -17,14 +18,20 @@ import {
   parseSha256Sums,
   releasePluginRootCwd,
   resolveTarget,
+  runFixedLoader,
   sha256Buffer,
   verifyArchiveChecksum,
 } from "../scripts/agy-lazy-mcp.mjs";
+import {
+  collectWatchFingerprint,
+  defaultInventoryPaths,
+} from "../scripts/agy-lazy-hmr.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const pluginRoot = repoRoot;
 const launcherPath = path.join(pluginRoot, "scripts", "agy-lazy-mcp.mjs");
+const hmrPath = path.join(pluginRoot, "scripts", "agy-lazy-hmr.mjs");
 
 test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin ID policy", () => {
   const cargoToml = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
@@ -101,16 +108,26 @@ test("mcp_config.json uses node and ${PLUGIN_ROOT}/scripts/agy-lazy-mcp.mjs", ()
   });
 });
 
-test("agy-lazy-mcp.mjs imports only Node.js built-in modules", () => {
-  const source = fs.readFileSync(launcherPath, "utf8");
-  const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map(
-    (m) => m[1],
-  );
-  assert.ok(specifiers.length > 0);
-  for (const spec of specifiers) {
-    assert.ok(
-      spec.startsWith("node:"),
-      `Disallowed non-builtin import "${spec}" in agy-lazy-mcp.mjs`,
+test("agy-lazy-mcp.mjs and agy-lazy-hmr.mjs import only Node.js built-in modules and use zero fs.watch handles", () => {
+  for (const [label, filePath] of [
+    ["agy-lazy-mcp.mjs", launcherPath],
+    ["agy-lazy-hmr.mjs", hmrPath],
+  ]) {
+    const source = fs.readFileSync(filePath, "utf8");
+    const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map(
+      (m) => m[1],
+    );
+    assert.ok(specifiers.length > 0, `Expected imports in ${label}`);
+    for (const spec of specifiers) {
+      assert.ok(
+        spec.startsWith("node:"),
+        `Disallowed non-builtin import "${spec}" in ${label}`,
+      );
+    }
+    assert.equal(
+      /\bfs\.watch(File)?\b/.test(source),
+      false,
+      `${label} must not use fs.watch or fs.watchFile (Windows handle safety)`,
     );
   }
 });
@@ -608,3 +625,611 @@ test(
     }
   },
 );
+
+function createNdjsonHarness() {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const messages = [];
+  const waiters = [];
+  let stdoutBuf = "";
+  let stderrText = "";
+
+  stdout.on("data", (chunk) => {
+    stdoutBuf += chunk.toString("utf8");
+    let idx = stdoutBuf.indexOf("\n");
+    while (idx !== -1) {
+      const line = stdoutBuf.slice(0, idx).replace(/\r$/, "");
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (line.trim()) {
+        const msg = JSON.parse(line);
+        messages.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i -= 1) {
+          if (waiters[i].predicate(msg)) {
+            const [w] = waiters.splice(i, 1);
+            clearTimeout(w.timer);
+            w.resolve(msg);
+          }
+        }
+      }
+      idx = stdoutBuf.indexOf("\n");
+    }
+  });
+
+  const stderrWaiters = [];
+  stderr.on("data", (chunk) => {
+    stderrText += chunk.toString("utf8");
+    for (let i = stderrWaiters.length - 1; i >= 0; i -= 1) {
+      if (stderrWaiters[i].predicate(stderrText)) {
+        const [w] = stderrWaiters.splice(i, 1);
+        clearTimeout(w.timer);
+        w.resolve(stderrText);
+      }
+    }
+  });
+
+  const send = (obj) => {
+    stdin.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  const waitForMessage = (predicate, timeoutMs = 5000) => {
+    const existing = messages.find(predicate);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.resolve === resolve);
+        if (idx !== -1) {
+          waiters.splice(idx, 1);
+        }
+        reject(
+          new Error(
+            `Timed out waiting for NDJSON message after ${timeoutMs}ms; got=${JSON.stringify(messages)} stderr=${stderrText}`,
+          ),
+        );
+      }, timeoutMs);
+      waiters.push({ predicate, resolve, timer });
+    });
+  };
+
+  const waitForStderr = (predicate, timeoutMs = 5000) => {
+    if (predicate(stderrText)) {
+      return Promise.resolve(stderrText);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = stderrWaiters.findIndex((w) => w.resolve === resolve);
+        if (idx !== -1) {
+          stderrWaiters.splice(idx, 1);
+        }
+        reject(
+          new Error(
+            `Timed out waiting for stderr match after ${timeoutMs}ms; stderr=${stderrText}`,
+          ),
+        );
+      }, timeoutMs);
+      stderrWaiters.push({ predicate, resolve, timer });
+    });
+  };
+
+  return {
+    stdin,
+    stdout,
+    stderr,
+    messages,
+    getStderr: () => stderrText,
+    send,
+    waitForMessage,
+    waitForStderr,
+  };
+}
+
+function buildMockMcpServerSource({
+  version,
+  inventoryPath = null,
+  hangMarkerPath = null,
+  slowMs = 0,
+}) {
+  return [
+    'import fs from "node:fs";',
+    'import readline from "node:readline";',
+    `const VERSION = ${JSON.stringify(version)};`,
+    `const INV_PATH = ${JSON.stringify(inventoryPath)};`,
+    `const HANG_MARKER = ${JSON.stringify(hangMarkerPath)};`,
+    `const SLOW_MS = ${Number(slowMs)};`,
+    'const INV_TAG = INV_PATH && fs.existsSync(INV_PATH) ? JSON.parse(fs.readFileSync(INV_PATH, "utf8")).tag : "none";',
+    'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'rl.on("line", (line) => {',
+    '  if (!line.trim()) return;',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "mock", version: VERSION } } }) + "\\n");',
+    '  } else if (msg.method === "tools/call") {',
+    '    const toolName = msg.params?.name ?? "echo";',
+    '    if (toolName === "hang") {',
+    '      if (HANG_MARKER) fs.writeFileSync(HANG_MARKER, String(process.pid));',
+    '      return;',
+    '    }',
+    '    const reply = () => {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { version: VERSION, pid: process.pid, invTag: INV_TAG } }) + "\\n");',
+    '    };',
+    '    if (toolName === "slow" && SLOW_MS > 0) {',
+    '      setTimeout(reply, SLOW_MS);',
+    '    } else {',
+    '      reply();',
+    '    }',
+    '  }',
+    '});',
+    'process.stdin.on("end", () => process.exit(0));',
+  ].join("\n");
+}
+
+function bumpMtime(filePath, offsetSeconds = 5) {
+  const now = new Date(Date.now() + offsetSeconds * 1000);
+  fs.utimesSync(filePath, now, now);
+}
+
+test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain and queue buffering", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-swap-"));
+  try {
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", slowMs: 220 }),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 40,
+      drainTimeoutMs: 5000,
+      handshakeTimeoutMs: 5000,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.version, "v1");
+    const v1Pid = r2.result.pid;
+
+    // Start an in-flight slow request on v1, then swap the script to v2 and queue id=4 during drain/swap.
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "slow" } });
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v2", slowMs: 0 }),
+    );
+    bumpMtime(serverScript, 2);
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    h.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "echo" } });
+
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    const r4 = await h.waitForMessage((m) => m.id === 4);
+    assert.equal(r3.result.version, "v1");
+    assert.equal(r4.result.version, "v2");
+    assert.notEqual(r4.result.pid, v1Pid);
+
+    const initReplies = h.messages.filter((m) => m.id === 1);
+    assert.equal(initReplies.length, 1, "Client must never receive duplicate initialize replies");
+
+    assert.throws(
+      () => process.kill(v1Pid, 0),
+      /ESRCH|EPERM/,
+      "Old v1 worker process should have exited after hot-swap",
+    );
+    assert.match(h.getStderr(), /hot-swapped MCP worker \(binary\)/);
+
+    h.stdin.end();
+    const exitCode = await loaderPromise;
+    assert.equal(exitCode, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR 3-layer loader hot-reloads worker when inventory.json changes", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-inv-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "initial" }));
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 40,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.invTag, "initial");
+    const pid1 = r2.result.pid;
+
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "reloaded-catalog" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
+
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    assert.equal(r3.result.invTag, "reloaded-catalog");
+    assert.notEqual(r3.result.pid, pid1);
+    assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR 3-layer loader rolls back to active worker on broken candidate handshake", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-rollback-"));
+  try {
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v2" }),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 40,
+      handshakeTimeoutMs: 2000,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.version, "v2");
+    const v2Pid = r2.result.pid;
+
+    // Replace binary with invalid JSON output during initialize handshake.
+    await fsp.writeFile(
+      serverScript,
+      'process.stdout.write("not-valid-json\\n"); setTimeout(() => process.exit(0), 200);\n',
+    );
+    bumpMtime(serverScript, 3);
+    await h.waitForStderr((s) => s.includes("HMR rollback"));
+
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    assert.equal(r3.result.version, "v2");
+    assert.equal(r3.result.pid, v2Pid);
+    assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR 3-layer loader emits -32000 on unexpected crash, respawns, and replays initialize", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-crash-"));
+  try {
+    const hangMarkerPath = path.join(tmpDir, "hang.pid");
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", hangMarkerPath }),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 5000,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Send a request that stays in-flight and wait until the worker receives it.
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "hang" } });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(hangMarkerPath) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(hangMarkerPath), "Worker did not receive hang request");
+    const crashedPid = Number(await fsp.readFile(hangMarkerPath, "utf8"));
+    process.kill(crashedPid);
+
+    const errFrame = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(errFrame.error?.code, -32000);
+    assert.match(errFrame.error?.message ?? "", /exited unexpectedly/);
+
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    assert.equal(r3.result.version, "v1");
+    assert.notEqual(r3.result.pid, crashedPid);
+    assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on syntax errors without dropping worker or session", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-self-"));
+  try {
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1" }),
+    );
+
+    const baseHmrSource = await fsp.readFile(hmrPath, "utf8");
+    const tagHook = "const logStderr = (message) => {";
+    assert.ok(baseHmrSource.includes(tagHook));
+    const buildTaggedHmr = (tag) =>
+      baseHmrSource.replace(
+        tagHook,
+        `if (stderr && !stderr.destroyed) stderr.write("[hmr-layer:${tag}]\\n");\n  ${tagHook}`,
+      );
+
+    const tmpHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
+    await fsp.writeFile(tmpHmrPath, buildTaggedHmr("v1"));
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: tmpHmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 40,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    await h.waitForStderr((s) => s.includes("[hmr-layer:v1]"));
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    const workerPid = r2.result.pid;
+
+    // 1. Overwrite HMR module with broken syntax -> rollback keeps v1 & live worker!
+    await fsp.writeFile(tmpHmrPath, "export function runHmrSession( { broken");
+    bumpMtime(tmpHmrPath, 2);
+    await h.waitForStderr((s) => s.includes("HMR module reload rollback"));
+
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    assert.equal(r3.result.pid, workerPid, "Worker PID must stay alive across HMR rollback");
+
+    // 2. Overwrite HMR module with valid v2 -> hot-reloads Layer 2 without killing worker!
+    await fsp.writeFile(tmpHmrPath, buildTaggedHmr("v2"));
+    bumpMtime(tmpHmrPath, 5);
+    await h.waitForStderr(
+      (s) =>
+        s.includes("hot-reloaded HMR layer -> v=") &&
+        s.includes("[hmr-layer:v2]"),
+    );
+
+    h.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "echo" } });
+    const r4 = await h.waitForMessage((m) => m.id === 4);
+    assert.equal(r4.result.pid, workerPid, "Worker PID must stay alive across HMR layer reload");
+
+    // 3. Kill worker after v2 reload to confirm cachedInitializeFrame survived handoff!
+    process.kill(workerPid);
+    await h.waitForStderr((s) => s.includes("respawning (1/5)"));
+    h.send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo" } });
+    const r5 = await h.waitForMessage((m) => m.id === 5);
+    assert.notEqual(r5.result.pid, workerPid);
+    assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, and hmrModulePath changes without throwing on ENOENT", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-fp-"));
+  try {
+    const manifestPath = path.join(tmpDir, "plugin.json");
+    const binPath = path.join(tmpDir, "agy-lazy-bin");
+    const pathDir = path.join(tmpDir, "path-bin");
+    const invPath = path.join(tmpDir, "inventory.json");
+    const fakeHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
+    await fsp.mkdir(pathDir, { recursive: true });
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.4" }));
+    await fsp.writeFile(binPath, "bin-v1");
+    await fsp.writeFile(fakeHmrPath, "export async function runHmrSession() {}");
+
+    const env = { PATH: pathDir };
+    const fp0 = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+    });
+
+    // Version change
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.5" }));
+    const fpVersion = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+    });
+    assert.notEqual(fpVersion, fp0);
+
+    // Transient missing plugin.json does not throw and preserves previousVersion
+    await fsp.rm(manifestPath);
+    const fpMissingPreserved = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+      previousVersion: "0.1.0-rc.5",
+    });
+    assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.0-rc.5");
+
+    // Binary stat change
+    await fsp.writeFile(binPath, "bin-v2-longer");
+    bumpMtime(binPath, 2);
+    const fpBin = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+      previousVersion: "0.1.0-rc.5",
+    });
+    assert.notEqual(fpBin, fpMissingPreserved);
+
+    // PATH binary change
+    const pathBinName = process.platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
+    const pathBinFile = path.join(pathDir, pathBinName);
+    await fsp.writeFile(pathBinFile, "path-bin-v1");
+    if (process.platform !== "win32") {
+      await fsp.chmod(pathBinFile, 0o755);
+    }
+    const fpPath = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+      previousVersion: "0.1.0-rc.5",
+    });
+    assert.notEqual(fpPath, fpBin);
+
+    // Inventory stat change
+    await fsp.writeFile(invPath, JSON.stringify({ schema_version: 1 }));
+    const fpInv = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+      previousVersion: "0.1.0-rc.5",
+    });
+    assert.notEqual(fpInv, fpPath);
+
+    // HMR module stat change
+    await fsp.writeFile(fakeHmrPath, "export async function runHmrSession() { return { action: 'exit', code: 0 }; }");
+    bumpMtime(fakeHmrPath, 4);
+    const fpHmr = await collectWatchFingerprint({
+      binaryPath: binPath,
+      hmrModulePath: fakeHmrPath,
+      manifestCandidates: [manifestPath],
+      inventoryPaths: [invPath],
+      env,
+      platform: process.platform,
+      previousVersion: "0.1.0-rc.5",
+    });
+    assert.notEqual(fpHmr, fpInv);
+
+    // defaultInventoryPaths parses --workspace and --workspace= forms
+    const wsA = path.join(tmpDir, "ws-a");
+    const wsB = path.join(tmpDir, "ws-b");
+    const fakeHome = path.join(tmpDir, "home");
+    const expectedGlobal = path.join(
+      fakeHome,
+      ".gemini",
+      "config",
+      ".agy-lazy",
+      "snapshots",
+      "inventory.json",
+    );
+    assert.deepEqual(
+      defaultInventoryPaths({
+        args: ["serve", "--workspace", wsA],
+        homedir: fakeHome,
+      }),
+      [
+        expectedGlobal,
+        path.join(wsA, ".agents", ".agy-lazy", "snapshots", "inventory.json"),
+      ],
+    );
+    assert.deepEqual(
+      defaultInventoryPaths({
+        args: ["serve", `--workspace=${wsB}`],
+        homedir: fakeHome,
+      }),
+      [
+        expectedGlobal,
+        path.join(wsB, ".agents", ".agy-lazy", "snapshots", "inventory.json"),
+      ],
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
