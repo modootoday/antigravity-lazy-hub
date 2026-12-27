@@ -200,6 +200,8 @@ pub fn scan_plugin_capabilities(
             has_sidecars,
             has_themes,
             oauth_managed_servers,
+            has_auth_providers: false,
+            auth_providers: Vec::new(),
             skill_count,
             mcp_server_count,
         });

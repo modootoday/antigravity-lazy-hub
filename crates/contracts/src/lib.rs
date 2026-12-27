@@ -7,6 +7,7 @@
 //! and Hexagonal Port traits. Contains zero workspace dependencies and performs
 //! zero filesystem, network, subprocess, or environment I/O.
 
+pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod error;
@@ -15,22 +16,25 @@ pub mod ports;
 pub mod snapshot;
 pub mod telemetry;
 
+pub use auth::AuthServerStatus;
 pub use catalog::{
-    CatalogItem, CatalogItemKind, McpServerConfig, McpToolDescriptor, McpTransportKind, PinTier,
-    PolicyContext, PolicyItemView, SkillDescriptor,
+    CacheScope, CatalogItem, CatalogItemKind, McpCacheMetadata, McpServerConfig, McpToolDescriptor,
+    McpTransportKind, PinTier, PolicyContext, PolicyItemView, SkillDescriptor,
 };
 pub use config::{
-    AdapterConfig, AdapterMode, AdapterProtectionConfig, AgyLazyConfig, DefaultPinTier,
-    DiscoveryConfig, LuaPolicyConfig, McpProxyConfig, PinningConfig, TelemetryConfig,
-    CONFIG_SCHEMA_VERSION,
+    AdapterConfig, AdapterMode, AdapterProtectionConfig, AgyLazyConfig, Bm25fWeights,
+    DefaultPinTier, DiscoveryConfig, LuaPolicyConfig, McpProxyConfig, OAuthBrokerConfig,
+    OfficialMarketplacePolicy, OutputGuardConfig, PinningConfig, RetrievalConfig, TelemetryConfig,
+    WorkspaceProfileConfig, CONFIG_SCHEMA_VERSION,
 };
 pub use error::{AgyLazyError, ErrorCode, ErrorEnvelope};
 pub use meta_tools::{
     LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
     LazyInspectInput, LazyInspectOutput, SkillCallContent, DEFAULT_CALL_TIMEOUT_MS,
-    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS, MAX_CALL_TIMEOUT_MS, MAX_FIND_LIMIT,
-    MAX_FIND_QUERY_LEN, MAX_INSPECT_MAX_CHARS, MAX_META_TOOL_TOKENS, MAX_SUMMARY_CHARS,
-    MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
+    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS, DEFAULT_MAX_RESULT_CHARS, MAX_CALL_TIMEOUT_MS,
+    MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN, MAX_INSPECT_MAX_CHARS, MAX_MAX_RESULT_CHARS,
+    MAX_META_TOOL_TOKENS, MAX_SELECT_PATHS, MAX_SUMMARY_CHARS, MIN_CALL_TIMEOUT_MS,
+    MIN_INSPECT_MAX_CHARS, MIN_MAX_RESULT_CHARS,
 };
 pub use ports::{
     AdapterProjectionPort, CatalogDiscoveryPort, CatalogIndexPort, DiscoveryBundle, IndexSummary,
@@ -39,7 +43,11 @@ pub use ports::{
 pub use snapshot::{
     ManagedInventory, PluginCapabilitySummary, ProjectionPlan, ProjectionScope,
     ProtectedPluginRecord, ProtectionReason, SnapshotEntry, SnapshotManifest, SyncDryRunReport,
-    VaultSnapshotEntry, VaultedSkillEntry, WhitelistedServerRecord, INVENTORY_SCHEMA_VERSION,
-    SNAPSHOT_MANIFEST_VERSION,
+    VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry, WhitelistedServerRecord,
+    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
 };
-pub use telemetry::{PinCandidate, TelemetryBreakdown, TelemetryReport, TELEMETRY_SCHEMA_VERSION};
+pub use telemetry::{
+    ApplyTiming, OptimizationAction, OptimizationPlan, OptimizationRecommendation, PinCandidate,
+    TelemetryBreakdown, TelemetryReport, OPTIMIZATION_PLAN_SCHEMA_VERSION,
+    TELEMETRY_SCHEMA_VERSION,
+};

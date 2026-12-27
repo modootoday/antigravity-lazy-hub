@@ -250,12 +250,16 @@ fn build_projection_plan(
             vaulted_skills: prev_inventory
                 .map(|inv| inv.vaulted_skills.clone())
                 .unwrap_or_default(),
+            vaulted_links: prev_inventory
+                .map(|inv| inv.vaulted_links.clone())
+                .unwrap_or_default(),
         },
         protection: app.config.adapter.protection.clone(),
         plugin_capabilities,
         protected_plugins: Vec::new(),
         whitelisted_servers: Vec::new(),
         vault_skill_dirs,
+        vault_link_dirs: Vec::new(),
     })
 }
 
@@ -343,6 +347,7 @@ pub fn run_find(
         source,
         limit,
         cursor,
+        include_schema: false,
     })
 }
 
@@ -383,8 +388,11 @@ pub async fn run_call(
     Ok(app
         .router
         .call(LazyCallInput {
-            id,
-            arguments,
+            id: Some(id),
+            arguments: Some(arguments),
+            pipeline: None,
+            select: None,
+            max_result_chars: None,
             timeout_ms,
         })
         .await)

@@ -176,6 +176,8 @@ impl PinningEngine {
                         max_pinned_tokens: self.config.max_pinned_tokens,
                         promote_after_searches: self.promote_after_searches,
                         baseline_turns: self.baseline_turns,
+                        workspace_markers: Vec::new(),
+                        active_profile: None,
                     };
                     engine.classify(&item.to_policy_view(), &ctx)
                 }

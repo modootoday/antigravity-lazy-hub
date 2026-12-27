@@ -596,6 +596,8 @@ fn rich_tool(server: &str, name: &str, desc: &str, tags: &str) -> McpToolDescrip
         input_schema: schema,
         tags: tags.split_whitespace().map(str::to_string).collect(),
         estimated_tokens: est_tokens,
+        ttl_ms: None,
+        cache_scope: None,
     }
 }
 
@@ -1934,7 +1936,7 @@ verify_checksums_on_restore = true
 
 [adapter.protection]
 protect_hooks_rules_agents = true
-whitelist_official_marketplace = true
+official_marketplace_policy = "all"
 vault_direct_skills = true
 protected_plugins = ["explicit-keep"]
 protected_servers = ["pinned-keep-srv"]

@@ -151,6 +151,7 @@ impl CatalogIndexPort for CatalogRegistry {
                     tier: entry.item.tier,
                     score: entry.score,
                     estimated_tokens: Some(entry.item.estimated_tokens),
+                    input_schema: None,
                 }
             })
             .collect();

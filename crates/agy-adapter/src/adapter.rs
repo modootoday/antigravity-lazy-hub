@@ -263,6 +263,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             created_at: Utc::now(),
             entries,
             vault_entries,
+            vault_links: Vec::new(),
         };
         validate_manifest_strict(&manifest)?;
 
@@ -386,6 +387,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             would_proxy_servers,
             whitelisted_servers: protection.whitelisted_servers,
             would_vault_skills,
+            would_vault_links: Vec::new(),
             estimated_tokens_before: before,
             estimated_tokens_after: after,
             estimated_tokens_saved: saved,
@@ -579,6 +581,7 @@ mod tests {
             protected_plugins: Vec::new(),
             whitelisted_servers: Vec::new(),
             vault_skill_dirs: Vec::new(),
+            vault_link_dirs: Vec::new(),
         }
     }
 
@@ -592,6 +595,7 @@ mod tests {
             skills: Vec::new(),
             disabled_plugins: Vec::new(),
             vaulted_skills: Vec::new(),
+            vaulted_links: Vec::new(),
         }
     }
 
@@ -677,6 +681,8 @@ mod tests {
                     input_schema: json!({"type": "object"}),
                     tags: vec![],
                     estimated_tokens: 80,
+                    ttl_ms: None,
+                    cache_scope: None,
                 },
                 PinTier::Lazy,
             ),
@@ -725,6 +731,7 @@ mod tests {
             ],
             disabled_plugins: vec![],
             vaulted_skills: vec![],
+            vaulted_links: vec![],
         };
         let plan = make_plan(
             ProjectionScope::Workspace,
@@ -862,6 +869,7 @@ mod tests {
             skills: vec![],
             disabled_plugins: vec!["noisy-a".to_string(), "noisy-b".to_string()],
             vaulted_skills: vec![],
+            vaulted_links: vec![],
         };
         let plan = make_plan(
             ProjectionScope::Global,
@@ -1037,6 +1045,7 @@ mod tests {
                     backup_file: None,
                 }],
                 vault_entries: vec![],
+                vault_links: vec![],
             };
             let err = validate_manifest_strict(&manifest)
                 .expect_err(&format!("expected rejection for '{bad}'"));
@@ -1055,6 +1064,7 @@ mod tests {
                     backup_file: Some(bad.to_string()),
                 }],
                 vault_entries: vec![],
+                vault_links: vec![],
             };
             let err = validate_manifest_strict(&manifest)
                 .expect_err(&format!("expected rejection for backup '{bad}'"));
@@ -1079,6 +1089,7 @@ mod tests {
                 },
             ],
             vault_entries: vec![],
+            vault_links: vec![],
         };
         let err = validate_manifest_strict(&dup_manifest).expect_err("duplicate rejected");
         assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
@@ -1178,8 +1189,9 @@ mod tests {
         );
         plan.protection = AdapterProtectionConfig {
             protect_hooks_rules_agents: true,
-            whitelist_official_marketplace: true,
+            official_marketplace_policy: agy_lazy_contracts::OfficialMarketplacePolicy::All,
             vault_direct_skills: true,
+            vault_links: true,
             protected_plugins: vec!["explicit-plugin".to_string()],
             protected_servers: vec!["allowlisted-srv".to_string()],
         };
