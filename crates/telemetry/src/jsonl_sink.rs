@@ -33,13 +33,18 @@ fn acquire_file_lock(lock_path: &Path) -> Result<TelemetryFileLock, AgyLazyError
                     lock_path: lock_path.to_path_buf(),
                 });
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if let Ok(age) = modified.elapsed() {
-                            if age > LOCK_STALE_AGE {
-                                let _ = fs::remove_file(lock_path);
-                                continue;
+            Err(err)
+                if err.kind() == ErrorKind::AlreadyExists
+                    || (cfg!(windows) && err.kind() == ErrorKind::PermissionDenied) =>
+            {
+                if err.kind() == ErrorKind::AlreadyExists {
+                    if let Ok(meta) = fs::metadata(lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if let Ok(age) = modified.elapsed() {
+                                if age > LOCK_STALE_AGE {
+                                    let _ = fs::remove_file(lock_path);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -48,7 +53,7 @@ fn acquire_file_lock(lock_path: &Path) -> Result<TelemetryFileLock, AgyLazyError
                     return Err(AgyLazyError::new(
                         ErrorCode::AdapterIoError,
                         format!(
-                            "timed out waiting for telemetry advisory lock `{}`",
+                            "timed out waiting for telemetry advisory lock `{}`: {err}",
                             lock_path.display()
                         ),
                     ));

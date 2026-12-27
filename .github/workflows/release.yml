@@ -208,9 +208,11 @@ jobs:
           mkdir -p "dist/${name}/plugin/.antigravity-plugin" "dist/${name}/plugin/rules" "dist/${name}/plugin/scripts" "dist/${name}/plugin/assets"
           cp .antigravity-plugin/plugin.json "dist/${name}/plugin/.antigravity-plugin/plugin.json"
           cp mcp_config.json "dist/${name}/plugin/mcp_config.json"
+          cp hooks.json "dist/${name}/plugin/hooks.json"
           cp rules/AGENTS.md "dist/${name}/plugin/rules/AGENTS.md"
           cp scripts/agy-lazy-mcp.mjs "dist/${name}/plugin/scripts/agy-lazy-mcp.mjs"
           cp scripts/agy-lazy-hmr.mjs "dist/${name}/plugin/scripts/agy-lazy-hmr.mjs"
+          cp scripts/agy-lazy-session-hook.mjs "dist/${name}/plugin/scripts/agy-lazy-session-hook.mjs"
           cp assets/logo.svg "dist/${name}/plugin/assets/logo.svg"
           cd dist
           case "${{ matrix.target }}" in

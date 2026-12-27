@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.12] - 2026-12-27
+
+Twelfth prerelease candidate adding a symmetric `agy-lazy plugin` CLI surface mirroring `agy plugin` with one-step absorption and a strictly read-only `SessionStart` drift notification hook.
+
+### Added
+- **Symmetric `agy-lazy plugin` CLI (`crates/cli/src/plugin_cmd.rs`):**
+  - Added `install`, `uninstall`, `list`, `enable`, `disable`, `import`, `validate`, and `status` mirroring `agy plugin`.
+  - `install` / `import` absorb newly installed plugins in one step via `index` + `sync` (opt-out with `--no-sync` / `--no-index`); `uninstall` / `disable` enforce self-plugin safety guards (`PolicyDenied` on active snapshot unless `--force` / refusing to disable `agy-lazy`); `list --json` classifies each plugin's `agy_lazy_state` (`self`, `absorbed_disabled`, `absorbed_surgical`, `protected`, `unabsorbed`, `user_disabled`).
+  - `status` performs a zero-mutation, zero-spawn exact drift check against live configs, `inventory.json`, and circuit-breaker state with zero false positives on already-synced environments.
+- **Read-Only `SessionStart` Drift Hook (`hooks.json`, `scripts/agy-lazy-session-hook.mjs`):**
+  - Runs once at session startup with zero npm dependencies and strict fail-open semantics (`{}` on clean state, timeout, missing binary, or error).
+  - Emits Antigravity `injectSteps` (`systemMessage` + inline `metadata.user_markdown`) only when unabsorbed external plugins/skills/MCP servers are detected, instructing on-demand absorption when the user asks instead of mutating disk automatically.
+  - Bundled in `release.yml`, `install.ps1`, and `install.sh` in-place plugin updates (keeping `.antigravity-plugin/plugin.json` written last for HMR).
+
 ## [0.1.0-rc.11] - 2026-12-27
 
 Eleventh prerelease candidate hardening the 3-layer HMR MCP loader, HTTPS bootstrapper/installers, `inventory.schema.json`, release workflow preflight, and version SSOT across the workspace.
