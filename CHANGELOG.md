@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Fourth prerelease candidate eliminating Windows file-lock upgrade failures across the CLI installers, root plugin launcher, Node.js wrapper, and `agy-lazy serve` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
 
+### Added
+- **3-Layer Live MCP Stdio HMR Architecture (`scripts/agy-lazy-mcp.mjs`, `scripts/agy-lazy-hmr.mjs`):**
+  - **Layer 1 — Fixed Thin Loader (`scripts/agy-lazy-mcp.mjs`):** added `DEFAULT_HMR_MODULE_PATH` and `runFixedLoader()` owning the single persistent `stdin` NDJSON line bus and OS signal handlers, dynamically importing Layer 2 via cache-busted `pathToFileURL` query strings with fail-safe rollback on broken HMR module reloads (`AGY_LAZY_NO_HMR=1` opts out to direct `execPassthrough`).
+  - **Layer 2 — Hot-Reloadable HMR Runtime (`scripts/agy-lazy-hmr.mjs`):** added `collectWatchFingerprint()`, `defaultInventoryPaths()`, `stopChildGracefully()`, and `runHmrSession()` using `node:*` built-ins only and zero directory/file watch handles (`fsp.stat`/`fsp.readFile` polling over `hmrModulePath`, `plugin.json` version, resolved binary, `PATH` binary, and global/workspace `inventory.json`, honoring `--workspace`).
+  - Supports live HMR self-reload without killing the active Rust worker, in-flight request draining with zero-drop `pendingQueue` buffering, cached `initialize`/`notifications/initialized` replay (swallowing synthetic init replies for strict stdout purity), graceful old-worker shutdown (`500` ms grace to release Windows `.old-*` handles), fail-safe rollback on broken worker binaries, and unexpected crash auto-respawn with synthetic `-32000` error frames (capped at `5` respawns per `60` s).
+
 ### Fixed
 - **Windows & POSIX Lock-Free CLI Installers (`wrappers/shell/install.ps1`, `wrappers/shell/install.sh`):**
   - `install.ps1` sweeps stale `agy-lazy.exe.old-*` and `agy-lazy.exe.new-*` files, stages into `agy-lazy.exe.new-<id>`, performs an NTFS atomic rename-aside swap (`agy-lazy.exe` -> `.old-<id>`, `.new-<id>` -> `agy-lazy.exe`) with automatic rollback on failure, and best-effort deletes `.old-<id>` (printing an informational note if held by a running process).
