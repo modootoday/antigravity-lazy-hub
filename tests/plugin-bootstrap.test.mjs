@@ -25,6 +25,7 @@ import {
 import {
   collectWatchFingerprint,
   defaultInventoryPaths,
+  runHmrSession,
 } from "../scripts/agy-lazy-hmr.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1088,6 +1089,63 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("runHmrSession flushes pendingQueue strictly before lineBus buffered lines (FIFO across reload)", async () => {
+  const receivedOrder = [];
+  const fakeChild = Object.assign(new PassThrough(), {
+    exitCode: null,
+    signalCode: null,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    kill() {
+      this.exitCode = 0;
+      this.emit("exit", 0, null);
+    },
+  });
+  fakeChild.stdin.on("data", (chunk) => {
+    for (const line of chunk.toString("utf8").split(/\r?\n/)) {
+      if (line.trim()) {
+        receivedOrder.push(JSON.parse(line).id);
+      }
+    }
+  });
+  fakeChild.stdin.on("end", () => {
+    fakeChild.exitCode = 0;
+    fakeChild.emit("exit", 0, null);
+  });
+
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const frameA = JSON.stringify({ jsonrpc: "2.0", id: "A", method: "tools/call", params: {} });
+  const frameB = JSON.stringify({ jsonrpc: "2.0", id: "B", method: "tools/call", params: {} });
+
+  const lineBus = {
+    subscribe(sub) {
+      sub.onLine(frameB);
+      sub.onEnd();
+      return () => {};
+    },
+  };
+
+  const result = await runHmrSession({
+    args: ["serve"],
+    lineBus,
+    stdout,
+    stderr,
+    pollIntervalMs: 0,
+    inventoryPaths: [],
+    manifestCandidates: [],
+    env: {},
+    state: {
+      activeChild: fakeChild,
+      activeBinaryPath: "mock-bin",
+      pendingQueue: [frameA],
+    },
+  });
+
+  assert.deepEqual(result, { action: "exit", code: 0 });
+  assert.deepEqual(receivedOrder, ["A", "B"]);
 });
 
 test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, and hmrModulePath changes without throwing on ENOENT", async () => {

@@ -426,6 +426,8 @@ export async function runHmrSession({
   const exportHandoffState = () => ({
     activeChild:
       activeState && !activeState.retired ? activeState.child : null,
+    activeStdoutSplitter:
+      activeState && !activeState.retired ? activeState.splitter : null,
     activeBinaryPath,
     cachedInitializeFrame,
     cachedInitializeId,
@@ -1145,7 +1147,7 @@ export async function runHmrSession({
     state.activeChild.signalCode === null
   ) {
     activeState = createWorkerState(state.activeChild);
-    attachActiveStdout(activeState);
+    attachActiveStdout(activeState, state.activeStdoutSplitter ?? null);
     if (!currentFingerprint) {
       currentFingerprint = await collectWatchFingerprint({
         binaryPath: activeBinaryPath,
@@ -1185,6 +1187,9 @@ export async function runHmrSession({
     updateLastKnownVersion(currentFingerprint);
   }
 
+  // Flush frames queued prior to detach before subscribing so FIFO order holds across reload.
+  flushPendingQueue(activeState);
+
   // Subscribe to Layer 1's persistent line bus (drains any lines buffered during reload).
   if (lineBus) {
     unsubscribeLineBus = lineBus.subscribe({
@@ -1194,8 +1199,6 @@ export async function runHmrSession({
       },
     });
   }
-
-  flushPendingQueue(activeState);
 
   if (isShuttingDown()) {
     await shutdown(0);
