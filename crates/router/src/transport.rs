@@ -1,10 +1,13 @@
 use crate::definitions::estimate_tokens_conservative;
+use crate::oauth::{parse_www_authenticate, OAuthBroker};
 use agy_lazy_contracts::{
-    AgyLazyError, ErrorCode, McpCallOutcome, McpProxyConfig, McpServerConfig, McpToolDescriptor,
-    McpTransportKind, McpTransportPort, MAX_SUMMARY_CHARS,
+    AgyLazyError, CacheScope, ErrorCode, McpCallOutcome, McpProxyConfig, McpServerConfig,
+    McpToolDescriptor, McpTransportKind, McpTransportPort, MAX_SUMMARY_CHARS,
 };
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -21,6 +24,11 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const CLIENT_NAME: &str = "agy-lazy";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_LIST_TOOLS_PAGES: usize = 32;
+const MAX_TOOL_TTL_MS: u64 = 86_400_000;
+const LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
+
+/// Callback invoked when a downstream MCP server emits `notifications/tools/list_changed`.
+pub type ListChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Concrete lazy MCP transport pool supporting Stdio and Streamable HTTP (MCP 2025-03-26).
 pub struct LazyMcpTransport {
@@ -28,6 +36,8 @@ pub struct LazyMcpTransport {
     http_client: reqwest::Client,
     pool: Mutex<HashMap<String, PoolEntry>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    oauth_broker: Option<Arc<OAuthBroker>>,
+    list_changed_cb: Option<ListChangedCallback>,
 }
 
 struct PoolEntry {
@@ -71,6 +81,7 @@ struct StdioIo {
 struct StdioSession {
     server_name: String,
     io: Mutex<StdioIo>,
+    list_changed_cb: Option<ListChangedCallback>,
 }
 
 impl StdioSession {
@@ -80,6 +91,7 @@ impl StdioSession {
         args: &[String],
         env: &BTreeMap<String, String>,
         timeout: Duration,
+        list_changed_cb: Option<ListChangedCallback>,
     ) -> Result<Self, AgyLazyError> {
         let resolved_command = resolve_spawn_command(command);
         let mut cmd = Command::new(&resolved_command);
@@ -134,7 +146,13 @@ impl StdioSession {
         io.next_id += 1;
         let handshake = tokio::time::timeout(
             timeout,
-            perform_stdio_handshake(&mut io.stdin, &mut io.stdout, init_id),
+            perform_stdio_handshake(
+                &mut io.stdin,
+                &mut io.stdout,
+                init_id,
+                server_name,
+                list_changed_cb.as_ref(),
+            ),
         )
         .await;
 
@@ -142,6 +160,7 @@ impl StdioSession {
             Ok(Ok(())) => Ok(Self {
                 server_name: server_name.to_string(),
                 io: Mutex::new(io),
+                list_changed_cb,
             }),
             Ok(Err(err)) => {
                 let _ = io.child.kill().await;
@@ -187,7 +206,14 @@ impl StdioSession {
                 let io_ref = &mut *io;
                 tokio::time::timeout(
                     remaining,
-                    send_stdio_request(&mut io_ref.stdin, &mut io_ref.stdout, req_id, &request),
+                    send_stdio_request(
+                        &mut io_ref.stdin,
+                        &mut io_ref.stdout,
+                        req_id,
+                        &request,
+                        &self.server_name,
+                        self.list_changed_cb.as_ref(),
+                    ),
                 )
                 .await
             };
@@ -246,7 +272,14 @@ impl StdioSession {
         let io_ref = &mut *io;
         let result = tokio::time::timeout(
             timeout,
-            send_stdio_request(&mut io_ref.stdin, &mut io_ref.stdout, req_id, &request),
+            send_stdio_request(
+                &mut io_ref.stdin,
+                &mut io_ref.stdout,
+                req_id,
+                &request,
+                &self.server_name,
+                self.list_changed_cb.as_ref(),
+            ),
         )
         .await;
 
@@ -285,6 +318,8 @@ struct HttpSession {
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
+    oauth_broker: Option<Arc<OAuthBroker>>,
+    list_changed_cb: Option<ListChangedCallback>,
 }
 
 impl HttpSession {
@@ -294,6 +329,8 @@ impl HttpSession {
         headers: &BTreeMap<String, String>,
         client: reqwest::Client,
         timeout: Duration,
+        oauth_broker: Option<Arc<OAuthBroker>>,
+        list_changed_cb: Option<ListChangedCallback>,
     ) -> Result<Self, AgyLazyError> {
         let session = Self {
             server_name: server_name.to_string(),
@@ -302,6 +339,8 @@ impl HttpSession {
             client,
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            oauth_broker,
+            list_changed_cb,
         };
 
         let init_id = session.next_id.fetch_add(1, Ordering::SeqCst);
@@ -435,6 +474,35 @@ impl HttpSession {
             .to_ascii_lowercase();
 
         if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                let has_bearer_challenge = response
+                    .headers()
+                    .get(WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_www_authenticate)
+                    .is_some();
+                let mut details = serde_json::Map::new();
+                details.insert("http_status".to_string(), Value::from(status.as_u16()));
+                details.insert(
+                    "oauth_challenge".to_string(),
+                    Value::Bool(has_bearer_challenge),
+                );
+                let hint = if status == reqwest::StatusCode::UNAUTHORIZED {
+                    " (authentication required; run 'agy-lazy auth login')"
+                } else {
+                    " (access forbidden)"
+                };
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!(
+                        "Streamable HTTP server '{}' returned HTTP {status}{hint}",
+                        self.server_name
+                    ),
+                )
+                .with_details(details));
+            }
             let err_body = response.text().await.unwrap_or_default();
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTransportError,
@@ -472,7 +540,12 @@ impl HttpSession {
 
         let target_id = expected_id.unwrap_or_default();
         if content_type.contains("text/event-stream") {
-            parse_sse_response(&text, target_id, &self.server_name)
+            parse_sse_response_with_cb(
+                &text,
+                target_id,
+                &self.server_name,
+                self.list_changed_cb.as_ref(),
+            )
         } else {
             serde_json::from_str::<Value>(&text).map_err(|err| {
                 AgyLazyError::new(
@@ -492,7 +565,11 @@ impl HttpSession {
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
         );
+        let mut has_explicit_auth = false;
         for (key, value) in &self.headers {
+            if key.eq_ignore_ascii_case("authorization") {
+                has_explicit_auth = true;
+            }
             let name = HeaderName::from_str(key).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::ConfigInvalid,
@@ -513,6 +590,15 @@ impl HttpSession {
             })?;
             map.insert(name, val);
         }
+        if !has_explicit_auth {
+            if let Some(ref broker) = self.oauth_broker {
+                if let Ok(Some(token)) = broker.get_valid_access_token(&self.server_name).await {
+                    if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                        map.insert(AUTHORIZATION, auth_val);
+                    }
+                }
+            }
+        }
         if let Some(sid) = self.session_id.lock().await.clone() {
             let val = HeaderValue::from_str(&sid).map_err(|err| {
                 AgyLazyError::new(
@@ -526,18 +612,17 @@ impl HttpSession {
     }
 
     async fn shutdown(&self) {
-        let sid = self.session_id.lock().await.take();
+        let sid = self.session_id.lock().await.clone();
         if let Some(sid) = sid {
-            if let Ok(val) = HeaderValue::from_str(&sid) {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    self.client
-                        .delete(&self.url)
-                        .header(HeaderName::from_static(MCP_SESSION_HEADER), val)
-                        .send(),
-                )
-                .await;
+            let mut req = self.client.delete(&self.url);
+            if let Ok(headers) = self.build_request_headers().await {
+                req = req.headers(headers);
+            } else if let Ok(val) = HeaderValue::from_str(&sid) {
+                req = req.header(HeaderName::from_static(MCP_SESSION_HEADER), val);
             }
+            let _ = tokio::time::timeout(Duration::from_millis(250), req.send()).await;
+            let mut guard = self.session_id.lock().await;
+            *guard = None;
         }
     }
 }
@@ -555,7 +640,19 @@ impl LazyMcpTransport {
             http_client,
             pool: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
+            oauth_broker: None,
+            list_changed_cb: None,
         })
+    }
+
+    pub fn with_oauth_broker(mut self, broker: Arc<OAuthBroker>) -> Self {
+        self.oauth_broker = Some(broker);
+        self
+    }
+
+    pub fn with_list_changed_callback(mut self, callback: ListChangedCallback) -> Self {
+        self.list_changed_cb = Some(callback);
+        self
     }
 
     /// Returns the number of currently warm downstream server sessions.
@@ -602,9 +699,19 @@ impl LazyMcpTransport {
         }
 
         let session = match &server.transport {
-            McpTransportKind::Stdio { command, args, env } => Arc::new(ServerSession::Stdio(
-                Box::new(StdioSession::spawn(&server.name, command, args, env, timeout).await?),
-            )),
+            McpTransportKind::Stdio { command, args, env } => {
+                Arc::new(ServerSession::Stdio(Box::new(
+                    StdioSession::spawn(
+                        &server.name,
+                        command,
+                        args,
+                        env,
+                        timeout,
+                        self.list_changed_cb.clone(),
+                    )
+                    .await?,
+                )))
+            }
             McpTransportKind::StreamableHttp { url, headers } => {
                 Arc::new(ServerSession::StreamableHttp(
                     HttpSession::connect(
@@ -613,6 +720,8 @@ impl LazyMcpTransport {
                         headers,
                         self.http_client.clone(),
                         timeout,
+                        self.oauth_broker.clone(),
+                        self.list_changed_cb.clone(),
                     )
                     .await?,
                 ))
@@ -662,8 +771,15 @@ impl McpTransportPort for LazyMcpTransport {
 
         match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
-                let session =
-                    StdioSession::spawn(&server.name, command, args, env, timeout).await?;
+                let session = StdioSession::spawn(
+                    &server.name,
+                    command,
+                    args,
+                    env,
+                    timeout,
+                    self.list_changed_cb.clone(),
+                )
+                .await?;
                 let remaining = timeout.saturating_sub(start.elapsed());
                 let result = if remaining.is_zero() {
                     Err(AgyLazyError::new(
@@ -687,6 +803,8 @@ impl McpTransportPort for LazyMcpTransport {
                     headers,
                     self.http_client.clone(),
                     timeout,
+                    self.oauth_broker.clone(),
+                    self.list_changed_cb.clone(),
                 )
                 .await?;
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -882,6 +1000,34 @@ fn build_tools_list_request(id: u64, cursor: Option<&str>) -> Value {
     })
 }
 
+fn extract_cache_hints(obj: &Value) -> (Option<u64>, Option<CacheScope>) {
+    let meta = obj.get("_meta");
+    let ttl_ms = obj
+        .get("ttlMs")
+        .and_then(Value::as_u64)
+        .or_else(|| meta.and_then(|m| m.get("ttlMs")).and_then(Value::as_u64))
+        .map(|v| v.min(MAX_TOOL_TTL_MS));
+    let cache_scope = obj
+        .get("cacheScope")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            meta.and_then(|m| m.get("cacheScope"))
+                .and_then(Value::as_str)
+        })
+        .and_then(parse_cache_scope);
+    (ttl_ms, cache_scope)
+}
+
+fn parse_cache_scope(raw: &str) -> Option<CacheScope> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "public" => Some(CacheScope::Public),
+        "private" => Some(CacheScope::Private),
+        "none" => Some(CacheScope::None),
+        "session" => Some(CacheScope::Session),
+        _ => None,
+    }
+}
+
 fn parse_tools_list_page(
     result: &Value,
     server: &McpServerConfig,
@@ -899,9 +1045,11 @@ fn parse_tools_list_page(
             )
         })?;
 
+    let (page_ttl_ms, page_cache_scope) = extract_cache_hints(result);
+
     let mut tools = Vec::with_capacity(tools_arr.len());
     for raw in tools_arr {
-        tools.push(map_listed_tool(server, raw)?);
+        tools.push(map_listed_tool(server, raw, page_ttl_ms, page_cache_scope)?);
     }
 
     let next_cursor = result
@@ -916,6 +1064,8 @@ fn parse_tools_list_page(
 fn map_listed_tool(
     server: &McpServerConfig,
     raw: &Value,
+    page_ttl_ms: Option<u64>,
+    page_cache_scope: Option<CacheScope>,
 ) -> Result<McpToolDescriptor, AgyLazyError> {
     let name = raw
         .get("name")
@@ -944,6 +1094,7 @@ fn map_listed_tool(
         .unwrap_or_else(|| json!({"type": "object"}));
     let schema_str = serde_json::to_string(&input_schema).unwrap_or_else(|_| "{}".to_string());
     let estimated_tokens = estimate_tokens_conservative(&format!("{description}\n{schema_str}"));
+    let (tool_ttl_ms, tool_cache_scope) = extract_cache_hints(raw);
 
     Ok(McpToolDescriptor {
         id: format!("mcp:{}:{name}", server.name),
@@ -959,8 +1110,8 @@ fn map_listed_tool(
         input_schema,
         tags: Vec::new(),
         estimated_tokens,
-        ttl_ms: None,
-        cache_scope: None,
+        ttl_ms: tool_ttl_ms.or(page_ttl_ms),
+        cache_scope: tool_cache_scope.or(page_cache_scope),
     })
 }
 
@@ -994,13 +1145,23 @@ async fn perform_stdio_handshake<W, R>(
     writer: &mut W,
     reader: &mut R,
     init_id: u64,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
 ) -> Result<(), AgyLazyError>
 where
     W: AsyncWrite + Unpin,
     R: AsyncBufRead + Unpin,
 {
     let init_req = build_initialize_request(init_id);
-    let _ = send_stdio_request(writer, reader, init_id, &init_req).await?;
+    let _ = send_stdio_request(
+        writer,
+        reader,
+        init_id,
+        &init_req,
+        server_name,
+        list_changed_cb,
+    )
+    .await?;
 
     let initialized_note = json!({
         "jsonrpc": "2.0",
@@ -1014,6 +1175,8 @@ async fn send_stdio_request<W, R>(
     reader: &mut R,
     expected_id: u64,
     request: &Value,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
 ) -> Result<Value, AgyLazyError>
 where
     W: AsyncWrite + Unpin,
@@ -1050,7 +1213,13 @@ where
         })?;
 
         if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            return extract_jsonrpc_result(&value, "stdio");
+            return extract_jsonrpc_result(&value, server_name);
+        }
+
+        if value.get("method").and_then(Value::as_str) == Some(LIST_CHANGED_METHOD) {
+            if let Some(cb) = list_changed_cb {
+                cb(server_name);
+            }
         }
     }
 }
@@ -1099,10 +1268,23 @@ fn extract_jsonrpc_result(response: &Value, server_name: &str) -> Result<Value, 
 
 /// Parses an MCP Streamable HTTP SSE (`text/event-stream`) body and returns
 /// the JSON-RPC response matching `expected_id`.
+#[cfg(test)]
 pub(crate) fn parse_sse_response(
     body: &str,
     expected_id: u64,
     server_name: &str,
+) -> Result<Value, AgyLazyError> {
+    parse_sse_response_with_cb(body, expected_id, server_name, None)
+}
+
+/// Parses an MCP Streamable HTTP SSE (`text/event-stream`) body, invoking
+/// `list_changed_cb` whenever a downstream `notifications/tools/list_changed`
+/// event is observed before returning the response matching `expected_id`.
+pub(crate) fn parse_sse_response_with_cb(
+    body: &str,
+    expected_id: u64,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
 ) -> Result<Value, AgyLazyError> {
     let mut data_lines: Vec<&str> = Vec::new();
 
@@ -1115,6 +1297,11 @@ pub(crate) fn parse_sse_response(
                 if let Ok(value) = serde_json::from_str::<Value>(&payload) {
                     if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
                         return Ok(value);
+                    }
+                    if value.get("method").and_then(Value::as_str) == Some(LIST_CHANGED_METHOD) {
+                        if let Some(cb) = list_changed_cb {
+                            cb(server_name);
+                        }
                     }
                 }
             }
@@ -1201,13 +1388,20 @@ data: \"result\":{\"ok\":true}}\n\
             .unwrap();
         });
 
-        perform_stdio_handshake(&mut client_write, &mut client_buf, 1)
+        perform_stdio_handshake(&mut client_write, &mut client_buf, 1, "stdio-mock", None)
             .await
             .expect("handshake ok");
         let call = build_tool_call_request(2, "echo", json!({"msg": "ping"}));
-        let res = send_stdio_request(&mut client_write, &mut client_buf, 2, &call)
-            .await
-            .expect("call ok");
+        let res = send_stdio_request(
+            &mut client_write,
+            &mut client_buf,
+            2,
+            &call,
+            "stdio-mock",
+            None,
+        )
+        .await
+        .expect("call ok");
         assert_eq!(res["echo"]["msg"], "ping");
         server_task.await.unwrap();
     }
@@ -1877,5 +2071,235 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(resolved, cmd_file.into_os_string());
         // Commands containing path separators are returned verbatim.
         assert_eq!(resolved_explicit, std::ffi::OsString::from(explicit));
+    }
+
+    #[test]
+    fn parse_tools_list_page_extracts_and_clamps_ttl_ms_and_cache_scope() {
+        let server = McpServerConfig {
+            name: "cache-srv".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "https://example.com/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let payload = json!({
+            "ttlMs": 60_000,
+            "_meta": {"cacheScope": "Session"},
+            "tools": [
+                {
+                    "name": "inherits_page",
+                    "description": "Inherits page-level hints.",
+                    "inputSchema": {"type": "object"}
+                },
+                {
+                    "name": "overrides_clamped",
+                    "description": "Overrides both hints.",
+                    "ttlMs": 999_999_999u64,
+                    "cacheScope": "PRIVATE",
+                    "inputSchema": {"type": "object"}
+                },
+                {
+                    "name": "meta_override_unknown_scope",
+                    "description": "Uses _meta override and ignores unknown scope.",
+                    "_meta": {"ttlMs": 5_000, "cacheScope": "bogus"},
+                    "inputSchema": {"type": "object"}
+                }
+            ]
+        });
+
+        let (tools, next) = parse_tools_list_page(&payload, &server).expect("parse ok");
+        assert!(next.is_none());
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].ttl_ms, Some(60_000));
+        assert_eq!(tools[0].cache_scope, Some(CacheScope::Session));
+        assert_eq!(tools[1].ttl_ms, Some(MAX_TOOL_TTL_MS));
+        assert_eq!(tools[1].cache_scope, Some(CacheScope::Private));
+        assert_eq!(tools[2].ttl_ms, Some(5_000));
+        assert_eq!(tools[2].cache_scope, Some(CacheScope::Session));
+    }
+
+    #[tokio::test]
+    async fn list_changed_callback_fires_on_stdio_and_sse_notifications() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cb = seen.clone();
+        let cb: ListChangedCallback = Arc::new(move |srv| {
+            seen_cb.lock().unwrap().push(srv.to_string());
+        });
+
+        // SSE notification.
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":true}}\n\n";
+        let parsed = parse_sse_response_with_cb(sse, 3, "sse-srv", Some(&cb)).expect("sse ok");
+        assert_eq!(parsed["result"]["ok"], true);
+
+        // Stdio notification.
+        let (client_io, server_io) = duplex(4096);
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let mut client_buf = BufReader::new(&mut client_read);
+        let mut server_buf = BufReader::new(server_read);
+
+        let srv_task = tokio::spawn(async move {
+            let mut line = String::new();
+            server_buf.read_line(&mut line).await.unwrap();
+            write_json_line(
+                &mut server_write,
+                &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_write,
+                &json!({"jsonrpc": "2.0", "id": 9, "result": {"done": true}}),
+            )
+            .await
+            .unwrap();
+        });
+
+        let res = send_stdio_request(
+            &mut client_write,
+            &mut client_buf,
+            9,
+            &build_tool_call_request(9, "ping", json!({})),
+            "stdio-srv",
+            Some(&cb),
+        )
+        .await
+        .expect("stdio ok");
+        assert_eq!(res["done"], true);
+        srv_task.await.unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["sse-srv".to_string(), "stdio-srv".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_401_redacts_raw_body_and_delete_forwards_auth_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_auth = Arc::new(Mutex::new(None::<String>));
+        let delete_auth_clone = delete_auth.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let del_slot = delete_auth_clone.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let method = req_line.split_whitespace().next().unwrap_or("");
+                    let mut auth_header = None::<String>;
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if hdr.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    if content_length > 0 {
+                        use tokio::io::AsyncReadExt;
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+
+                    if method == "DELETE" {
+                        *del_slot.lock().await = auth_header;
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    if auth_header.as_deref() != Some("Bearer good-token") {
+                        let body = "SENSITIVE_UPSTREAM_BODY_DO_NOT_LEAK";
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let req_method = req["method"].as_str().unwrap_or("");
+                    if req_method == "notifications/initialized" {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let rpc = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": if req_method == "initialize" {
+                            json!({"protocolVersion": MCP_PROTOCOL_VERSION})
+                        } else {
+                            json!({"ok": true})
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-auth\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc}",
+                        rpc.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+
+        let unauth = McpServerConfig {
+            name: "auth-bad".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: url.clone(),
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+        let err = transport
+            .call_tool(&unauth, "ping", json!({}), 5_000)
+            .await
+            .expect_err("401 must fail");
+        assert!(err.message.contains("401"));
+        assert!(!err.message.contains("SENSITIVE_UPSTREAM_BODY_DO_NOT_LEAK"));
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("oauth_challenge")),
+            Some(&Value::Bool(true))
+        );
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer good-token".to_string());
+        let authed = McpServerConfig {
+            name: "auth-ok".to_string(),
+            transport: McpTransportKind::StreamableHttp { url, headers },
+            source: "test".to_string(),
+        };
+        let out = transport
+            .call_tool(&authed, "ping", json!({}), 5_000)
+            .await
+            .expect("authed call ok");
+        assert_eq!(out.content["ok"], true);
+        transport.shutdown_all().await;
+        assert_eq!(
+            delete_auth.lock().await.as_deref(),
+            Some("Bearer good-token")
+        );
     }
 }

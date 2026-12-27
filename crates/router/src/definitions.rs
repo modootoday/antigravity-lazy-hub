@@ -1,66 +1,93 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 pub const META_TOOL_FIND: &str = "lazy_find";
 pub const META_TOOL_INSPECT: &str = "lazy_inspect";
 pub const META_TOOL_CALL: &str = "lazy_call";
 
 /// Wire representation of a single MCP tool definition returned by `tools/list`.
+///
+/// Field declaration order is intentionally ASCII-sorted (`description`,
+/// `inputSchema`, `name`) so serialized JSON is byte-canonical for stable
+/// prompt-caching prefixes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpToolDefinition {
-    pub name: String,
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    pub name: String,
+}
+
+/// Recursively sorts every JSON object's keys in ASCII order for byte-canonical serialization.
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, Value> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), canonicalize_json(v)))
+                .collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Returns the 3 canonical unified meta-tool definitions with ultra-concise
-/// descriptions and schemas staying well under the 400-token budget.
+/// descriptions and byte-canonical schemas staying well under the 400-token budget.
 pub fn meta_tool_definitions() -> Vec<McpToolDefinition> {
     vec![
         McpToolDefinition {
-            name: META_TOOL_FIND.to_string(),
             description: "Search skills/tools.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["query"],
+            input_schema: canonicalize_json(&json!({
                 "additionalProperties": false,
                 "properties": {
-                    "query": {"type": "string"},
+                    "cursor": {"type": "string"},
+                    "include_schema": {"type": "boolean"},
                     "kind": {"enum": ["all", "skill", "mcp_tool"]},
-                    "source": {"type": "string"},
-                    "limit": {"type": "integer", "maximum": 20},
-                    "cursor": {"type": "string"}
-                }
-            }),
+                    "limit": {"maximum": 20, "type": "integer"},
+                    "query": {"type": "string"},
+                    "source": {"type": "string"}
+                },
+                "required": ["query"],
+                "type": "object"
+            })),
+            name: META_TOOL_FIND.to_string(),
         },
         McpToolDefinition {
-            name: META_TOOL_INSPECT.to_string(),
             description: "Inspect skill/tool schema.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["id"],
+            input_schema: canonicalize_json(&json!({
                 "additionalProperties": false,
                 "properties": {
                     "id": {"type": "string"},
                     "include_examples": {"type": "boolean"},
-                    "max_chars": {"type": "integer", "maximum": 32768}
-                }
-            }),
+                    "max_chars": {"maximum": 32768, "type": "integer"}
+                },
+                "required": ["id"],
+                "type": "object"
+            })),
+            name: META_TOOL_INSPECT.to_string(),
         },
         McpToolDefinition {
-            name: META_TOOL_CALL.to_string(),
-            description: "Run skill or MCP tool.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["id", "arguments"],
+            description: "Run tool/skill or Lua pipeline.".to_string(),
+            input_schema: canonicalize_json(&json!({
                 "additionalProperties": false,
                 "properties": {
-                    "id": {"type": "string"},
                     "arguments": {"type": "object"},
-                    "timeout_ms": {"type": "integer", "maximum": 300000}
-                }
-            }),
+                    "id": {"type": "string"},
+                    "max_result_chars": {"maximum": 65536, "type": "integer"},
+                    "pipeline": {"type": "string"},
+                    "select": {"items": {"type": "string"}, "type": "array"},
+                    "timeout_ms": {"maximum": 300000, "type": "integer"}
+                },
+                "type": "object"
+            })),
+            name: META_TOOL_CALL.to_string(),
         },
     ]
 }
@@ -110,6 +137,25 @@ mod tests {
             names,
             vec![META_TOOL_FIND, META_TOOL_INSPECT, META_TOOL_CALL]
         );
+    }
+
+    #[test]
+    fn meta_tool_definitions_are_byte_canonical_and_exact_v05_wire_shape() {
+        let defs = meta_tool_definitions();
+        let serialized = serde_json::to_string(&defs).expect("serialize definitions");
+        let parsed: Value = serde_json::from_str(&serialized).expect("parse serialized json");
+        let canonical = canonicalize_json(&parsed);
+        let canonical_str = serde_json::to_string(&canonical).expect("serialize canonical");
+
+        assert_eq!(
+            serialized, canonical_str,
+            "meta-tool definitions must serialize identically to recursively ASCII-sorted JSON"
+        );
+
+        let expected = r#"[{"description":"Search skills/tools.","inputSchema":{"additionalProperties":false,"properties":{"cursor":{"type":"string"},"include_schema":{"type":"boolean"},"kind":{"enum":["all","skill","mcp_tool"]},"limit":{"maximum":20,"type":"integer"},"query":{"type":"string"},"source":{"type":"string"}},"required":["query"],"type":"object"},"name":"lazy_find"},{"description":"Inspect skill/tool schema.","inputSchema":{"additionalProperties":false,"properties":{"id":{"type":"string"},"include_examples":{"type":"boolean"},"max_chars":{"maximum":32768,"type":"integer"}},"required":["id"],"type":"object"},"name":"lazy_inspect"},{"description":"Run tool/skill or Lua pipeline.","inputSchema":{"additionalProperties":false,"properties":{"arguments":{"type":"object"},"id":{"type":"string"},"max_result_chars":{"maximum":65536,"type":"integer"},"pipeline":{"type":"string"},"select":{"items":{"type":"string"},"type":"array"},"timeout_ms":{"maximum":300000,"type":"integer"}},"type":"object"},"name":"lazy_call"}]"#;
+        assert_eq!(serialized, expected);
+        assert_eq!(serialized.len(), 1006);
+        assert_eq!(estimate_tokens_conservative(&serialized), 288);
     }
 
     #[test]

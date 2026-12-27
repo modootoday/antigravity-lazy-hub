@@ -1,6 +1,7 @@
 use crate::definitions::{
     meta_tool_definitions, McpToolDefinition, META_TOOL_CALL, META_TOOL_FIND, META_TOOL_INSPECT,
 };
+use crate::output_guard::{truncate_chars, OutputGuard};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogIndexPort, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
     LazyCallOutput, LazyFindInput, LazyFindOutput, LazyInspectInput, LazyInspectOutput,
@@ -8,11 +9,25 @@ use agy_lazy_contracts::{
     TelemetrySinkPort, MAX_CALL_TIMEOUT_MS, MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN,
     MAX_INSPECT_MAX_CHARS, MAX_SUMMARY_CHARS, MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
 };
+use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+
+const INCLUDE_SCHEMA_MAX_CHARS: usize = 1024;
+
+tokio::task_local! {
+    static IN_PIPELINE_EXECUTION: bool;
+}
+
+/// Optional injected executor for sandboxed Lua 5.4 `lazy_call(pipeline=...)`
+/// scripts, keeping `agy-lazy-router` free of any `agy-lazy-policy-lua` dependency.
+#[async_trait]
+pub trait PipelineRunner: Send + Sync {
+    async fn run_pipeline(&self, script: &str, timeout_ms: u64) -> Result<Value, AgyLazyError>;
+}
 
 /// Orchestrates the 3 unified meta-tools (`lazy_find`, `lazy_inspect`, `lazy_call`)
 /// against injected Hexagonal Ports without directly performing I/O.
@@ -22,6 +37,8 @@ pub struct MetaToolRouter {
     telemetry: Arc<dyn TelemetrySinkPort>,
     servers: RwLock<BTreeMap<String, McpServerConfig>>,
     default_call_timeout_ms: u64,
+    output_guard: OutputGuard,
+    pipeline_runner: Option<Arc<dyn PipelineRunner>>,
 }
 
 impl MetaToolRouter {
@@ -42,7 +59,19 @@ impl MetaToolRouter {
             telemetry,
             servers: RwLock::new(server_map),
             default_call_timeout_ms,
+            output_guard: OutputGuard::default(),
+            pipeline_runner: None,
         }
+    }
+
+    pub fn with_output_guard(mut self, output_guard: OutputGuard) -> Self {
+        self.output_guard = output_guard;
+        self
+    }
+
+    pub fn with_pipeline_runner(mut self, runner: Arc<dyn PipelineRunner>) -> Self {
+        self.pipeline_runner = Some(runner);
+        self
     }
 
     pub fn register_server(&self, server: McpServerConfig) {
@@ -68,14 +97,36 @@ impl MetaToolRouter {
         }
         for item in &mut output.items {
             item.summary = truncate_chars(&item.summary, MAX_SUMMARY_CHARS).0;
+            if input.include_schema && item.kind == CatalogItemKind::McpTool {
+                if let Some(full_item) = self.catalog.get(&item.id) {
+                    let mut schema_val = full_item
+                        .input_schema
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    strip_schema_examples(&mut schema_val);
+                    let (schema_map, _, _) =
+                        bound_json_object(schema_val, INCLUDE_SCHEMA_MAX_CHARS);
+                    item.input_schema = Some(schema_map);
+                }
+            }
         }
 
         let estimated_tokens = output
             .items
             .iter()
             .map(|item| {
-                item.estimated_tokens
-                    .unwrap_or_else(|| estimate_str_tokens(&item.summary))
+                let base = item
+                    .estimated_tokens
+                    .unwrap_or_else(|| estimate_str_tokens(&item.summary));
+                let schema_tokens = item
+                    .input_schema
+                    .as_ref()
+                    .map(|s| {
+                        serde_json::to_string(s)
+                            .map(|txt| estimate_str_tokens(&txt))
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                base + schema_tokens
             })
             .sum();
         let returned_ids = output.items.iter().map(|i| i.id.clone()).collect();
@@ -188,17 +239,115 @@ impl MetaToolRouter {
             );
         }
 
-        let (Some(call_id), Some(call_arguments)) = (input.id, input.arguments) else {
-            return LazyCallOutput::failure(
-                String::new(),
-                CatalogItemKind::McpTool,
-                ErrorEnvelope::new(
-                    ErrorCode::PolicySandboxError,
-                    "Lua pipeline execution is not yet enabled",
-                ),
-                elapsed_ms(start),
-                Some(false),
-            );
+        let (call_id, call_arguments) = match (input.id, input.arguments, input.pipeline) {
+            (Some(id), Some(arguments), None) => (id, arguments),
+            (None, None, Some(script)) => {
+                if !(MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS).contains(&timeout_ms) {
+                    return LazyCallOutput::failure(
+                        "pipeline".to_string(),
+                        CatalogItemKind::McpTool,
+                        ErrorEnvelope::new(
+                            ErrorCode::SchemaInvalid,
+                            format!(
+                                "timeout_ms {timeout_ms} out of bounds [{MIN_CALL_TIMEOUT_MS}, {MAX_CALL_TIMEOUT_MS}]"
+                            ),
+                        ),
+                        elapsed_ms(start),
+                        Some(false),
+                    );
+                }
+                let in_pipeline = IN_PIPELINE_EXECUTION
+                    .try_with(|flag| *flag)
+                    .unwrap_or(false);
+                if in_pipeline {
+                    let latency_ms = elapsed_ms(start);
+                    self.record_call_event("pipeline", latency_ms, false, false);
+                    return LazyCallOutput::failure(
+                        "pipeline".to_string(),
+                        CatalogItemKind::McpTool,
+                        ErrorEnvelope::new(
+                            ErrorCode::PolicyDenied,
+                            "recursive pipeline execution is not allowed",
+                        ),
+                        latency_ms,
+                        Some(false),
+                    );
+                }
+                let Some(runner) = self.pipeline_runner.clone() else {
+                    return LazyCallOutput::failure(
+                        "pipeline".to_string(),
+                        CatalogItemKind::McpTool,
+                        ErrorEnvelope::new(
+                            ErrorCode::PolicySandboxError,
+                            "Lua pipeline execution is not yet enabled",
+                        ),
+                        elapsed_ms(start),
+                        Some(false),
+                    );
+                };
+                match IN_PIPELINE_EXECUTION
+                    .scope(true, runner.run_pipeline(&script, timeout_ms))
+                    .await
+                {
+                    Ok(value) => match self.output_guard.apply(
+                        "pipeline",
+                        value,
+                        input.select.as_deref(),
+                        input.max_result_chars,
+                    ) {
+                        Ok(guarded) => {
+                            let latency_ms = elapsed_ms(start);
+                            self.record_call_event("pipeline", latency_ms, false, true);
+                            return LazyCallOutput {
+                                ok: true,
+                                id: "pipeline".to_string(),
+                                kind: CatalogItemKind::McpTool,
+                                content: Some(guarded.content),
+                                error: None,
+                                latency_ms,
+                                spawned_cold: Some(false),
+                                truncated: guarded.truncated,
+                                offloaded_path: guarded.offloaded_path,
+                                original_chars: guarded.original_chars,
+                            };
+                        }
+                        Err(err) => {
+                            let latency_ms = elapsed_ms(start);
+                            self.record_call_event("pipeline", latency_ms, false, false);
+                            return LazyCallOutput::failure(
+                                "pipeline".to_string(),
+                                CatalogItemKind::McpTool,
+                                err.into_envelope(),
+                                latency_ms,
+                                Some(false),
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        let latency_ms = elapsed_ms(start);
+                        self.record_call_event("pipeline", latency_ms, false, false);
+                        return LazyCallOutput::failure(
+                            "pipeline".to_string(),
+                            CatalogItemKind::McpTool,
+                            err.into_envelope(),
+                            latency_ms,
+                            Some(false),
+                        );
+                    }
+                }
+            }
+            _ => {
+                return LazyCallOutput::failure(
+                    String::new(),
+                    CatalogItemKind::McpTool,
+                    ErrorEnvelope::new(
+                        ErrorCode::SchemaInvalid,
+                        "lazy_call requires either (id + arguments) or pipeline, never both or partial",
+                    ),
+                    elapsed_ms(start),
+                    Some(false),
+                );
+            }
         };
 
         if !(MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS).contains(&timeout_ms) {
@@ -303,18 +452,43 @@ impl MetaToolRouter {
                     .await
                 {
                     Ok(outcome) => {
-                        self.record_call_event(
+                        match self.output_guard.apply(
                             &item.id,
-                            outcome.latency_ms,
-                            outcome.spawned_cold,
-                            true,
-                        );
-                        LazyCallOutput::mcp_ok(
-                            item.id,
                             outcome.content,
-                            outcome.latency_ms,
-                            outcome.spawned_cold,
-                        )
+                            input.select.as_deref(),
+                            input.max_result_chars,
+                        ) {
+                            Ok(guarded) => {
+                                self.record_call_event(
+                                    &item.id,
+                                    outcome.latency_ms,
+                                    outcome.spawned_cold,
+                                    true,
+                                );
+                                LazyCallOutput {
+                                    ok: true,
+                                    id: item.id,
+                                    kind: CatalogItemKind::McpTool,
+                                    content: Some(guarded.content),
+                                    error: None,
+                                    latency_ms: outcome.latency_ms,
+                                    spawned_cold: Some(outcome.spawned_cold),
+                                    truncated: guarded.truncated,
+                                    offloaded_path: guarded.offloaded_path,
+                                    original_chars: guarded.original_chars,
+                                }
+                            }
+                            Err(err) => {
+                                self.record_call_event(&item.id, outcome.latency_ms, false, false);
+                                LazyCallOutput::failure(
+                                    item.id,
+                                    CatalogItemKind::McpTool,
+                                    err.into_envelope(),
+                                    outcome.latency_ms,
+                                    Some(outcome.spawned_cold),
+                                )
+                            }
+                        }
                     }
                     Err(err) => {
                         let latency_ms = elapsed_ms(start);
@@ -462,23 +636,27 @@ fn bound_json_object(value: Value, max_chars: usize) -> (Map<String, Value>, boo
         return (map, false, estimate_str_tokens(&serialized));
     }
 
-    let overhead = 40usize;
-    let preview_budget = max_chars.saturating_sub(overhead);
-    let (preview, _) = truncate_chars(&serialized, preview_budget);
-    let mut truncated_map = Map::new();
-    truncated_map.insert("_truncated".to_string(), Value::Bool(true));
-    truncated_map.insert("preview".to_string(), Value::String(preview));
-    let final_serialized =
-        serde_json::to_string(&truncated_map).unwrap_or_else(|_| "{}".to_string());
-    (truncated_map, true, estimate_str_tokens(&final_serialized))
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
-    let mut iter = text.char_indices();
-    if let Some((byte_idx, _)) = iter.nth(max_chars) {
-        (text[..byte_idx].to_string(), true)
-    } else {
-        (text.to_string(), false)
+    let base = serde_json::json!({
+        "_truncated": true,
+        "preview": ""
+    });
+    let base_len = serde_json::to_string(&base)
+        .map(|s| s.chars().count())
+        .unwrap_or(max_chars);
+    let mut preview_budget = max_chars.saturating_sub(base_len);
+    loop {
+        let (preview, _) = truncate_chars(&serialized, preview_budget);
+        let mut truncated_map = Map::new();
+        truncated_map.insert("_truncated".to_string(), Value::Bool(true));
+        truncated_map.insert("preview".to_string(), Value::String(preview));
+        let final_serialized =
+            serde_json::to_string(&truncated_map).unwrap_or_else(|_| "{}".to_string());
+        let len = final_serialized.chars().count();
+        if len <= max_chars || preview_budget == 0 {
+            return (truncated_map, true, estimate_str_tokens(&final_serialized));
+        }
+        let overshoot = len - max_chars;
+        preview_budget = preview_budget.saturating_sub(overshoot.max(1));
     }
 }
 
@@ -902,5 +1080,216 @@ mod tests {
         let err = timed_out.error.expect("timeout error");
         assert_eq!(err.code, ErrorCode::RouterTimeout);
         assert!(err.retryable);
+    }
+
+    #[tokio::test]
+    async fn find_include_schema_strips_examples_and_bounds_size() {
+        let mut big_props = Map::new();
+        for i in 0..40 {
+            big_props.insert(
+                format!("field_{i}"),
+                json!({
+                    "type": "string",
+                    "description": "padding description text to exceed one kilobyte cap",
+                    "examples": ["secret-example"]
+                }),
+            );
+        }
+        let tool = CatalogItem::from_mcp_tool(
+            McpToolDescriptor {
+                id: "mcp:demo-mcp/big".to_string(),
+                server_name: "demo-mcp".to_string(),
+                name: "big".to_string(),
+                source: "demo-mcp".to_string(),
+                summary: "big demo schema".to_string(),
+                description: "Big schema".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "example": {"field_0": "x"},
+                    "properties": big_props
+                }),
+                tags: vec![],
+                estimated_tokens: 400,
+                ttl_ms: None,
+                cache_scope: None,
+            },
+            PinTier::Lazy,
+        );
+        let mut items = fixture_items();
+        items.push(tool);
+
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(items)),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![fixture_server()],
+            30_000,
+        );
+
+        let found = router
+            .find(LazyFindInput {
+                query: "demo".to_string(),
+                kind: LazyFindKind::McpTool,
+                source: None,
+                limit: 10,
+                cursor: None,
+                include_schema: true,
+            })
+            .expect("find with include_schema");
+        assert_eq!(found.items.len(), 2);
+
+        let echo_item = found
+            .items
+            .iter()
+            .find(|i| i.name == "echo")
+            .expect("echo item");
+        let echo_schema = serde_json::to_string(echo_item.input_schema.as_ref().unwrap()).unwrap();
+        assert!(!echo_schema.contains("examples"));
+        assert!(!echo_schema.contains("\"example\""));
+
+        let big_item = found
+            .items
+            .iter()
+            .find(|i| i.name == "big")
+            .expect("big item");
+        let big_schema_map = big_item.input_schema.as_ref().unwrap();
+        let big_schema_str = serde_json::to_string(big_schema_map).unwrap();
+        assert_eq!(big_schema_map.get("_truncated"), Some(&json!(true)));
+        assert!(
+            big_schema_str.chars().count() <= INCLUDE_SCHEMA_MAX_CHARS,
+            "inline schema {} > {INCLUDE_SCHEMA_MAX_CHARS}",
+            big_schema_str.chars().count()
+        );
+    }
+
+    struct MockPipelineRunner {
+        nested_router: Mutex<Option<Arc<MetaToolRouter>>>,
+    }
+
+    #[async_trait]
+    impl PipelineRunner for MockPipelineRunner {
+        async fn run_pipeline(
+            &self,
+            script: &str,
+            _timeout_ms: u64,
+        ) -> Result<Value, AgyLazyError> {
+            if script == "recurse" {
+                let maybe_router = self.nested_router.lock().unwrap().clone();
+                if let Some(router) = maybe_router {
+                    let nested = router
+                        .call(LazyCallInput {
+                            id: None,
+                            arguments: None,
+                            pipeline: Some("return 1".to_string()),
+                            select: None,
+                            max_result_chars: None,
+                            timeout_ms: 1_000,
+                        })
+                        .await;
+                    if !nested.ok {
+                        let err = nested.error.unwrap();
+                        return Err(AgyLazyError::new(err.code, err.message));
+                    }
+                }
+            }
+            Ok(json!({
+                "script": script,
+                "items": [{"id": "x1", "drop": "noise"}, {"id": "x2", "drop": "noise"}]
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn call_pipeline_enforces_xor_applies_output_guard_and_blocks_recursion() {
+        let runner = Arc::new(MockPipelineRunner {
+            nested_router: Mutex::new(None),
+        });
+        let router = Arc::new(
+            MetaToolRouter::new(
+                Arc::new(MockCatalog::new(fixture_items())),
+                Arc::new(MockTransport::new(false)),
+                Arc::new(MockTelemetry::default()),
+                vec![fixture_server()],
+                30_000,
+            )
+            .with_pipeline_runner(runner.clone()),
+        );
+        *runner.nested_router.lock().unwrap() = Some(router.clone());
+
+        // XOR failure: both id+arguments and pipeline.
+        let both = router
+            .call(LazyCallInput {
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(Map::new()),
+                pipeline: Some("return 1".to_string()),
+                select: None,
+                max_result_chars: None,
+                timeout_ms: 1_000,
+            })
+            .await;
+        assert!(!both.ok);
+        assert_eq!(both.error.unwrap().code, ErrorCode::SchemaInvalid);
+
+        // Valid pipeline with select projection.
+        let ok = router
+            .call(LazyCallInput {
+                id: None,
+                arguments: None,
+                pipeline: Some("return call('x')".to_string()),
+                select: Some(vec!["items[].id".to_string()]),
+                max_result_chars: None,
+                timeout_ms: 2_000,
+            })
+            .await;
+        assert!(ok.ok);
+        assert_eq!(ok.spawned_cold, Some(false));
+        assert_eq!(
+            ok.content,
+            Some(json!({"items": [{"id": "x1"}, {"id": "x2"}]}))
+        );
+
+        // Recursive pipeline call blocked.
+        let rec = router
+            .call(LazyCallInput {
+                id: None,
+                arguments: None,
+                pipeline: Some("recurse".to_string()),
+                select: None,
+                max_result_chars: None,
+                timeout_ms: 2_000,
+            })
+            .await;
+        assert!(!rec.ok);
+        assert_eq!(rec.error.unwrap().code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn call_applies_output_guard_offload_and_select_to_mcp_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(fixture_items())),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![fixture_server()],
+            30_000,
+        )
+        .with_output_guard(OutputGuard::default().with_offload_dir(dir.path()));
+
+        let mut args = Map::new();
+        args.insert("blob".to_string(), json!("x".repeat(800)));
+        let offloaded = router
+            .call(LazyCallInput {
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(args),
+                pipeline: None,
+                select: None,
+                max_result_chars: Some(300),
+                timeout_ms: 1_500,
+            })
+            .await;
+        assert!(offloaded.ok);
+        assert!(offloaded.truncated);
+        assert!(offloaded.offloaded_path.is_some());
+        assert!(offloaded.original_chars.unwrap() > 800);
     }
 }

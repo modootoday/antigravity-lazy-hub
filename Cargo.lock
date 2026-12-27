@@ -95,12 +95,18 @@ version = "0.1.0-rc.5"
 dependencies = [
  "agy-lazy-contracts",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "getrandom 0.4.4",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
