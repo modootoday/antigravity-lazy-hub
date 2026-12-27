@@ -23,20 +23,78 @@ const pkg = JSON.parse(
   fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"),
 );
 
+function validateHttpsResponseUrl(requestUrl, res) {
+  if (
+    typeof requestUrl === "string" &&
+    requestUrl.startsWith("https://") &&
+    typeof res.url === "string" &&
+    res.url.length > 0 &&
+    !res.url.startsWith("https://")
+  ) {
+    throw new Error(
+      `Refusing non-HTTPS redirect from ${requestUrl} to ${res.url}`,
+    );
+  }
+}
+
+async function closeWriteStream(stream) {
+  if (!stream || stream.closed) {
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, 500);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    stream.once("close", done);
+    if (!stream.destroyed) {
+      stream.destroy();
+    } else {
+      setImmediate(done);
+    }
+  });
+}
+
 async function downloadText(url) {
-  const res = await fetch(url, { redirect: "follow" });
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(30_000),
+  });
+  validateHttpsResponseUrl(url, res);
   if (!res.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
   }
   return res.text();
 }
 
-async function downloadFile(url, destPath) {
-  const res = await fetch(url, { redirect: "follow" });
+async function downloadFile(url, destPath, onStreamCreated = null) {
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(30_000),
+  });
+  validateHttpsResponseUrl(url, res);
   if (!res.ok || !res.body) {
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
-  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(destPath));
+  const writeStream = fs.createWriteStream(destPath);
+  if (typeof onStreamCreated === "function") {
+    onStreamCreated(writeStream);
+  }
+  try {
+    await pipeline(Readable.fromWeb(res.body), writeStream);
+  } catch (err) {
+    await closeWriteStream(writeStream);
+    throw err;
+  }
 }
 
 function runCommand(command, args) {
@@ -151,6 +209,7 @@ async function ensureBinary() {
 
   await fsp.mkdir(cacheRoot, { recursive: true });
   const tempDir = await fsp.mkdtemp(path.join(cacheRoot, "tmp-"));
+  let activeWriteStream = null;
 
   try {
     const archivePath = path.join(tempDir, asset.archiveName);
@@ -160,10 +219,19 @@ async function ensureBinary() {
     process.stderr.write(
       `[agy-lazy] Downloading ${asset.archiveName}...\n`,
     );
-    const [checksumsText] = await Promise.all([
+    const [checksumResult, archiveResult] = await Promise.allSettled([
       downloadText(asset.checksumsUrl),
-      downloadFile(asset.archiveUrl, archivePath),
+      downloadFile(asset.archiveUrl, archivePath, (stream) => {
+        activeWriteStream = stream;
+      }),
     ]);
+    if (checksumResult.status === "rejected") {
+      throw checksumResult.reason;
+    }
+    if (archiveResult.status === "rejected") {
+      throw archiveResult.reason;
+    }
+    const checksumsText = checksumResult.value;
 
     await verifyArchiveChecksum(archivePath, asset.archiveName, checksumsText);
     await extractArchive(archivePath, extractDir, targetInfo);
@@ -199,6 +267,7 @@ async function ensureBinary() {
 
     return binaryPath;
   } finally {
+    await closeWriteStream(activeWriteStream);
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 }

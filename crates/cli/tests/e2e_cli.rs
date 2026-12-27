@@ -2188,11 +2188,13 @@ promote_after_searches = 3
         );
     }
 
-    // sync --index must probe ONLY would_proxy_servers (global-mock == 1 spawn).
+    // RC9: `sync --index` indexes all discovered active non-self servers consistently with
+    // standalone `agy-lazy index` (`global-mock`, `pinned-keep-srv`, `hooked-srv` == 3 spawns;
+    // pre-disabled servers are still excluded) so `agy-lazy audit` measures them accurately.
     assert_eq!(
         count_spawns(&spawn_log),
-        1,
-        "sync --index must only probe would_proxy_servers (not whitelisted, protected, or pre-disabled)"
+        3,
+        "sync --index must probe all active non-self servers (not pre-disabled)"
     );
 
     let proj_mcp: Value =
@@ -2213,13 +2215,15 @@ promote_after_searches = 3
     assert!(!mcp_servers.contains_key("pre-disabled-srv"));
     assert!(!mcp_servers.contains_key("global-mock"));
 
-    // Loose direct skill was vaulted and removed from active skills/
+    // Loose direct skill was vaulted (content-addressed blob) and removed from active skills/
     assert!(!loose_skill_dir.exists());
-    let vaulted_skill_md = snapshot_dir
-        .join("vault")
-        .join("skills")
-        .join("loose-runbook")
-        .join("SKILL.md");
+    let vaulted_entry = manifest["vault_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["relative_path"] == "skills/loose-runbook/SKILL.md")
+        .expect("loose-runbook vault entry in manifest");
+    let vaulted_skill_md = snapshot_dir.join(vaulted_entry["vault_rel_path"].as_str().unwrap());
     assert!(vaulted_skill_md.is_file());
 
     // Vaulted skill remains searchable, inspectable, and callable via CLI / MCP router

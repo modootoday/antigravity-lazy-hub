@@ -36,6 +36,7 @@ pub struct LazyMcpTransport {
     http_client: reqwest::Client,
     pool: Mutex<HashMap<String, PoolEntry>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pending_spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     oauth_broker: Option<Arc<OAuthBroker>>,
     list_changed_cb: Option<ListChangedCallback>,
 }
@@ -426,6 +427,7 @@ impl HttpSession {
         timeout: Duration,
     ) -> Result<Value, AgyLazyError> {
         let header_map = self.build_request_headers().await?;
+        let deadline = Instant::now() + timeout;
         let send_fut = self
             .client
             .post(&self.url)
@@ -433,7 +435,8 @@ impl HttpSession {
             .json(body)
             .send();
 
-        let response = tokio::time::timeout(timeout, send_fut)
+        let remaining_send = deadline.saturating_duration_since(Instant::now());
+        let mut response = tokio::time::timeout(remaining_send, send_fut)
             .await
             .map_err(|_| {
                 AgyLazyError::new(
@@ -455,16 +458,6 @@ impl HttpSession {
                 )
             })?;
 
-        if let Some(sid) = response
-            .headers()
-            .get(MCP_SESSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-        {
-            let mut guard = self.session_id.lock().await;
-            *guard = Some(sid.to_string());
-        }
-
         let status = response.status();
         let content_type = response
             .headers()
@@ -473,7 +466,21 @@ impl HttpSession {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if !status.is_success() {
+        if status.is_success() {
+            if let Some(sid) = response
+                .headers()
+                .get(MCP_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+            {
+                let mut guard = self.session_id.lock().await;
+                *guard = Some(sid.to_string());
+            }
+        } else {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                let mut guard = self.session_id.lock().await;
+                *guard = None;
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
             {
@@ -503,7 +510,8 @@ impl HttpSession {
                 )
                 .with_details(details));
             }
-            let err_body = response.text().await.unwrap_or_default();
+            let raw_err_body = response.text().await.unwrap_or_default();
+            let err_body: String = raw_err_body.chars().take(240).collect();
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 format!(
@@ -517,36 +525,91 @@ impl HttpSession {
             return Ok(Value::Null);
         }
 
-        let text = tokio::time::timeout(timeout, response.text())
-            .await
-            .map_err(|_| {
-                AgyLazyError::new(
-                    ErrorCode::RouterTimeout,
-                    format!(
-                        "Streamable HTTP body read from '{}' timed out",
-                        self.server_name
-                    ),
-                )
-            })?
-            .map_err(|err| {
-                AgyLazyError::new(
-                    ErrorCode::RouterTransportError,
-                    format!(
-                        "failed to read HTTP response from '{}': {err}",
-                        self.server_name
-                    ),
-                )
-            })?;
-
         let target_id = expected_id.unwrap_or_default();
         if content_type.contains("text/event-stream") {
+            const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
+            let mut buf = String::new();
+            while let Some(chunk) = {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "Streamable HTTP SSE read from '{}' timed out",
+                            self.server_name
+                        ),
+                    ));
+                }
+                tokio::time::timeout(rem, response.chunk())
+                    .await
+                    .map_err(|_| {
+                        AgyLazyError::new(
+                            ErrorCode::RouterTimeout,
+                            format!(
+                                "Streamable HTTP SSE read from '{}' timed out",
+                                self.server_name
+                            ),
+                        )
+                    })?
+                    .map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::RouterTransportError,
+                            format!(
+                                "failed to read SSE chunk from '{}': {err}",
+                                self.server_name
+                            ),
+                        )
+                    })?
+            } {
+                if buf.len().saturating_add(chunk.len()) > MAX_SSE_BYTES {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "Streamable HTTP SSE stream from '{}' exceeded {MAX_SSE_BYTES} bytes",
+                            self.server_name
+                        ),
+                    ));
+                }
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                if buf.contains("\n\n") || buf.contains("\r\n\r\n") {
+                    if let Ok(val) = parse_sse_response_with_cb(
+                        &buf,
+                        target_id,
+                        &self.server_name,
+                        self.list_changed_cb.as_ref(),
+                    ) {
+                        return Ok(val);
+                    }
+                }
+            }
             parse_sse_response_with_cb(
-                &text,
+                &buf,
                 target_id,
                 &self.server_name,
                 self.list_changed_cb.as_ref(),
             )
         } else {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let text = tokio::time::timeout(rem, response.text())
+                .await
+                .map_err(|_| {
+                    AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "Streamable HTTP body read from '{}' timed out",
+                            self.server_name
+                        ),
+                    )
+                })?
+                .map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "failed to read HTTP response from '{}': {err}",
+                            self.server_name
+                        ),
+                    )
+                })?;
             serde_json::from_str::<Value>(&text).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::RouterTransportError,
@@ -592,9 +655,19 @@ impl HttpSession {
         }
         if !has_explicit_auth {
             if let Some(ref broker) = self.oauth_broker {
-                if let Ok(Some(token)) = broker.get_valid_access_token(&self.server_name).await {
-                    if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                        map.insert(AUTHORIZATION, auth_val);
+                match broker.get_valid_access_token(&self.server_name).await {
+                    Ok(Some(token)) => {
+                        if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                            map.insert(AUTHORIZATION, auth_val);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            server = %self.server_name,
+                            error = %err,
+                            "OAuth access token lookup/refresh failed before Streamable HTTP request"
+                        );
                     }
                 }
             }
@@ -640,6 +713,7 @@ impl LazyMcpTransport {
             http_client,
             pool: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
+            pending_spawns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oauth_broker: None,
             list_changed_cb: None,
         })
@@ -685,18 +759,37 @@ impl LazyMcpTransport {
         }
 
         let max_servers = self.config.max_concurrent_servers as usize;
-        if self.pool.lock().await.len() >= max_servers {
-            let _ = self.shutdown_idle().await;
+        struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
-        if self.pool.lock().await.len() >= max_servers {
-            return Err(AgyLazyError::new(
-                ErrorCode::RouterConcurrencyLimit,
-                format!(
-                    "max_concurrent_servers ({max_servers}) reached; cannot spawn '{}'",
-                    server.name
-                ),
-            ));
-        }
+        let _pending_guard = {
+            let active = self.pool.lock().await.len();
+            let pending = self
+                .pending_spawns
+                .load(std::sync::atomic::Ordering::Acquire);
+            if active.saturating_add(pending) >= max_servers {
+                let _ = self.shutdown_idle().await;
+            }
+            let pool = self.pool.lock().await;
+            let pending_now = self
+                .pending_spawns
+                .load(std::sync::atomic::Ordering::Acquire);
+            if pool.len().saturating_add(pending_now) >= max_servers {
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterConcurrencyLimit,
+                    format!(
+                        "max_concurrent_servers ({max_servers}) reached; cannot spawn '{}'",
+                        server.name
+                    ),
+                ));
+            }
+            self.pending_spawns
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            PendingGuard(std::sync::Arc::clone(&self.pending_spawns))
+        };
 
         let session = match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
@@ -861,8 +954,10 @@ impl McpTransportPort for LazyMcpTransport {
                 })
             }
             Err(err) => {
-                if err.code == ErrorCode::RouterTimeout
-                    && matches!(server.transport, McpTransportKind::Stdio { .. })
+                if matches!(
+                    err.code,
+                    ErrorCode::RouterTimeout | ErrorCode::RouterTransportError
+                ) && matches!(server.transport, McpTransportKind::Stdio { .. })
                 {
                     self.evict_server(&server.name).await;
                 }

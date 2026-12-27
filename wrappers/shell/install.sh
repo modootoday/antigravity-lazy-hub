@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.8"
+DEFAULT_VERSION="0.1.0-rc.9"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -53,9 +53,13 @@ download() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$out"
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 120 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$out" "$url"
+    if wget --help 2>&1 | grep -q -- '--https-only'; then
+      wget -qO "$out" --https-only --timeout=120 "$url"
+    else
+      wget -qO "$out" --timeout=120 "$url"
+    fi
   else
     fail "neither curl nor wget is available"
   fi
@@ -79,13 +83,19 @@ base_url="https://github.com/${REPO}/releases/download/${tag}"
 
 tmp_dir="$(mktemp -d)"
 staged_path=""
+tmp_plugin=""
 cleanup() {
   if [ -n "$staged_path" ] && [ -f "$staged_path" ]; then
     rm -f "$staged_path"
   fi
+  if [ -n "$tmp_plugin" ] && [ -f "$tmp_plugin" ]; then
+    rm -f "$tmp_plugin"
+  fi
   rm -rf "$tmp_dir"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM HUP
 
 archive_path="${tmp_dir}/${archive}"
 sums_path="${tmp_dir}/SHA256SUMS"
@@ -94,17 +104,25 @@ printf 'Downloading %s...\n' "$archive" >&2
 download "${base_url}/${archive}" "$archive_path"
 download "${base_url}/SHA256SUMS" "$sums_path"
 
-expected="$(awk -v name="$archive" '
+if ! expected="$(awk -v name="$archive" '
   { sub(/\r$/, "") }
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
   {
+    if (NF != 2 || $1 !~ /^[0-9a-f]{64}$/) {
+      exit 2
+    }
     file = $2
     sub(/^\*/, "", file)
+    if (file == "") {
+      exit 2
+    }
     if (file == name) {
-      print tolower($1)
+      print $1
     }
   }
-' "$sums_path")"
+' "$sums_path")"; then
+  fail "malformed SHA256SUMS entry"
+fi
 
 [ -n "$expected" ] || fail "SHA256SUMS missing entry for '${archive}'"
 line_count="$(printf '%s\n' "$expected" | wc -l | tr -d ' ')"
@@ -154,13 +172,42 @@ if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plu
       mkdir -p "$dst_parent"
       tmp_plugin="${dst_parent}/.agy-lazy-upd.$$"
       cp "$src_file" "$tmp_plugin"
-      chmod 0644 "$tmp_plugin"
+      case "$rel_file" in
+        scripts/*.mjs) chmod 0755 "$tmp_plugin" ;;
+        *) chmod 0644 "$tmp_plugin" ;;
+      esac
       mv -f "$tmp_plugin" "$dst_file"
+      tmp_plugin=""
     fi
   done
   printf 'Updated Antigravity plugin in-place at %s (%s); running HMR will hot-reload automatically.\n' "$PLUGIN_DIR" "$VERSION"
 fi
-case ":${PATH}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) printf 'Note: add %s to your PATH to invoke agy-lazy directly.\n' "$INSTALL_DIR" >&2 ;;
-esac
+norm_install_dir="$INSTALL_DIR"
+while :; do
+  case "$norm_install_dir" in
+    ?*/) norm_install_dir="${norm_install_dir%/}" ;;
+    *) break ;;
+  esac
+done
+in_path=0
+remaining_path="${PATH}:"
+while [ -n "$remaining_path" ]; do
+  path_entry="${remaining_path%%:*}"
+  remaining_path="${remaining_path#*:}"
+  if [ -n "$path_entry" ]; then
+    norm_entry="$path_entry"
+    while :; do
+      case "$norm_entry" in
+        ?*/) norm_entry="${norm_entry%/}" ;;
+        *) break ;;
+      esac
+    done
+    if [ "$norm_entry" = "$norm_install_dir" ]; then
+      in_path=1
+      break
+    fi
+  fi
+done
+if [ "$in_path" -ne 1 ]; then
+  printf 'Note: add %s to your PATH to invoke agy-lazy directly.\n' "$INSTALL_DIR" >&2
+fi

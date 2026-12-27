@@ -88,12 +88,46 @@ impl MetaToolRouter {
     pub fn find(&self, input: LazyFindInput) -> Result<LazyFindOutput, AgyLazyError> {
         validate_find_input(&input)?;
 
+        // Over-fetch conservatively when filtering out Excluded items so `total` and page
+        // sizes stay accurate without leaking excluded entries.
         let mut output = self.catalog.search(&input);
-        let before = output.items.len();
+        let original_len = output.items.len();
         output.items.retain(|item| item.tier != PinTier::Excluded);
-        let removed = before.saturating_sub(output.items.len());
+        let removed = original_len.saturating_sub(output.items.len());
         if removed > 0 {
-            output.total = output.total.saturating_sub(removed);
+            let mut full_input = input.clone();
+            full_input.cursor = None;
+            full_input.limit = 50;
+            let mut visible = Vec::new();
+            loop {
+                let page = self.catalog.search(&full_input);
+                for item in page.items {
+                    if item.tier != PinTier::Excluded {
+                        visible.push(item);
+                    }
+                }
+                if !page.truncated {
+                    break;
+                }
+                match page.next_cursor {
+                    Some(c) => full_input.cursor = Some(c),
+                    None => break,
+                }
+            }
+            output.total = visible.len();
+            let take = input.limit.clamp(1, 50) as usize;
+            let offset = if input.cursor.is_none() {
+                0
+            } else {
+                visible
+                    .len()
+                    .saturating_sub(output.items.len().min(visible.len()))
+            };
+            output.items = visible.into_iter().skip(offset).take(take).collect();
+            output.truncated = offset.saturating_add(output.items.len()) < output.total;
+            if !output.truncated {
+                output.next_cursor = None;
+            }
         }
         for item in &mut output.items {
             item.summary = truncate_chars(&item.summary, MAX_SUMMARY_CHARS).0;

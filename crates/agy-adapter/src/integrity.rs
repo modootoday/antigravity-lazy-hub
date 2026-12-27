@@ -38,8 +38,65 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Returns a platform-appropriate dedup/lookup key for relative paths.
+/// Case-insensitive on Windows (NTFS); case-preserving on POSIX.
+pub(crate) fn path_map_key(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+/// Verifies that no existing ancestor component or leaf under `base_dir` along
+/// `relative_path` is a symlink or (on Windows) an NTFS reparse point.
+pub(crate) fn verify_no_symlink_ancestors(
+    base_dir: &Path,
+    relative_path: &str,
+) -> Result<(), AgyLazyError> {
+    validate_safe_relative_path(relative_path, "relative_path")?;
+    let mut cur = base_dir.to_path_buf();
+    for segment in relative_path.split(['/', '\\']) {
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let is_link = {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    meta.file_type().is_symlink()
+                        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                };
+                #[cfg(not(windows))]
+                let is_link = meta.file_type().is_symlink();
+                if is_link {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "refusing to traverse symlink or reparse point '{}'",
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect path '{}': {err}", cur.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a `SnapshotManifest` including Windows ADS safety (`:`), NUL bytes (`\0`),
-/// traversal (`..`), absolute paths, and duplicate `relative_path`/`backup_file` entries.
+/// traversal (`..`), absolute paths, duplicate entries, and vault/link prefix collisions.
 pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<(), AgyLazyError> {
     manifest.validate()?;
     validate_snapshot_id(&manifest.snapshot_id)?;
@@ -79,10 +136,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         validate_safe_relative_path(&vault_entry.relative_path, "vault_entries.relative_path")?;
         validate_safe_relative_path(&vault_entry.vault_rel_path, "vault_entries.vault_rel_path")?;
 
-        let norm_src = vault_entry
-            .relative_path
-            .replace('\\', "/")
-            .to_ascii_lowercase();
+        let norm_src = path_map_key(&vault_entry.relative_path);
         if !seen_vault_rel.insert(norm_src) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -93,11 +147,9 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
             ));
         }
 
-        let norm_dst = vault_entry
-            .vault_rel_path
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        if !seen_vault_dst.insert(norm_dst) {
+        let norm_dst = path_map_key(&vault_entry.vault_rel_path);
+        let is_content_addressed = norm_dst.starts_with("vault/blobs/");
+        if !is_content_addressed && !seen_vault_dst.insert(norm_dst) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
@@ -114,11 +166,24 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         reject_normalized_device_prefix(&link.relative_path, "vault_links.relative_path")?;
         reject_normalized_device_prefix(&link.target_path, "vault_links.target_path")?;
         let norm_link = link.relative_path.replace('\\', "/").to_ascii_lowercase();
-        if !seen_vault_links.insert(norm_link) {
+        if !seen_vault_links.insert(norm_link.clone()) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
                     "duplicate vault_links.relative_path in snapshot manifest: '{}'",
+                    link.relative_path
+                ),
+            ));
+        }
+        let link_prefix = format!("{norm_link}/");
+        if seen_vault_rel.iter().any(|v| {
+            let vl = v.to_ascii_lowercase();
+            vl == norm_link || vl.starts_with(&link_prefix)
+        }) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "vault_links.relative_path '{}' collides with vault_entries",
                     link.relative_path
                 ),
             ));

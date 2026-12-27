@@ -214,9 +214,12 @@ enum Command {
         action: AuthCommand,
     },
 
-    /// Validate config, Lua sandbox, discovery roots, meta-tool budget, and version SSOT.
+    /// Validate config, Lua sandbox, discovery roots, snapshot integrity, and meta-tool budget.
     Doctor {
-        /// Target Antigravity config directory to inspect (defaults to `<workspace>/.agents`).
+        /// Target projection scope (`workspace` or `global`).
+        #[arg(long, value_enum, default_value = "workspace")]
+        scope: ScopeArg,
+        /// Target Antigravity config directory to inspect (defaults to `<workspace>/.agents` or `~/.gemini/config`).
         #[arg(long)]
         config_root: Option<PathBuf>,
     },
@@ -339,7 +342,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
         Command::Serve => mcp_server::serve_stdio(workspace, cli.config).await,
         Command::Index { server, force } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let summary = commands::run_index(&app, server, force, None).await?;
+            let summary = commands::run_index(&app, server, force, None, None).await?;
             commands::write_json_stdout(&summary)
         }
         Command::Sync {
@@ -360,12 +363,17 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             }
             let mut app = runtime::AppRuntime::load(workspace.clone(), cli.config.clone())?;
             if index {
-                let proxy_names =
-                    commands::compute_proxy_server_names(&app, scope.into(), config_root.clone())?;
-                let summary = commands::run_index(&app, None, false, Some(&proxy_names)).await?;
+                // Pass None so all discovered non-self servers (including active plugin MCPs
+                // like `arks`, `gemini-api-docs`, `developer-knowledge`, `knowledge`, `ledger`)
+                // are indexed consistently with standalone `agy-lazy index`, while respecting
+                // `--config-root` override and the persistent circuit breaker.
+                let summary =
+                    commands::run_index(&app, None, false, None, config_root.as_deref()).await?;
                 tracing::info!(
                     probed_servers = summary.probed_servers,
                     skipped_fresh = summary.skipped_fresh,
+                    skipped_ignored = summary.skipped_ignored,
+                    skipped_circuit_open = summary.skipped_circuit_open,
                     discovered_tools = summary.discovered_tools,
                     failed_servers = summary.failed_servers.len(),
                     "pre-sync live MCP indexing complete"
@@ -508,8 +516,8 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 }
             }
         }
-        Command::Doctor { config_root } => {
-            let report = commands::run_doctor(workspace, cli.config, config_root);
+        Command::Doctor { scope, config_root } => {
+            let report = commands::run_doctor(workspace, cli.config, scope.into(), config_root);
             commands::write_json_stdout(&report)?;
             if report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 Ok(())

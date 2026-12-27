@@ -20,7 +20,7 @@ function findOnPathStandalone({
   platform = process.platform,
 } = {}) {
   const rawPath =
-    platform === "win32" ? (env.PATH ?? env.Path ?? "") : (env.PATH ?? "");
+    platform === "win32" ? (env.PATH || env.Path || "") : (env.PATH ?? "");
   if (!rawPath) {
     return null;
   }
@@ -266,9 +266,25 @@ function parseJsonObjectSafe(line) {
   }
 }
 
-function createNdjsonSplitter(onLine) {
+const MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
+
+function createNdjsonSplitter(onLine, onOverflow = null) {
   const decoder = new StringDecoder("utf8");
   let remainder = "";
+  let discardingOversizeLine = false;
+
+  const reportOverflow = (len) => {
+    const msg = `[agy-lazy] NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} chars (${len}); discarding oversized line`;
+    if (typeof onOverflow === "function") {
+      onOverflow(msg);
+    } else {
+      try {
+        process.stderr.write(`${msg}\n`);
+      } catch {
+        // Ignore stderr write errors.
+      }
+    }
+  };
 
   const emitLines = () => {
     let newlineIdx = remainder.indexOf("\n");
@@ -278,7 +294,9 @@ function createNdjsonSplitter(onLine) {
       if (line.endsWith("\r")) {
         line = line.slice(0, -1);
       }
-      if (line.trim().length > 0) {
+      if (line.length > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(line.length);
+      } else if (line.trim().length > 0) {
         onLine(line);
       }
       newlineIdx = remainder.indexOf("\n");
@@ -293,12 +311,44 @@ function createNdjsonSplitter(onLine) {
       if (chunk === null || chunk === undefined) {
         return;
       }
-      remainder += typeof chunk === "string" ? chunk : decoder.write(chunk);
-      emitLines();
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      if (discardingOversizeLine) {
+        const nlIdx = text.indexOf("\n");
+        if (nlIdx === -1) {
+          return;
+        }
+        remainder = text.slice(nlIdx + 1);
+        discardingOversizeLine = false;
+        emitLines();
+      } else {
+        remainder += text;
+        emitLines();
+      }
+      if (remainder.length > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(remainder.length);
+        remainder = "";
+        discardingOversizeLine = true;
+      }
     },
     flush() {
-      remainder += decoder.end();
+      const tail = decoder.end();
+      if (discardingOversizeLine) {
+        const nlIdx = tail.indexOf("\n");
+        if (nlIdx === -1) {
+          remainder = "";
+          return;
+        }
+        remainder = tail.slice(nlIdx + 1);
+        discardingOversizeLine = false;
+      } else {
+        remainder += tail;
+      }
       emitLines();
+      if (remainder.length > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(remainder.length);
+        remainder = "";
+        return;
+      }
       if (remainder.length > 0) {
         let line = remainder;
         remainder = "";
@@ -359,15 +409,55 @@ export function stopChildGracefully(child, graceMs = 500) {
       // Ignore EPIPE when child already closed stdin.
     }
 
-    const graceTimer = setTimeout(() => {
-      try {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill();
-        }
-      } catch {
-        // Ignore already-exited errors.
+    const forceKillChild = () => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
       }
-      fallbackTimer = setTimeout(finish, 100);
+      const trySigkill = () => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+        } catch {
+          // Ignore already-exited errors.
+        }
+      };
+      if (process.platform === "win32" && child.pid) {
+        try {
+          const killer = spawn(
+            "taskkill",
+            ["/PID", String(child.pid), "/T", "/F"],
+            { stdio: "ignore", windowsHide: true },
+          );
+          killer.on("error", trySigkill);
+          killer.on("exit", (code) => {
+            if (code !== 0) {
+              trySigkill();
+            }
+          });
+          return;
+        } catch {
+          trySigkill();
+          return;
+        }
+      }
+      trySigkill();
+    };
+
+    const graceTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        forceKillChild();
+      }
+      fallbackTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore already-exited errors.
+          }
+        }
+        finish();
+      }, 200);
       if (typeof fallbackTimer.unref === "function") {
         fallbackTimer.unref();
       }
@@ -520,7 +610,7 @@ export async function runHmrSession({
     }
   };
 
-  const emitCrashErrorsForInFlight = () => {
+  const failInFlightRequests = (reason) => {
     if (inFlightIds.size === 0) {
       return;
     }
@@ -532,13 +622,17 @@ export async function runHmrSession({
           id: origId,
           error: {
             code: -32000,
-            message: "MCP worker exited unexpectedly; respawning",
+            message: reason,
           },
         }),
       );
     }
     inFlightIds.clear();
     notifyDrainWaiters();
+  };
+
+  const emitCrashErrorsForInFlight = () => {
+    failInFlightRequests("MCP worker exited unexpectedly; respawning");
   };
 
   const forwardStdoutLine = (workerState, line) => {
@@ -569,6 +663,9 @@ export async function runHmrSession({
       workerState.child.stdout &&
       workerState.stdoutDataHandler
     ) {
+      if (typeof workerState.child.stdout.pause === "function") {
+        workerState.child.stdout.pause();
+      }
       workerState.child.stdout.removeListener(
         "data",
         workerState.stdoutDataHandler,
@@ -584,12 +681,18 @@ export async function runHmrSession({
     }
     const splitter =
       existingSplitter ??
-      createNdjsonSplitter((line) => forwardStdoutLine(workerState, line));
+      createNdjsonSplitter(
+        (line) => forwardStdoutLine(workerState, line),
+        logStderr,
+      );
     splitter.setHandler((line) => forwardStdoutLine(workerState, line));
     const onData = (chunk) => splitter.push(chunk);
     workerState.stdoutDataHandler = onData;
     workerState.splitter = splitter;
     workerState.child.stdout.on("data", onData);
+    if (typeof workerState.child.stdout.resume === "function") {
+      workerState.child.stdout.resume();
+    }
   };
 
   const detachLifecycleHandlers = (workerState) => {
@@ -623,6 +726,15 @@ export async function runHmrSession({
         return;
       }
       workerState.exitHandled = true;
+      if (
+        (swapping || reloadingHmr) &&
+        !shuttingDown &&
+        !sessionEnded &&
+        workerState === activeState
+      ) {
+        failInFlightRequests("worker exited during reload");
+        return;
+      }
       if (
         workerState.retired ||
         shuttingDown ||
@@ -658,6 +770,9 @@ export async function runHmrSession({
     if (child && typeof child.once === "function") {
       child.once("exit", onExit);
       child.once("error", onError);
+    }
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      queueMicrotask(() => onExit(child.exitCode, child.signalCode));
     }
     return workerState;
   };
@@ -796,7 +911,7 @@ export async function runHmrSession({
           return;
         }
         bufferedLines.push(line);
-      });
+      }, logStderr);
 
       if (child.stdout) {
         stdoutDataHandler = (chunk) => splitter.push(chunk);
@@ -841,9 +956,12 @@ export async function runHmrSession({
     reloadingHmr = true;
     draining = true;
 
-    await waitForDrain(drainTimeoutMs);
+    const drained = await waitForDrain(drainTimeoutMs);
     if (shuttingDown || sessionEnded) {
       return;
+    }
+    if (!drained && inFlightIds.size > 0) {
+      failInFlightRequests("HMR layer reload drain timed out");
     }
 
     // Stop polling and detach from lineBus + active worker WITHOUT killing activeChild.
@@ -886,7 +1004,7 @@ export async function runHmrSession({
     return { action: "exit", code: exitCode };
   }
 
-  async function performHotSwap(reason, observedFingerprint) {
+  async function performHotSwap(reason) {
     if (swapping || reloadingHmr || shuttingDown || sessionEnded) {
       return;
     }
@@ -896,9 +1014,12 @@ export async function runHmrSession({
 
     let newChild = null;
     try {
-      await waitForDrain(drainTimeoutMs);
+      const drained = await waitForDrain(drainTimeoutMs);
       if (shuttingDown || sessionEnded || reloadingHmr) {
         return;
+      }
+      if (!drained && inFlightIds.size > 0) {
+        failInFlightRequests("MCP worker hot-swap drain timed out");
       }
 
       let newBinaryPath;
@@ -907,10 +1028,6 @@ export async function runHmrSession({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logStderr(`[agy-lazy] HMR rollback (${reason}): ${msg}`);
-        if (observedFingerprint) {
-          currentFingerprint = observedFingerprint;
-          updateLastKnownVersion(observedFingerprint);
-        }
         return;
       }
 
@@ -927,10 +1044,6 @@ export async function runHmrSession({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logStderr(`[agy-lazy] HMR rollback (${reason}): spawn failed: ${msg}`);
-        if (observedFingerprint) {
-          currentFingerprint = observedFingerprint;
-          updateLastKnownVersion(observedFingerprint);
-        }
         return;
       }
 
@@ -942,10 +1055,6 @@ export async function runHmrSession({
         logStderr(`[agy-lazy] HMR rollback (${reason}): ${msg}`);
         await stopChildGracefully(newChild, 500);
         candidateChild = null;
-        if (observedFingerprint) {
-          currentFingerprint = observedFingerprint;
-          updateLastKnownVersion(observedFingerprint);
-        }
         return;
       }
 
@@ -1134,7 +1243,7 @@ export async function runHmrSession({
       const nextWorkerKey = workerFingerprintKey(nextFingerprint);
       if (nextWorkerKey !== prevWorkerKey) {
         const reason = describeWorkerChange(currentFingerprint, nextFingerprint);
-        await performHotSwap(reason, nextFingerprint);
+        await performHotSwap(reason);
       }
     } catch {
       // Transient stat/read errors during external upgrades are tolerated.
@@ -1148,14 +1257,16 @@ export async function runHmrSession({
       return;
     }
     const msg = parseJsonObjectSafe(line);
-    if (
-      msg &&
-      msg.method === "initialize" &&
-      msg.id !== undefined &&
-      msg.id !== null
-    ) {
-      cachedInitializeFrame = line;
-      cachedInitializeId = msg.id;
+    if (msg && msg.method === "initialize") {
+      if (msg.id !== undefined && msg.id !== null) {
+        cachedInitializeFrame = line;
+        cachedInitializeId = msg.id;
+      } else if (draining) {
+        cachedInitializeFrame = line;
+      }
+      if (draining) {
+        return;
+      }
     } else if (msg && msg.method === "notifications/initialized") {
       cachedInitializedFrame = line;
     }

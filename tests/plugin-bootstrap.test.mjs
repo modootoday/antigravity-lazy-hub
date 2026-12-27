@@ -56,7 +56,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.1.0-rc.8");
+  assert.equal(plugin.version, "0.1.0-rc.9");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -241,16 +241,16 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
     [
       "# generated checksums",
       "",
-      `${a}  agy-lazy-v0.1.0-rc.8-x86_64-unknown-linux-musl.tar.gz`,
-      `${b} *agy-lazy-v0.1.0-rc.8-x86_64-pc-windows-msvc.zip`,
+      `${a}  agy-lazy-v0.1.0-rc.9-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.9-x86_64-pc-windows-msvc.zip`,
     ].join("\n"),
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.8-x86_64-unknown-linux-musl.tar.gz"),
+    parsed.get("agy-lazy-v0.1.0-rc.9-x86_64-unknown-linux-musl.tar.gz"),
     a,
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.8-x86_64-pc-windows-msvc.zip"),
+    parsed.get("agy-lazy-v0.1.0-rc.9-x86_64-pc-windows-msvc.zip"),
     "b".repeat(64),
   );
   assert.throws(
@@ -265,7 +265,7 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-sum-"));
   try {
     const archiveName =
-      "agy-lazy-v0.1.0-rc.8-x86_64-unknown-linux-musl.tar.gz";
+      "agy-lazy-v0.1.0-rc.9-x86_64-unknown-linux-musl.tar.gz";
     const archivePath = path.join(tmpDir, archiveName);
     const payload = Buffer.from("agy-lazy-plugin-archive-payload");
     await fsp.writeFile(archivePath, payload);
@@ -328,15 +328,15 @@ test("resolveTarget maps all 6 release targets and rejects unsupported platforms
 
 test("buildReleaseAsset and getCacheDir match release workflow naming", () => {
   const win = resolveTarget({ platform: "win32", arch: "x64" });
-  const asset = buildReleaseAsset("0.1.0-rc.8", win);
-  assert.equal(asset.tag, "v0.1.0-rc.8");
+  const asset = buildReleaseAsset("0.1.0-rc.9", win);
+  assert.equal(asset.tag, "v0.1.0-rc.9");
   assert.equal(
     asset.archiveUrl,
-    `${RELEASE_BASE_URL}/v0.1.0-rc.8/agy-lazy-v0.1.0-rc.8-x86_64-pc-windows-msvc.zip`,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.9/agy-lazy-v0.1.0-rc.9-x86_64-pc-windows-msvc.zip`,
   );
-  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.8/SHA256SUMS`);
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.9/SHA256SUMS`);
   assert.throws(
-    () => buildReleaseAsset("v0.1.0-rc.8", win),
+    () => buildReleaseAsset("v0.1.0-rc.9", win),
     /Invalid agy-lazy version/,
   );
 
@@ -428,26 +428,26 @@ test("binaryMatchesVersion validates exact stdout match, mismatch, and missing b
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-ver-"));
   try {
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.8", {
-        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.8\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.9", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.9\n" }),
       }),
       true,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.8", {
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.9", {
         spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.3\n" }),
       }),
       false,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.8", {
-        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.8-extra\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.9", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.9-extra\n" }),
       }),
       false,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.8", {
-        spawnSyncFn: () => ({ status: 1, stdout: "agy-lazy 0.1.0-rc.8\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.9", {
+        spawnSyncFn: () => ({ status: 1, stdout: "agy-lazy 0.1.0-rc.9\n" }),
       }),
       false,
     );
@@ -455,17 +455,17 @@ test("binaryMatchesVersion validates exact stdout match, mismatch, and missing b
     if (process.platform !== "win32") {
       const okScript = path.join(tmpDir, "agy-lazy-ok.sh");
       const wrongScript = path.join(tmpDir, "agy-lazy-wrong.sh");
-      await fsp.writeFile(okScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.8'\n");
+      await fsp.writeFile(okScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.9'\n");
       await fsp.writeFile(wrongScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.3'\n");
       await fsp.chmod(okScript, 0o755);
       await fsp.chmod(wrongScript, 0o755);
-      assert.equal(binaryMatchesVersion(okScript, "0.1.0-rc.8"), true);
-      assert.equal(binaryMatchesVersion(wrongScript, "0.1.0-rc.8"), false);
+      assert.equal(binaryMatchesVersion(okScript, "0.1.0-rc.9"), true);
+      assert.equal(binaryMatchesVersion(wrongScript, "0.1.0-rc.9"), false);
     }
 
-    assert.equal(binaryMatchesVersion(process.execPath, "0.1.0-rc.8"), false);
+    assert.equal(binaryMatchesVersion(process.execPath, "0.1.0-rc.9"), false);
     assert.equal(
-      binaryMatchesVersion(path.join(tmpDir, "missing-binary"), "0.1.0-rc.8"),
+      binaryMatchesVersion(path.join(tmpDir, "missing-binary"), "0.1.0-rc.9"),
       false,
     );
   } finally {
@@ -591,7 +591,7 @@ test(
         "Set-StrictMode -Version Latest",
         `$InstallDir = '${installDir.replaceAll("'", "''")}'`,
         `$binSrc = '${binSrc.replaceAll("'", "''")}'`,
-        '$Version = "0.1.0-rc.8"',
+        '$Version = "0.1.0-rc.9"',
         swapBlock,
       ].join("\r\n");
 
@@ -611,7 +611,7 @@ test(
       assert.equal(fs.existsSync(staleNew), false);
       assert.equal(await fsp.readFile(binDest, "utf8"), "new-binary-payload-rc4");
       assert.match(run.stdout, /previous binary is held by a running process/);
-      assert.match(run.stdout, /Installed agy-lazy 0\.1\.0-rc\.8/);
+      assert.match(run.stdout, /Installed agy-lazy 0\.1\.0-rc\.9/);
 
       const remainingOld = fs
         .readdirSync(installDir)
@@ -1249,7 +1249,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     });
 
     // Version change
-    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.8" }));
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.9" }));
     const fpVersion = await collectWatchFingerprint({
       binaryPath: binPath,
       hmrModulePath: fakeHmrPath,
@@ -1269,9 +1269,9 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
-    assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.0-rc.8");
+    assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.0-rc.9");
 
     // Binary stat change
     await fsp.writeFile(binPath, "bin-v2-longer");
@@ -1301,7 +1301,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
     assert.notEqual(fpPath, fpBin);
 
@@ -1314,7 +1314,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
     assert.notEqual(fpInv, fpPath);
 
@@ -1328,7 +1328,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
     assert.notEqual(fpHmr, fpInv);
 
@@ -1386,7 +1386,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath, stampPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
     await fsp.writeFile(stampPath, "1000:global:cua-driver\n");
     const fpAfterStamp = await collectWatchFingerprint({
@@ -1396,7 +1396,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath, stampPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.8",
+      previousVersion: "0.1.0-rc.9",
     });
     assert.notEqual(fpAfterStamp, fpBeforeStamp);
   } finally {
@@ -1413,7 +1413,7 @@ test(
     );
     try {
       const extractDir = path.join(tmpDir, "extract");
-      const dirName = "agy-lazy-v0.1.0-rc.8-x86_64-pc-windows-msvc";
+      const dirName = "agy-lazy-v0.1.0-rc.9-x86_64-pc-windows-msvc";
       const pluginSrc = path.join(extractDir, dirName, "plugin");
       const pluginDir = path.join(tmpDir, "plugins", "agy-lazy");
       const missingPluginDir = path.join(tmpDir, "plugins", "absent");
@@ -1432,7 +1432,7 @@ test(
         await fsp.writeFile(
           srcPath,
           rel.endsWith("plugin.json")
-            ? JSON.stringify({ name: "agy-lazy", version: "0.1.0-rc.8" })
+            ? JSON.stringify({ name: "agy-lazy", version: "0.1.0-rc.9" })
             : `updated:${rel}`,
         );
       }
@@ -1478,7 +1478,7 @@ test(
             `$PluginDir = '${pluginDir.replaceAll("'", "''")}'`,
             `$extractDir = '${extractDir.replaceAll("'", "''")}'`,
             `$dirName = '${dirName}'`,
-            '$Version = "0.1.0-rc.8"',
+            '$Version = "0.1.0-rc.9"',
             block,
           ].join("\r\n"),
         ],
@@ -1495,7 +1495,7 @@ test(
           "utf8",
         ),
       );
-      assert.equal(updatedManifest.version, "0.1.0-rc.8");
+      assert.equal(updatedManifest.version, "0.1.0-rc.9");
       const orderIdx = installerText.indexOf('"scripts\\agy-lazy-hmr.mjs"');
       const manifestIdx = installerText.indexOf('".antigravity-plugin\\plugin.json"', orderIdx);
       assert.ok(manifestIdx > orderIdx, "plugin.json must be written last");
@@ -1514,7 +1514,7 @@ test(
             `$PluginDir = '${missingPluginDir.replaceAll("'", "''")}'`,
             `$extractDir = '${extractDir.replaceAll("'", "''")}'`,
             `$dirName = '${dirName}'`,
-            '$Version = "0.1.0-rc.8"',
+            '$Version = "0.1.0-rc.9"',
             block,
           ].join("\r\n"),
         ],
@@ -1527,3 +1527,301 @@ test(
     }
   },
 );
+
+test("detachChildStdout pauses stdout before removing listener so chunks arriving during async detach/reattach are not dropped", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-pause-"));
+  try {
+    const tmpHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
+    await fsp.writeFile(tmpHmrPath, "export async function runHmrSession() {}\n");
+    const initialStat = await fsp.stat(tmpHmrPath);
+    const initialStamp = `${initialStat.mtimeMs}:${initialStat.size}`;
+
+    const events = [];
+    const childStdout = new PassThrough();
+    const origPause = childStdout.pause.bind(childStdout);
+    const origResume = childStdout.resume.bind(childStdout);
+    const origRemove = childStdout.removeListener.bind(childStdout);
+    const origOn = childStdout.on.bind(childStdout);
+
+    childStdout.pause = (...a) => {
+      events.push("pause");
+      return origPause(...a);
+    };
+    childStdout.resume = (...a) => {
+      events.push("resume");
+      return origResume(...a);
+    };
+    childStdout.removeListener = (ev, ...a) => {
+      if (ev === "data") {
+        events.push("removeListener");
+      }
+      return origRemove(ev, ...a);
+    };
+    childStdout.on = (ev, ...a) => {
+      if (ev === "data") {
+        events.push("on");
+      }
+      return origOn(ev, ...a);
+    };
+
+    const fakeChild = Object.assign(new PassThrough(), {
+      exitCode: null,
+      signalCode: null,
+      stdin: new PassThrough(),
+      stdout: childStdout,
+      kill() {
+        this.exitCode = 0;
+        this.emit("exit", 0, null);
+      },
+    });
+    fakeChild.stdin.on("end", () => {
+      fakeChild.exitCode = 0;
+      fakeChild.emit("exit", 0, null);
+    });
+
+    const stdout1 = new PassThrough();
+    const stderr1 = new PassThrough();
+    const lineBus1 = {
+      subscribe() {
+        return () => {};
+      },
+    };
+
+    const session1Promise = runHmrSession({
+      args: ["serve"],
+      hmrModulePath: tmpHmrPath,
+      lineBus: lineBus1,
+      stdout: stdout1,
+      stderr: stderr1,
+      pollIntervalMs: 25,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+      state: {
+        activeChild: fakeChild,
+        activeBinaryPath: "mock-bin",
+        loadedHmrStamp: initialStamp,
+      },
+    });
+
+    await fsp.writeFile(
+      tmpHmrPath,
+      "export async function runHmrSession() { return { action: 'exit', code: 0 }; }\n",
+    );
+    bumpMtime(tmpHmrPath, 3);
+
+    const reloadResult = await session1Promise;
+    assert.equal(reloadResult.action, "reload_hmr");
+
+    const pauseIdx = events.indexOf("pause");
+    const removeIdx = events.indexOf("removeListener");
+    assert.ok(pauseIdx !== -1 && removeIdx !== -1, `Expected pause and removeListener, got ${JSON.stringify(events)}`);
+    assert.ok(pauseIdx < removeIdx, `pause must happen before removeListener: ${JSON.stringify(events)}`);
+
+    // Write response chunk while stdout is detached between HMR sessions.
+    const detachedPayload = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 77,
+      result: { ok: "buffered-during-detach" },
+    });
+    childStdout.write(`${detachedPayload}\n`);
+
+    const h2 = createNdjsonHarness();
+    let endBus2 = null;
+    const lineBus2 = {
+      subscribe(sub) {
+        endBus2 = sub.onEnd;
+        return () => {};
+      },
+    };
+
+    const session2Promise = runHmrSession({
+      args: ["serve"],
+      hmrModulePath: null,
+      lineBus: lineBus2,
+      stdout: h2.stdout,
+      stderr: h2.stderr,
+      pollIntervalMs: 0,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+      state: reloadResult.state,
+    });
+
+    const delivered = await h2.waitForMessage((m) => m.id === 77);
+    assert.deepEqual(delivered.result, { ok: "buffered-during-detach" });
+
+    const onIdx = events.lastIndexOf("on");
+    const resumeIdx = events.lastIndexOf("resume");
+    assert.ok(onIdx !== -1 && resumeIdx > onIdx, `resume must happen after on('data'): ${JSON.stringify(events)}`);
+
+    endBus2();
+    assert.deepEqual(await session2Promise, { action: "exit", code: 0 });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR drain timeout emits -32000 JSON-RPC errors and clears inFlightIds", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-drain-timeout-"));
+  let h = null;
+  let loaderPromise = null;
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    const hangMarkerPath = path.join(tmpDir, "hang.pid");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "initial" }));
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", inventoryPath: invPath, hangMarkerPath }),
+    );
+
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 30,
+      drainTimeoutMs: 100,
+      handshakeTimeoutMs: 3000,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Send a hanging request so drain times out during swap.
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "hang" } });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(hangMarkerPath) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(hangMarkerPath), "Worker did not receive hang request");
+
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "swapped-1" }));
+    bumpMtime(invPath, 3);
+
+    const timeoutErr = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(timeoutErr.error?.code, -32000);
+    assert.match(timeoutErr.error?.message ?? "", /drain timed out/i);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
+
+    // Confirm new worker works and a subsequent swap does not re-emit -32000 for id=2.
+    h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+    const r3 = await h.waitForMessage((m) => m.id === 3);
+    assert.equal(r3.result.invTag, "swapped-1");
+
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "swapped-2" }));
+    bumpMtime(invPath, 6);
+    await h.waitForStderr(
+      (s) => (s.match(/hot-swapped MCP worker \(inventory\)/g) || []).length >= 2,
+    );
+    h.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "echo" } });
+    await h.waitForMessage((m) => m.id === 4 && m.result?.invTag === "swapped-2");
+    assert.equal(h.messages.filter((m) => m.id === 2).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    if (h) {
+      h.stdin.end();
+    }
+    if (loaderPromise) {
+      await loaderPromise.catch(() => {});
+    }
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("initialize arriving while draining is cached without duplicating into pendingQueue", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-init-drain-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", inventoryPath: invPath, slowMs: 250 }),
+    );
+
+    const spawnedStdinLogs = [];
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) => {
+        const child = spawn(process.execPath, [bin], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const frames = [];
+        spawnedStdinLogs.push(frames);
+        const origWrite = child.stdin.write.bind(child.stdin);
+        child.stdin.write = (chunk, ...rest) => {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+          for (const line of text.split(/\r?\n/)) {
+            if (line.trim()) {
+              frames.push(JSON.parse(line));
+            }
+          }
+          return origWrite(chunk, ...rest);
+        };
+        return child;
+      },
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 20,
+      drainTimeoutMs: 2000,
+      handshakeTimeoutMs: 3000,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Trigger slow request and hot-swap so draining === true for ~250ms.
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow" } });
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+
+    // Wait past pollIntervalMs so performHotSwap enters draining === true while slow id=2 is in-flight.
+    await new Promise((resolve) => setTimeout(resolve, 70));
+
+    // Send an initialize frame and a normal call while draining === true.
+    h.send({ jsonrpc: "2.0", id: 99, method: "initialize", params: { reinit: true } });
+    h.send({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "echo" } });
+
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    const r100 = await h.waitForMessage((m) => m.id === 100);
+    assert.equal(r2.result.invTag, "v1");
+    assert.equal(r100.result.invTag, "v2");
+
+    assert.equal(
+      h.messages.filter((m) => m.id === 99).length,
+      0,
+      "initialize arriving during drain must not be flushed to pendingQueue and leak a duplicate response",
+    );
+
+    assert.equal(spawnedStdinLogs.length, 2);
+    const v2Inits = spawnedStdinLogs[1].filter((m) => m.method === "initialize");
+    assert.equal(v2Inits.length, 1, "Candidate worker must receive initialize exactly once");
+    assert.equal(v2Inits[0].id, 99, "cachedInitializeFrame should reflect latest initialize");
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

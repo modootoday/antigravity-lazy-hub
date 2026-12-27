@@ -1,5 +1,6 @@
 use crate::integrity::{
     atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
+    verify_no_symlink_ancestors,
 };
 use crate::protection::extract_source_plugin;
 use agy_lazy_contracts::{
@@ -25,7 +26,6 @@ const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 /// Validated, pre-read plan for vaulting a single direct `skills/<dir_name>/` directory.
 pub(crate) struct PreparedVaultSkill {
-    pub(crate) dir_name: String,
     pub(crate) source_dir: PathBuf,
     pub(crate) files: Vec<PreparedVaultFile>,
     pub(crate) skill_entry: VaultedSkillEntry,
@@ -377,7 +377,7 @@ pub(crate) fn prepare_vault_plans(
             }
 
             let relative_path = format!("skills/{dir_name}/{rel_file}");
-            let vault_rel_path = format!("vault/skills/{dir_name}/{rel_file}");
+            let vault_rel_path = format!("vault/blobs/{sha}");
             let vault_path = resolve_contained_path(snapshot_dir, &vault_rel_path)?;
 
             aggregate_buf.push_str(rel_file);
@@ -407,13 +407,12 @@ pub(crate) fn prepare_vault_plans(
             name,
             description: parsed_desc,
             source_rel_path: format!("skills/{dir_name}"),
-            vault_rel_path: format!("vault/skills/{dir_name}"),
+            vault_rel_path: "vault/blobs".to_string(),
             file_count: snapshot_entries.len() as u64,
             sha256: aggregate_sha,
         };
 
         plans.push(PreparedVaultSkill {
-            dir_name,
             source_dir,
             files,
             skill_entry,
@@ -424,14 +423,23 @@ pub(crate) fn prepare_vault_plans(
     Ok((plans, warnings))
 }
 
-/// Checks whether a plugin-skill vault target corresponds to any `PinTier::Pinned` skill.
-fn is_plugin_skill_pinned(target: &PluginSkillVaultTarget, pinned_items: &[CatalogItem]) -> bool {
+/// Checks whether a plugin-skill vault target corresponds to any `PinTier::Pinned` skill,
+/// matching either directory name or parsed YAML frontmatter `name`.
+fn is_plugin_skill_pinned(
+    target: &PluginSkillVaultTarget,
+    pinned_items: &[CatalogItem],
+    frontmatter_name: Option<&str>,
+) -> bool {
     let suffix = format!(":plugin:{}", target.plugin_name);
+    let fm_id = frontmatter_name.map(|n| format!("skill:{}:{n}", target.plugin_name));
     match target.skill_dir.as_deref() {
         None => pinned_items.iter().any(|item| {
             item.tier == PinTier::Pinned
                 && item.kind == CatalogItemKind::Skill
-                && item.source.ends_with(&suffix)
+                && (item.source.ends_with(&suffix)
+                    || fm_id.as_deref() == Some(item.id.as_str())
+                    || frontmatter_name
+                        .is_some_and(|n| item.name == n && item.source.ends_with(&suffix)))
         }),
         Some(skill_dir) => {
             let expected_id = format!("skill:{}:{skill_dir}", target.plugin_name);
@@ -439,15 +447,24 @@ fn is_plugin_skill_pinned(target: &PluginSkillVaultTarget, pinned_items: &[Catal
                 item.tier == PinTier::Pinned
                     && item.kind == CatalogItemKind::Skill
                     && (item.id == expected_id
-                        || (item.source.ends_with(&suffix) && item.name == skill_dir))
+                        || fm_id.as_deref() == Some(item.id.as_str())
+                        || (item.source.ends_with(&suffix)
+                            && (item.name == skill_dir
+                                || frontmatter_name.is_some_and(|n| item.name == n))))
             })
         }
     }
 }
 
+fn read_skill_frontmatter_name(skill_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(skill_dir.join("SKILL.md")).ok()?;
+    extract_frontmatter_summary(&text).0
+}
+
 /// Read-only preview check for `dry_run_sync`: validates every `PluginSkillVaultTarget`,
-/// skips `"agy-lazy"`, already-disabled plugins, symlinks, and pinned skills, and returns
-/// sorted `"<plugin>/<skill_dir>"` (or `"<plugin>/*"`) labels plus warnings.
+/// skips `"agy-lazy"`, already-disabled plugins, symlinks/junctions (including parents),
+/// and pinned skills, and returns sorted `"<plugin>/<skill_dir>"` (or `"<plugin>/*"`) labels
+/// plus warnings.
 pub(crate) fn preview_plugin_skill_targets(
     config_root: &Path,
     targets: &[PluginSkillVaultTarget],
@@ -467,14 +484,37 @@ pub(crate) fn preview_plugin_skill_targets(
         if !seen.insert(target) {
             continue;
         }
-        if target.plugin_name == "agy-lazy" {
+        if target.plugin_name.eq_ignore_ascii_case("agy-lazy") {
             warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
             continue;
         }
         if disabled.contains(target.plugin_name.as_str()) {
             continue;
         }
-        if is_plugin_skill_pinned(target, pinned_items) {
+        let plugin_dir =
+            resolve_contained_path(config_root, &format!("plugins/{}", target.plugin_name))?;
+        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+            warnings.push(format!(
+                "skipped junction/symlink plugin '{}' skills to protect external repo",
+                target.plugin_name
+            ));
+            continue;
+        }
+        let skills_root = resolve_contained_path(
+            config_root,
+            &format!("plugins/{}/skills", target.plugin_name),
+        )?;
+        let Ok(skills_meta) = fs::symlink_metadata(&skills_root) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&skills_meta) || !skills_meta.file_type().is_dir() {
+            warnings.push(format!(
+                "skipped junction/symlink 'plugins/{}/skills' to protect external repo",
+                target.plugin_name
+            ));
             continue;
         }
         let rel = match target.skill_dir.as_deref() {
@@ -495,7 +535,14 @@ pub(crate) fn preview_plugin_skill_targets(
         if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
             continue;
         }
-        if !source_dir.join("SKILL.md").is_file() {
+        let skill_md_path = source_dir.join("SKILL.md");
+        if fs::symlink_metadata(&skill_md_path).map_or(true, |m| {
+            is_reparse_or_symlink(&m) || !m.file_type().is_file()
+        }) {
+            continue;
+        }
+        let fm_name = read_skill_frontmatter_name(&source_dir);
+        if is_plugin_skill_pinned(target, pinned_items, fm_name.as_deref()) {
             continue;
         }
         let label = match target.skill_dir.as_deref() {
@@ -533,14 +580,11 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
         if !seen.insert(target) {
             continue;
         }
-        if target.plugin_name == "agy-lazy" {
+        if target.plugin_name.eq_ignore_ascii_case("agy-lazy") {
             warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
             continue;
         }
         if disabled.contains(target.plugin_name.as_str()) {
-            continue;
-        }
-        if is_plugin_skill_pinned(target, pinned_items) {
             continue;
         }
 
@@ -601,10 +645,17 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
             ));
             continue;
         }
-        if !source_dir.join("SKILL.md").is_file() {
+        let skill_md_path = source_dir.join("SKILL.md");
+        if fs::symlink_metadata(&skill_md_path).map_or(true, |m| {
+            is_reparse_or_symlink(&m) || !m.file_type().is_file()
+        }) {
             warnings.push(format!(
-                "plugin skill directory '{source_rel_path}' is missing SKILL.md; skipping"
+                "plugin skill directory '{source_rel_path}' is missing regular SKILL.md; skipping"
             ));
+            continue;
+        }
+        let fm_name = read_skill_frontmatter_name(&source_dir);
+        if is_plugin_skill_pinned(target, pinned_items, fm_name.as_deref()) {
             continue;
         }
 
@@ -612,7 +663,7 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
         collect_regular_files_no_symlinks(&source_dir, &source_dir, &mut rel_files)?;
         rel_files.sort();
 
-        let vault_base_rel = format!("vault/{source_rel_path}");
+        let vault_base_rel = "vault/blobs".to_string();
         let mut files = Vec::with_capacity(rel_files.len());
         let mut snapshot_entries = Vec::with_capacity(rel_files.len());
         let mut aggregate_buf = String::new();
@@ -632,7 +683,7 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
             }
 
             let relative_path = format!("{source_rel_path}/{rel_file}");
-            let vault_rel_path = format!("{vault_base_rel}/{rel_file}");
+            let vault_rel_path = format!("vault/blobs/{sha}");
             let vault_path = resolve_contained_path(snapshot_dir, &vault_rel_path)?;
 
             aggregate_buf.push_str(rel_file);
@@ -668,7 +719,6 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
         };
 
         plans.push(PreparedVaultSkill {
-            dir_name,
             source_dir,
             files,
             skill_entry,
@@ -710,48 +760,66 @@ pub(crate) fn write_and_verify_vault(plans: &[PreparedVaultSkill]) -> Result<(),
     Ok(())
 }
 
-/// Phase 3 of vaulting: removes original `skills/<dir_name>/` directories ONLY after all
-/// vaulted copies and manifests have been verified and committed. Re-checks symlink/reparse
-/// status immediately before calling `remove_dir_all` (TOCTOU guard).
-pub(crate) fn remove_vaulted_originals(plans: &[PreparedVaultSkill]) -> Result<(), AgyLazyError> {
+/// Phase 3 of vaulting: removes original skill directories ONLY after all vaulted copies
+/// and manifests have been verified and committed. Re-checks symlink/reparse status on
+/// ancestors and leaf immediately before removing (TOCTOU guard), and performs best-effort
+/// rollback of previously removed directories if a later removal fails.
+pub(crate) fn remove_vaulted_originals(
+    config_root: &Path,
+    plans: &[PreparedVaultSkill],
+) -> Result<(), AgyLazyError> {
+    let mut removed: Vec<&PreparedVaultSkill> = Vec::new();
     for plan in plans {
+        let src_rel = &plan.skill_entry.source_rel_path;
+        if let Err(err) = verify_no_symlink_ancestors(config_root, src_rel) {
+            rollback_removed_originals(config_root, &removed);
+            return Err(err);
+        }
         let meta = match fs::symlink_metadata(&plan.source_dir) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
+                rollback_removed_originals(config_root, &removed);
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterIoError,
-                    format!(
-                        "failed to re-stat vaulted skill directory 'skills/{}': {err}",
-                        plan.dir_name
-                    ),
+                    format!("failed to re-stat vaulted skill directory '{src_rel}': {err}"),
                 ));
             }
         };
         if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+            rollback_removed_originals(config_root, &removed);
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
-                    "refusing to remove 'skills/{}': path changed to symlink, reparse point, or non-directory",
-                    plan.dir_name
+                    "refusing to remove '{src_rel}': path changed to symlink, reparse point, or non-directory"
                 ),
             ));
         }
-        fs::remove_dir_all(&plan.source_dir).map_err(|err| {
-            AgyLazyError::new(
+        if let Err(err) = fs::remove_dir_all(&plan.source_dir) {
+            rollback_removed_originals(config_root, &removed);
+            return Err(AgyLazyError::new(
                 ErrorCode::AdapterIoError,
-                format!(
-                    "failed to remove vaulted skill directory 'skills/{}': {err}",
-                    plan.dir_name
-                ),
-            )
-        })?;
+                format!("failed to remove vaulted skill directory '{src_rel}': {err}"),
+            ));
+        }
+        removed.push(plan);
     }
     Ok(())
 }
 
+fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill]) {
+    for plan in removed {
+        for (entry, file) in plan.snapshot_entries.iter().zip(plan.files.iter()) {
+            if let Ok(target_path) = resolve_contained_path(config_root, &entry.relative_path) {
+                let _ = atomic_write_bytes(&target_path, &file.bytes);
+            }
+        }
+    }
+}
+
 /// Phase 1 of restore (fail-closed): verifies EVERY vaulted file exists in `snapshot_dir`,
-/// is not a symlink, and matches its recorded SHA-256 digest before touching disk.
+/// is not a symlink (nor under a symlink ancestor), and matches its recorded SHA-256 digest
+/// before touching disk.
 pub(crate) fn verify_vault_for_restore(
     config_root: &Path,
     snapshot_dir: &Path,
@@ -760,6 +828,8 @@ pub(crate) fn verify_vault_for_restore(
 ) -> Result<Vec<(PathBuf, Vec<u8>, String)>, AgyLazyError> {
     let mut plan = Vec::with_capacity(vault_entries.len());
     for entry in vault_entries {
+        verify_no_symlink_ancestors(config_root, &entry.relative_path)?;
+        verify_no_symlink_ancestors(snapshot_dir, &entry.vault_rel_path)?;
         let target_path = resolve_contained_path(config_root, &entry.relative_path)?;
         let vault_path = resolve_contained_path(snapshot_dir, &entry.vault_rel_path)?;
 
@@ -987,6 +1057,10 @@ fn unquote_scalar(raw: &str) -> String {
         .and_then(|s| s.strip_suffix('\''))
     {
         return inner.replace("''", "'");
+    }
+    // Strip unquoted YAML inline comments (` # ...`).
+    if let Some(idx) = trimmed.find(" #") {
+        return trimmed[..idx].trim_end().to_string();
     }
     trimmed.to_string()
 }

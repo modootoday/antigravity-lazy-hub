@@ -421,6 +421,24 @@ fn scan_skills_parent(
     filter: &ManifestFilter,
 ) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
     let mut skills = Vec::new();
+    // Support flat-root plugin skills directory (e.g. `plugins/android-cli-plugin/skills/SKILL.md`)
+    // in addition to nested child skill directories.
+    if parent_dir.join("SKILL.md").is_file() {
+        match load_skill_from_dir(parent_dir, source, plugin_name) {
+            Ok(skill) => {
+                if filter.allows(&skill.name, Some(&skill.id)) {
+                    skills.push(skill);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "agy-lazy: warning: skipping malformed skill '{}': {}",
+                    parent_dir.display(),
+                    err.message
+                );
+            }
+        }
+    }
     for subdir in sorted_subdirectories(parent_dir)? {
         if !subdir.join("SKILL.md").is_file() {
             continue;

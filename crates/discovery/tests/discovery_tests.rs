@@ -1638,3 +1638,51 @@ fn discover_plugin_skill_vault_targets_handles_nested_and_flat_root_and_exclusio
     let rules = measure_plugin_rules_bytes(&global, &candidates);
     assert_eq!(rules, vec![("cloudflare".to_string(), 1, 11)]);
 }
+
+#[tokio::test]
+async fn flat_root_plugin_skill_discovered_before_vaulting() {
+    let dir = TempDir::new().unwrap();
+    let global = dir.path().join("global");
+    fs::create_dir_all(global.join("plugins/android-cli/skills/sub-skill")).unwrap();
+    fs::write(
+        global.join("plugins/android-cli/plugin.json"),
+        br#"{"name":"android-cli"}"#,
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/android-cli/skills/SKILL.md"),
+        b"---\nname: android-cli\ndescription: Root skill\n---\nRoot body\n",
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/android-cli/skills/sub-skill/SKILL.md"),
+        b"---\nname: sub-skill\ndescription: Child skill\n---\nChild body\n",
+    )
+    .unwrap();
+
+    let caps = scan_plugin_capabilities(&global, &BTreeMap::new()).expect("scan caps ok");
+    assert_eq!(caps.len(), 1);
+    assert_eq!(caps[0].skill_count, 2);
+
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: agy_lazy_contracts::DiscoveryConfig {
+            include_global: true,
+            ..Default::default()
+        },
+        workspace_start_dir: None,
+        global_config_dir: Some(global),
+        cache_dir: None,
+        global_cache_dir: None,
+        ..Default::default()
+    });
+    let bundle = discovery.discover().await.expect("discover ok");
+    let names: Vec<&str> = bundle.skills.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        names.contains(&"android-cli"),
+        "missing flat-root skill: {names:?}"
+    );
+    assert!(
+        names.contains(&"sub-skill"),
+        "missing child skill: {names:?}"
+    );
+}

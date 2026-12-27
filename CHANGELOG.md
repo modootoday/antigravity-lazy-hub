@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] - 2026-12-27
+
+Ninth prerelease candidate resolving Critical/High/Medium findings from a full multi-crate and live-runtime adversarial audit across snapshot/vault safety, prompt/KV-cache audit accuracy, router/OAuth/Lua sandboxing, `doctor` integrity verification, HMR zero-drop lifecycle handling, installers, and release preflight.
+
+### Fixed
+- **Snapshot v2, Content-Addressed Vault & Discovery Safety (Track A):**
+  - Stored newly vaulted files under immutable content-addressed `vault/blobs/<sha256>` (preserving older checkpoint integrity on re-sync while retaining legacy `vault/<rel_path>` read compatibility).
+  - Merged active `snapshot.json` vault entries/links when restoring an older history snapshot so files vaulted in later checkpoints are never permanently deleted.
+  - Replaced lowercase-only map keys with platform-aware `path_map_key()`, keyed `vaulted_skills` by `source_rel_path`, rejected `vault_links`/`vault_entries` prefix collisions, added `verify_no_symlink_ancestors()` checks across sync/restore, validated manifests/inventory before writing backups/vault, and added best-effort rollback + accurate `source_rel_path` error reporting in `remove_vaulted_originals`.
+  - Fixed `validate_snapshot_id` 18-byte OOB panic (`crates/contracts`), case-insensitive `"agy-lazy"` self-plugin guards, frontmatter `name` matching (with inline `# comment` stripping) in `is_plugin_skill_pinned`, junction/symlink warnings in `preview_plugin_skill_targets`, and pre-vault flat-root `skills/SKILL.md` discovery in `scanner.rs`/`capabilities.rs`.
+- **Audit Accuracy, Hydration, Router, Lua Sandbox & Doctor (Track B):**
+  - Hydrated `inventory.vaulted_links` from verified target paths alongside content-addressed `vault/blobs/<sha256>` (via `snapshot.json`) and preserved `vaulted_links`/`disabled_plugins` in `merge_inventories`.
+  - Counted active plugin `mcp_config.json` servers in `agy-lazy audit`'s `after_per_turn.mcp_schema_tokens`, included `vaulted_links` in vaulted IDs, merged `inv.skills` with live `app.skills`, respected `is_plugin_manifest_disabled`, and warned on unindexed servers and skipped junction plugins.
+  - Redacted credentials (`Bearer`/`Basic`, URL userinfo, API keys/tokens, `sk-`/`ghp_`/`gho_`/`AIza`/`xoxb-`) and added `sync_all()`, temp cleanup, and clock-rollback guards in `.server-health.json` (`ServerHealthStore`).
+  - Made `sync --index` probe all active non-self servers consistently with standalone `agy-lazy index` and respect `--config-root` overrides.
+  - Fixed `parse_www_authenticate` UTF-8 slicing panic, evicted `StdioSession` on both `RouterTimeout` and `RouterTransportError`, added unified `Instant` deadline + incremental SSE chunk reading + HTTP 404 session clearing + error-body truncation + `pending_spawns` concurrency guard in `transport.rs`, and fixed `PinTier::Excluded` pagination counts in `dispatcher.rs`.
+  - Added `rawset` to `FORBIDDEN_GLOBALS`, guarded C-side Lua `string.{find,match,gmatch,gsub}` against ReDoS (allowing anchored `^%s*(.-)%s*$`), wrapped pipeline `spawn_blocking` in outer `tokio::time::timeout`, and validated finite non-negative `retrieval.bm25f_weights`.
+  - Added `--scope` and read-only SHA-256 `snapshot_integrity` verification (plus `custom_meta_limit` enforcement) to `agy-lazy doctor`.
+- **HMR Loader, Installers & Release Hygiene (Track C):**
+  - Paused child `stdout` before `removeListener("data")` (and resumed after `on("data")`) during HMR reload, emitted `-32000` JSON-RPC errors and cleared `inFlightIds` on drain timeout or exit, prevented duplicate `initialize` replay during drain, avoided freezing fingerprints on rollback, added 16 MiB NDJSON line cap, checked pre-exited child state, escalated `stopChildGracefully` to `SIGKILL`/`taskkill /T /F`, cleaned up `activeChild` on loader throws, and added `AbortSignal.timeout(30_000)` + post-redirect `https:` validation + safe `Promise.allSettled` cleanup to `fetch` downloads.
+  - Upgraded `wrappers/shell/install.ps1` (TLS 1.2 guard, rollback-covered staging, atomic temp+move plugin updates, normalized `PATH` check), `wrappers/shell/install.sh` (non-zero signal exit, `tmp_plugin` trap cleanup, strict 2-column 64-hex `SHA256SUMS` check, `+x` preserved on `scripts/*.mjs`, `curl --proto '=https'` timeouts), `.github/workflows/release.yml` (preflight version check extended to `install.ps1`/`install.sh`), and added `.gitattributes` (`*.sh text eol=lf`).
+
+### Changed
+- **Version SSOT:** bumped `Cargo.toml`, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `README.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.9`.
+
 ## [0.1.0-rc.8] - 2026-12-27
 
 Eighth prerelease candidate implementing [[adr:agy-lazy/20261227062117]]: surgical sub-plugin skill vaulting (preserving enabled plugins' auth, hooks, rules, agents, and OAuth MCP), real per-turn Antigravity prompt & KV-Cache cost auditing (`agy-lazy audit`), and persistent downstream MCP indexing circuit breaking ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
