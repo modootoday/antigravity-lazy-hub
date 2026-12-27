@@ -1,6 +1,6 @@
 use agy_lazy_contracts::{
-    PluginCapabilitySummary, ProjectionPlan, ProtectedPluginRecord, ProtectionReason,
-    WhitelistedServerRecord,
+    OfficialMarketplacePolicy, PluginCapabilitySummary, ProjectionPlan, ProtectedPluginRecord,
+    ProtectionReason, WhitelistedServerRecord,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,13 +61,21 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                 reasons.insert(ProtectionReason::HasThemes);
             }
         }
-        if plan.protection.whitelist_official_marketplace {
-            if is_official_marketplace(cap.marketplace.as_deref()) {
-                reasons.insert(ProtectionReason::OfficialMarketplace);
+        match plan.protection.official_marketplace_policy {
+            OfficialMarketplacePolicy::All => {
+                if is_official_marketplace(cap.marketplace.as_deref()) {
+                    reasons.insert(ProtectionReason::OfficialMarketplace);
+                }
+                if !cap.oauth_managed_servers.is_empty() {
+                    reasons.insert(ProtectionReason::OAuthManagedMcp);
+                }
             }
-            if !cap.oauth_managed_servers.is_empty() {
-                reasons.insert(ProtectionReason::OAuthManagedMcp);
+            OfficialMarketplacePolicy::CapabilitiesOnly => {
+                if !cap.oauth_managed_servers.is_empty() {
+                    reasons.insert(ProtectionReason::OAuthManagedMcp);
+                }
             }
+            OfficialMarketplacePolicy::None => {}
         }
         if !reasons.is_empty() {
             plugin_reasons
@@ -114,19 +122,33 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
             if let Some(plugin_r) = plugin_reasons.get(plugin_name) {
                 reasons.extend(plugin_r.iter().copied());
             }
-            if plan.protection.whitelist_official_marketplace {
-                if let Some(cap) = cap_by_name.get(plugin_name) {
-                    if is_official_marketplace(cap.marketplace.as_deref()) {
-                        reasons.insert(ProtectionReason::OfficialMarketplace);
-                    }
-                    if cap
-                        .oauth_managed_servers
-                        .iter()
-                        .any(|oauth_name| oauth_name == &server.name)
-                    {
-                        reasons.insert(ProtectionReason::OAuthManagedMcp);
+            match plan.protection.official_marketplace_policy {
+                OfficialMarketplacePolicy::All => {
+                    if let Some(cap) = cap_by_name.get(plugin_name) {
+                        if is_official_marketplace(cap.marketplace.as_deref()) {
+                            reasons.insert(ProtectionReason::OfficialMarketplace);
+                        }
+                        if cap
+                            .oauth_managed_servers
+                            .iter()
+                            .any(|oauth_name| oauth_name == &server.name)
+                        {
+                            reasons.insert(ProtectionReason::OAuthManagedMcp);
+                        }
                     }
                 }
+                OfficialMarketplacePolicy::CapabilitiesOnly => {
+                    if let Some(cap) = cap_by_name.get(plugin_name) {
+                        if cap
+                            .oauth_managed_servers
+                            .iter()
+                            .any(|oauth_name| oauth_name == &server.name)
+                        {
+                            reasons.insert(ProtectionReason::OAuthManagedMcp);
+                        }
+                    }
+                }
+                OfficialMarketplacePolicy::None => {}
             }
         }
 
@@ -147,7 +169,7 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
 
     // Ensure OAuth/managed servers declared in plugin capabilities are whitelisted even if absent
     // from `inventory.servers`.
-    if plan.protection.whitelist_official_marketplace {
+    if plan.protection.official_marketplace_policy != OfficialMarketplacePolicy::None {
         for cap in &plan.plugin_capabilities {
             for oauth_name in &cap.oauth_managed_servers {
                 let trimmed = oauth_name.trim();

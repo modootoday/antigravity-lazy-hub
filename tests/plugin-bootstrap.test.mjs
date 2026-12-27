@@ -56,7 +56,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.1.0-rc.4");
+  assert.equal(plugin.version, "0.1.0-rc.5");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -241,16 +241,16 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
     [
       "# generated checksums",
       "",
-      `${a}  agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz`,
-      `${b} *agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip`,
+      `${a}  agy-lazy-v0.1.0-rc.5-x86_64-unknown-linux-musl.tar.gz`,
+      `${b} *agy-lazy-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip`,
     ].join("\n"),
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz"),
+    parsed.get("agy-lazy-v0.1.0-rc.5-x86_64-unknown-linux-musl.tar.gz"),
     a,
   );
   assert.equal(
-    parsed.get("agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip"),
+    parsed.get("agy-lazy-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip"),
     "b".repeat(64),
   );
   assert.throws(
@@ -265,7 +265,7 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-sum-"));
   try {
     const archiveName =
-      "agy-lazy-v0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz";
+      "agy-lazy-v0.1.0-rc.5-x86_64-unknown-linux-musl.tar.gz";
     const archivePath = path.join(tmpDir, archiveName);
     const payload = Buffer.from("agy-lazy-plugin-archive-payload");
     await fsp.writeFile(archivePath, payload);
@@ -328,15 +328,15 @@ test("resolveTarget maps all 6 release targets and rejects unsupported platforms
 
 test("buildReleaseAsset and getCacheDir match release workflow naming", () => {
   const win = resolveTarget({ platform: "win32", arch: "x64" });
-  const asset = buildReleaseAsset("0.1.0-rc.4", win);
-  assert.equal(asset.tag, "v0.1.0-rc.4");
+  const asset = buildReleaseAsset("0.1.0-rc.5", win);
+  assert.equal(asset.tag, "v0.1.0-rc.5");
   assert.equal(
     asset.archiveUrl,
-    `${RELEASE_BASE_URL}/v0.1.0-rc.4/agy-lazy-v0.1.0-rc.4-x86_64-pc-windows-msvc.zip`,
+    `${RELEASE_BASE_URL}/v0.1.0-rc.5/agy-lazy-v0.1.0-rc.5-x86_64-pc-windows-msvc.zip`,
   );
-  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.4/SHA256SUMS`);
+  assert.equal(asset.checksumsUrl, `${RELEASE_BASE_URL}/v0.1.0-rc.5/SHA256SUMS`);
   assert.throws(
-    () => buildReleaseAsset("v0.1.0-rc.4", win),
+    () => buildReleaseAsset("v0.1.0-rc.5", win),
     /Invalid agy-lazy version/,
   );
 
@@ -428,26 +428,26 @@ test("binaryMatchesVersion validates exact stdout match, mismatch, and missing b
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-ver-"));
   try {
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
-        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.4\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.5", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.5\n" }),
       }),
       true,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.5", {
         spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.3\n" }),
       }),
       false,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
-        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.4-extra\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.5", {
+        spawnSyncFn: () => ({ status: 0, stdout: "agy-lazy 0.1.0-rc.5-extra\n" }),
       }),
       false,
     );
     assert.equal(
-      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.4", {
-        spawnSyncFn: () => ({ status: 1, stdout: "agy-lazy 0.1.0-rc.4\n" }),
+      binaryMatchesVersion("/fake/agy-lazy", "0.1.0-rc.5", {
+        spawnSyncFn: () => ({ status: 1, stdout: "agy-lazy 0.1.0-rc.5\n" }),
       }),
       false,
     );
@@ -455,17 +455,17 @@ test("binaryMatchesVersion validates exact stdout match, mismatch, and missing b
     if (process.platform !== "win32") {
       const okScript = path.join(tmpDir, "agy-lazy-ok.sh");
       const wrongScript = path.join(tmpDir, "agy-lazy-wrong.sh");
-      await fsp.writeFile(okScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.4'\n");
+      await fsp.writeFile(okScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.5'\n");
       await fsp.writeFile(wrongScript, "#!/bin/sh\necho 'agy-lazy 0.1.0-rc.3'\n");
       await fsp.chmod(okScript, 0o755);
       await fsp.chmod(wrongScript, 0o755);
-      assert.equal(binaryMatchesVersion(okScript, "0.1.0-rc.4"), true);
-      assert.equal(binaryMatchesVersion(wrongScript, "0.1.0-rc.4"), false);
+      assert.equal(binaryMatchesVersion(okScript, "0.1.0-rc.5"), true);
+      assert.equal(binaryMatchesVersion(wrongScript, "0.1.0-rc.5"), false);
     }
 
-    assert.equal(binaryMatchesVersion(process.execPath, "0.1.0-rc.4"), false);
+    assert.equal(binaryMatchesVersion(process.execPath, "0.1.0-rc.5"), false);
     assert.equal(
-      binaryMatchesVersion(path.join(tmpDir, "missing-binary"), "0.1.0-rc.4"),
+      binaryMatchesVersion(path.join(tmpDir, "missing-binary"), "0.1.0-rc.5"),
       false,
     );
   } finally {
@@ -591,7 +591,7 @@ test(
         "Set-StrictMode -Version Latest",
         `$InstallDir = '${installDir.replaceAll("'", "''")}'`,
         `$binSrc = '${binSrc.replaceAll("'", "''")}'`,
-        '$Version = "0.1.0-rc.4"',
+        '$Version = "0.1.0-rc.5"',
         swapBlock,
       ].join("\r\n");
 
@@ -611,7 +611,7 @@ test(
       assert.equal(fs.existsSync(staleNew), false);
       assert.equal(await fsp.readFile(binDest, "utf8"), "new-binary-payload-rc4");
       assert.match(run.stdout, /previous binary is held by a running process/);
-      assert.match(run.stdout, /Installed agy-lazy 0\.1\.0-rc\.4/);
+      assert.match(run.stdout, /Installed agy-lazy 0\.1\.0-rc\.5/);
 
       const remainingOld = fs
         .readdirSync(installDir)
@@ -1157,7 +1157,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     const invPath = path.join(tmpDir, "inventory.json");
     const fakeHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
     await fsp.mkdir(pathDir, { recursive: true });
-    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.4" }));
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.5" }));
     await fsp.writeFile(binPath, "bin-v1");
     await fsp.writeFile(fakeHmrPath, "export async function runHmrSession() {}");
 
@@ -1172,7 +1172,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     });
 
     // Version change
-    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.5" }));
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.1.0-rc.6" }));
     const fpVersion = await collectWatchFingerprint({
       binaryPath: binPath,
       hmrModulePath: fakeHmrPath,
@@ -1192,9 +1192,9 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       inventoryPaths: [invPath],
       env,
       platform: process.platform,
-      previousVersion: "0.1.0-rc.5",
+      previousVersion: "0.1.0-rc.6",
     });
-    assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.0-rc.5");
+    assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.0-rc.6");
 
     // Binary stat change
     await fsp.writeFile(binPath, "bin-v2-longer");

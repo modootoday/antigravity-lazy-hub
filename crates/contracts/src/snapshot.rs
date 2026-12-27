@@ -39,6 +39,7 @@ pub enum ProtectionReason {
     OfficialMarketplace,
     #[serde(rename = "oauth_managed_mcp")]
     OAuthManagedMcp,
+    AuthProvider,
     ExplicitPluginAllowlist,
     ExplicitServerAllowlist,
 }
@@ -62,6 +63,10 @@ pub struct PluginCapabilitySummary {
     pub has_themes: bool,
     #[serde(default)]
     pub oauth_managed_servers: Vec<String>,
+    #[serde(default)]
+    pub has_auth_providers: bool,
+    #[serde(default)]
+    pub auth_providers: Vec<String>,
     #[serde(default)]
     pub skill_count: usize,
     #[serde(default)]
@@ -100,6 +105,55 @@ pub struct VaultedSkillEntry {
     pub sha256: String,
 }
 
+/// Type of reparse-point link recorded inside `snapshot.json` and `inventory.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultLinkKind {
+    Junction,
+    Symlink,
+}
+
+impl VaultLinkKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Junction => "junction",
+            Self::Symlink => "symlink",
+        }
+    }
+}
+
+/// Manifest entry for a vaulted direct `skills/` junction or symlink.
+///
+/// Dangling targets are intentionally allowed when path validation passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultLinkEntry {
+    pub link_type: VaultLinkKind,
+    pub relative_path: String,
+    pub target_path: String,
+}
+
+impl VaultLinkEntry {
+    /// Enforce strict path safety on `relative_path` and `target_path` while allowing
+    /// dangling target paths.
+    pub fn validate(&self) -> Result<(), AgyLazyError> {
+        validate_relative_path(&self.relative_path, "vault_links.relative_path")?;
+        reject_control_and_cmd_chars(&self.relative_path, "vault_links.relative_path")?;
+        if has_device_prefix(&self.relative_path) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "vault_links.relative_path contains forbidden device prefix: '{}'",
+                    self.relative_path
+                ),
+            ));
+        }
+
+        validate_vault_link_target_path(&self.target_path, "vault_links.target_path")?;
+        Ok(())
+    }
+}
+
 /// Per-file integrity entry for a vaulted skill file recorded inside `snapshot.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +174,8 @@ pub struct SyncDryRunReport {
     pub would_proxy_servers: Vec<String>,
     pub whitelisted_servers: Vec<WhitelistedServerRecord>,
     pub would_vault_skills: Vec<String>,
+    #[serde(default)]
+    pub would_vault_links: Vec<VaultLinkEntry>,
     pub estimated_tokens_before: u64,
     pub estimated_tokens_after: u64,
     pub estimated_tokens_saved: i64,
@@ -141,6 +197,8 @@ pub struct ManagedInventory {
     pub disabled_plugins: Vec<String>,
     #[serde(default)]
     pub vaulted_skills: Vec<VaultedSkillEntry>,
+    #[serde(default)]
+    pub vaulted_links: Vec<VaultLinkEntry>,
 }
 
 impl ManagedInventory {
@@ -242,6 +300,17 @@ impl ManagedInventory {
             }
         }
 
+        let mut seen_vault_links = HashSet::new();
+        for link in &self.vaulted_links {
+            link.validate()?;
+            if !seen_vault_links.insert(link.relative_path.clone()) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("duplicate entry '{}' in vaulted_links", link.relative_path),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -265,6 +334,8 @@ pub struct ProjectionPlan {
     pub whitelisted_servers: Vec<WhitelistedServerRecord>,
     #[serde(default)]
     pub vault_skill_dirs: Vec<String>,
+    #[serde(default)]
+    pub vault_link_dirs: Vec<String>,
 }
 
 /// Single target-file entry inside `snapshot.json` matching `schemas/snapshot.schema.json`.
@@ -286,6 +357,8 @@ pub struct SnapshotManifest {
     pub entries: Vec<SnapshotEntry>,
     #[serde(default)]
     pub vault_entries: Vec<VaultSnapshotEntry>,
+    #[serde(default)]
+    pub vault_links: Vec<VaultLinkEntry>,
 }
 
 impl SnapshotManifest {
@@ -370,6 +443,17 @@ impl SnapshotManifest {
             }
         }
 
+        let mut seen_vault_links = HashSet::new();
+        for link in &self.vault_links {
+            link.validate()?;
+            if !seen_vault_links.insert(link.relative_path.clone()) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("duplicate entry '{}' in vault_links", link.relative_path),
+                ));
+            }
+        }
+
         Ok(())
     }
 }
@@ -408,6 +492,66 @@ fn validate_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
             format!("{field} contains forbidden path segment or traversal: '{path}'"),
         ));
     }
+    Ok(())
+}
+
+fn has_device_prefix(path: &str) -> bool {
+    path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+        || path.starts_with("//?/")
+        || path.starts_with("//./")
+}
+
+fn reject_control_and_cmd_chars(path: &str, field: &str) -> Result<(), AgyLazyError> {
+    for ch in path.chars() {
+        if ch == '\0' || ch.is_control() {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("{field} contains forbidden control character"),
+            ));
+        }
+        if matches!(ch, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"') {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("{field} contains forbidden shell metacharacter '{ch}': '{path}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_vault_link_target_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
+    if path.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} must not be empty"),
+        ));
+    }
+    reject_control_and_cmd_chars(path, field)?;
+    if has_device_prefix(path) {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden device prefix: '{path}'"),
+        ));
+    }
+
+    let bytes = path.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let colon_check_slice = if has_drive_prefix { &path[2..] } else { path };
+    if colon_check_slice.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden ':' outside drive prefix: '{path}'"),
+        ));
+    }
+
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden traversal segment '..': '{path}'"),
+        ));
+    }
+
     Ok(())
 }
 

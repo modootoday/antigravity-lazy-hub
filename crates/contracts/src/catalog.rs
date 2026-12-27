@@ -38,6 +38,37 @@ impl PinTier {
     }
 }
 
+/// Cache visibility scope advertised by downstream MCP `tools/list` metadata (MCP 2025/2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    Public,
+    Private,
+    None,
+    Session,
+}
+
+impl CacheScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::None => "none",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// Optional caching hints returned at page-level or per-tool-level in MCP `tools/list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCacheMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
+}
+
 /// Supported downstream MCP transports (legacy HTTP+SSE is intentionally unsupported).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
@@ -96,6 +127,10 @@ pub struct McpToolDescriptor {
     pub tags: Vec<String>,
     #[serde(default)]
     pub estimated_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<CacheScope>,
 }
 
 /// Unified catalog item stored in the registry and evaluated by the pinning/policy engine.
@@ -192,4 +227,8 @@ pub struct PolicyContext {
     pub max_pinned_tokens: u64,
     pub promote_after_searches: u64,
     pub baseline_turns: u64,
+    #[serde(default)]
+    pub workspace_markers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
 }

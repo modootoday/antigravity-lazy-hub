@@ -1,5 +1,5 @@
 use crate::catalog::{CatalogItemKind, PinTier};
-use crate::error::ErrorEnvelope;
+use crate::error::{AgyLazyError, ErrorCode, ErrorEnvelope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -13,6 +13,10 @@ pub const MAX_INSPECT_MAX_CHARS: usize = 32768;
 pub const MIN_CALL_TIMEOUT_MS: u64 = 100;
 pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_CALL_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_SELECT_PATHS: usize = 32;
+pub const MIN_MAX_RESULT_CHARS: usize = 256;
+pub const DEFAULT_MAX_RESULT_CHARS: usize = 16_384;
+pub const MAX_MAX_RESULT_CHARS: usize = 65_536;
 pub const MAX_META_TOOL_TOKENS: u64 = 400;
 
 fn default_find_limit() -> u32 {
@@ -25,6 +29,10 @@ fn default_inspect_max_chars() -> usize {
 
 fn default_call_timeout_ms() -> u64 {
     DEFAULT_CALL_TIMEOUT_MS
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Filter selector for `lazy_find`.
@@ -50,6 +58,8 @@ pub struct LazyFindInput {
     pub limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub include_schema: bool,
 }
 
 /// Single ranked search hit matching `schemas/meta-tools.schema.json#/$defs/lazyFindResultItem`.
@@ -66,6 +76,8 @@ pub struct LazyFindResultItem {
     pub score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Map<String, Value>>,
 }
 
 /// Output payload matching `schemas/meta-tools.schema.json#/$defs/lazyFindOutput`.
@@ -112,13 +124,54 @@ pub struct LazyInspectOutput {
 }
 
 /// Input payload matching `schemas/meta-tools.schema.json#/$defs/lazyCallInput`.
+///
+/// Enforces XOR between direct invocation (`id` + `arguments`) and sandboxed Lua
+/// pipeline invocation (`pipeline`) via [`LazyCallInput::validate_xor`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LazyCallInput {
-    pub id: String,
-    pub arguments: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_result_chars: Option<usize>,
     #[serde(default = "default_call_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+impl LazyCallInput {
+    /// Enforce exact XOR between (`id` + `arguments`) and `pipeline`.
+    pub fn validate_xor(&self) -> Result<(), AgyLazyError> {
+        match (&self.id, &self.arguments, &self.pipeline) {
+            (Some(id), Some(_), None) => {
+                if id.trim().is_empty() {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::SchemaInvalid,
+                        "id must not be empty",
+                    ));
+                }
+                Ok(())
+            }
+            (None, None, Some(pipeline)) => {
+                if pipeline.trim().is_empty() {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::SchemaInvalid,
+                        "pipeline must not be empty",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(AgyLazyError::new(
+                ErrorCode::SchemaInvalid,
+                "lazy_call requires either (id + arguments) or pipeline, never both or partial",
+            )),
+        }
+    }
 }
 
 /// Structured content returned by `lazy_call` when `kind == "skill"` and `ok == true`.
@@ -147,6 +200,12 @@ pub struct LazyCallOutput {
     pub latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spawned_cold: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offloaded_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_chars: Option<u64>,
 }
 
 impl LazyCallOutput {
@@ -162,6 +221,9 @@ impl LazyCallOutput {
             error: None,
             latency_ms,
             spawned_cold: Some(false),
+            truncated: false,
+            offloaded_path: None,
+            original_chars: None,
         }
     }
 
@@ -180,6 +242,9 @@ impl LazyCallOutput {
             error: None,
             latency_ms,
             spawned_cold: Some(spawned_cold),
+            truncated: false,
+            offloaded_path: None,
+            original_chars: None,
         }
     }
 
@@ -199,6 +264,9 @@ impl LazyCallOutput {
             error: Some(error),
             latency_ms,
             spawned_cold,
+            truncated: false,
+            offloaded_path: None,
+            original_chars: None,
         }
     }
 }

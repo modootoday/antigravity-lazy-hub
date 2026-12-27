@@ -959,6 +959,8 @@ fn map_listed_tool(
         input_schema,
         tags: Vec::new(),
         estimated_tokens,
+        ttl_ms: None,
+        cache_scope: None,
     })
 }
 

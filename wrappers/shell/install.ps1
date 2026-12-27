@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.4",
+  [string]$Version = "0.1.0-rc.5",
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin")
 )
 

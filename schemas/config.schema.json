@@ -139,9 +139,10 @@
               "type": "boolean",
               "default": true
             },
-            "whitelist_official_marketplace": {
-              "type": "boolean",
-              "default": true
+            "official_marketplace_policy": {
+              "type": "string",
+              "enum": ["all", "capabilities_only", "none"],
+              "default": "capabilities_only"
             },
             "vault_direct_skills": {
               "type": "boolean",

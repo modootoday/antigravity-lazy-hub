@@ -670,6 +670,8 @@ mod tests {
             input_schema: json!({"type": "object"}),
             tags: vec![],
             estimated_tokens: 20,
+            ttl_ms: None,
+            cache_scope: None,
         };
         cache
             .store(
@@ -709,6 +711,7 @@ mod tests {
             skills: vec![hidden_skill.clone()],
             disabled_plugins: vec![],
             vaulted_skills: vec![],
+            vaulted_links: vec![],
         };
 
         let discovery = AntigravityDiscovery::new(DiscoveryOptions {
@@ -816,6 +819,7 @@ mod tests {
                     sha256: "c".repeat(64),
                 },
             ],
+            vaulted_links: vec![],
         };
 
         hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global");

@@ -178,18 +178,32 @@ impl MetaToolRouter {
             input.timeout_ms
         };
 
-        if input.id.trim().is_empty() {
+        if let Err(err) = input.validate_xor() {
             return LazyCallOutput::failure(
-                input.id,
+                input.id.unwrap_or_default(),
                 CatalogItemKind::McpTool,
-                ErrorEnvelope::new(ErrorCode::SchemaInvalid, "id must not be empty"),
+                err.into_envelope(),
                 elapsed_ms(start),
                 Some(false),
             );
         }
+
+        let (Some(call_id), Some(call_arguments)) = (input.id, input.arguments) else {
+            return LazyCallOutput::failure(
+                String::new(),
+                CatalogItemKind::McpTool,
+                ErrorEnvelope::new(
+                    ErrorCode::PolicySandboxError,
+                    "Lua pipeline execution is not yet enabled",
+                ),
+                elapsed_ms(start),
+                Some(false),
+            );
+        };
+
         if !(MIN_CALL_TIMEOUT_MS..=MAX_CALL_TIMEOUT_MS).contains(&timeout_ms) {
             return LazyCallOutput::failure(
-                input.id,
+                call_id,
                 CatalogItemKind::McpTool,
                 ErrorEnvelope::new(
                     ErrorCode::SchemaInvalid,
@@ -202,13 +216,13 @@ impl MetaToolRouter {
             );
         }
 
-        let Some(item) = self.catalog.get(&input.id) else {
+        let Some(item) = self.catalog.get(&call_id) else {
             return LazyCallOutput::failure(
-                input.id.clone(),
+                call_id.clone(),
                 CatalogItemKind::McpTool,
                 ErrorEnvelope::new(
                     ErrorCode::RouterNotFound,
-                    format!("catalog item '{}' not found", input.id),
+                    format!("catalog item '{}' not found", call_id),
                 ),
                 elapsed_ms(start),
                 Some(false),
@@ -235,7 +249,7 @@ impl MetaToolRouter {
                 let content = SkillCallContent {
                     instructions: item.skill_body.unwrap_or_default(),
                     references: item.references,
-                    arguments: input.arguments,
+                    arguments: call_arguments,
                     source: non_empty_option(item.source),
                 };
                 let latency_ms = elapsed_ms(start);
@@ -283,7 +297,7 @@ impl MetaToolRouter {
                     .call_tool(
                         &server,
                         &item.name,
-                        Value::Object(input.arguments),
+                        Value::Object(call_arguments),
                         timeout_ms,
                     )
                     .await
@@ -540,6 +554,7 @@ mod tests {
                     tier: item.tier,
                     score: 1.0,
                     estimated_tokens: Some(item.estimated_tokens),
+                    input_schema: None,
                 })
                 .collect();
             let total = items.len();
@@ -684,6 +699,8 @@ mod tests {
                 }),
                 tags: vec![],
                 estimated_tokens: 80,
+                ttl_ms: None,
+                cache_scope: None,
             },
             PinTier::Lazy,
         );
@@ -698,6 +715,8 @@ mod tests {
                 input_schema: json!({"type": "object"}),
                 tags: vec![],
                 estimated_tokens: 50,
+                ttl_ms: None,
+                cache_scope: None,
             },
             PinTier::Excluded,
         );
@@ -723,6 +742,7 @@ mod tests {
                 source: None,
                 limit: 5,
                 cursor: None,
+                include_schema: false,
             })
             .expect("find ok");
         assert_eq!(found.items.len(), 1);
@@ -794,8 +814,11 @@ mod tests {
         skill_args.insert("env".to_string(), json!("staging"));
         let skill_out = router
             .call(LazyCallInput {
-                id: "skill:demo/deploy".to_string(),
-                arguments: skill_args,
+                id: Some("skill:demo/deploy".to_string()),
+                arguments: Some(skill_args),
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
                 timeout_ms: 5_000,
             })
             .await;
@@ -810,8 +833,11 @@ mod tests {
 
         let first = router
             .call(LazyCallInput {
-                id: "mcp:demo-mcp/echo".to_string(),
-                arguments: Map::new(),
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(Map::new()),
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
                 timeout_ms: 1_500,
             })
             .await;
@@ -820,8 +846,11 @@ mod tests {
 
         let second = router
             .call(LazyCallInput {
-                id: "mcp:demo-mcp/echo".to_string(),
-                arguments: Map::new(),
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(Map::new()),
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
                 timeout_ms: 1_500,
             })
             .await;
@@ -844,8 +873,11 @@ mod tests {
 
         let denied = router
             .call(LazyCallInput {
-                id: "mcp:demo-mcp/danger".to_string(),
-                arguments: Map::new(),
+                id: Some("mcp:demo-mcp/danger".to_string()),
+                arguments: Some(Map::new()),
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
                 timeout_ms: 5_000,
             })
             .await;
@@ -858,8 +890,11 @@ mod tests {
 
         let timed_out = router
             .call(LazyCallInput {
-                id: "mcp:demo-mcp/echo".to_string(),
-                arguments: Map::new(),
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(Map::new()),
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
                 timeout_ms: 250,
             })
             .await;

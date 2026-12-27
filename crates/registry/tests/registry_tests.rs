@@ -56,6 +56,8 @@ fn make_tool(
             }),
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             estimated_tokens: 180,
+            ttl_ms: None,
+            cache_scope: None,
         },
         PinTier::Lazy,
     )
@@ -131,6 +133,7 @@ fn ranks_exact_name_alias_and_tags_above_body_only_match() {
         source: None,
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
 
     assert_eq!(out.total, 3);
@@ -145,6 +148,7 @@ fn ranks_exact_name_alias_and_tags_above_body_only_match() {
         source: Some("global".to_string()),
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
     assert_eq!(filtered.total, 1);
     assert_eq!(filtered.items[0].id, "mcp:linear:update_ticket");
@@ -182,6 +186,7 @@ fn truncates_summaries_and_strings_on_utf8_char_boundaries() {
         source: None,
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
     assert_eq!(out.items.len(), 1);
     assert!(out.items[0].summary.chars().count() <= MAX_SUMMARY_CHARS);
@@ -206,6 +211,7 @@ fn cursor_pagination_is_deterministic_and_handles_mismatched_cursors() {
         source: None,
         limit: 3,
         cursor: None,
+        include_schema: false,
     };
     let p1 = reg.search(&first_req);
     assert_eq!(p1.total, 7);
@@ -251,6 +257,7 @@ fn cursor_pagination_is_deterministic_and_handles_mismatched_cursors() {
         source: None,
         limit: 3,
         cursor: Some(c2),
+        include_schema: false,
     });
     assert!(mismatched.items.is_empty());
     assert!(!mismatched.truncated);
@@ -274,6 +281,7 @@ fn empty_and_no_match_queries_return_empty_results() {
         source: None,
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
     assert_eq!(blank.total, 0);
     assert!(blank.items.is_empty());
@@ -285,6 +293,7 @@ fn empty_and_no_match_queries_return_empty_results() {
         source: None,
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
     assert_eq!(miss.total, 0);
     assert!(miss.items.is_empty());
@@ -391,6 +400,8 @@ fn search_excludes_excluded_tier_and_keeps_total_exact() {
             input_schema: json!({"type": "object"}),
             tags: vec![],
             estimated_tokens: 100,
+            ttl_ms: None,
+            cache_scope: None,
         },
         PinTier::Lazy,
     ));
@@ -405,6 +416,8 @@ fn search_excludes_excluded_tier_and_keeps_total_exact() {
             input_schema: json!({"type": "object"}),
             tags: vec![],
             estimated_tokens: 100,
+            ttl_ms: None,
+            cache_scope: None,
         },
         PinTier::Excluded,
     ));
@@ -415,6 +428,7 @@ fn search_excludes_excluded_tier_and_keeps_total_exact() {
         source: None,
         limit: 5,
         cursor: None,
+        include_schema: false,
     });
     assert_eq!(out.items.len(), 1);
     assert_eq!(out.total, 1);

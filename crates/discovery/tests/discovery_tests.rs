@@ -465,6 +465,8 @@ fn schema_cache_honors_ttl_hit_expiry_and_config_fingerprint() {
         input_schema: json!({ "type": "object" }),
         tags: vec!["fs".to_string()],
         estimated_tokens: 40,
+        ttl_ms: None,
+        cache_scope: None,
     };
 
     assert_eq!(cache.lookup(&server, 1_000), CacheLookup::Miss);
@@ -591,6 +593,8 @@ async fn workspace_walk_up_precedence_filtering_references_and_cache() {
         input_schema: json!({ "type": "object" }),
         tags: vec!["health".to_string()],
         estimated_tokens: 15,
+        ttl_ms: None,
+        cache_scope: None,
     };
     SchemaCache::new(cache_dir.clone(), 3600)
         .store(&winning_svc, std::slice::from_ref(&cached_tool), 2_000)
@@ -774,6 +778,8 @@ fn discover_with_inventory_merges_hidden_skills_servers_and_hydrates_cache() {
         input_schema: json!({ "type": "object" }),
         tags: vec!["sql".to_string()],
         estimated_tokens: 30,
+        ttl_ms: None,
+        cache_scope: None,
     };
     SchemaCache::new(cache_dir.clone(), 3600)
         .store(&hidden_server, std::slice::from_ref(&cached_db_tool), 5_000)

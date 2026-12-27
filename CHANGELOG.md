@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.5] - 2026-12-27
+
+Fifth prerelease candidate landing the Wave 0B.2 canonical contracts, zero-legacy `official_marketplace_policy` cutover, Draft 2020-12 schema parity across all 6 schemas, workspace `Cargo.toml` dependency readiness (`tokio` `"net"`, `base64`, `url`, `getrandom`), and Version SSOT bump ([[plan:agy-lazy/20261227015812]], [[adr:agy-lazy/20261227015807]], [[adr:agy-lazy/20261227015809]], [[adr:agy-lazy/20261227015810]], [[sot:agy-lazy/versioning-and-release]]).
+
+### Changed
+- **Atomic Zero-Legacy Cutover (`schemas/config.schema.json`, `crates/contracts`, `crates/agy-adapter`, `crates/cli`):** replaced `adapter.protection.whitelist_official_marketplace` with `adapter.protection.official_marketplace_policy` (`"all" | "capabilities_only" | "none"`, default `"capabilities_only"`) with zero dual-field shims.
+- **Shared Kernel RC5 Contracts (`crates/contracts`):** added `OfficialMarketplacePolicy`, `ProtectionReason::AuthProvider`, `PluginCapabilitySummary.{has_auth_providers, auth_providers}`, `VaultLinkKind` / `VaultLinkEntry` (strict safe path validator allowing dangling targets), `Bm25fWeights`, `RetrievalConfig`, `OutputGuardConfig`, `OAuthBrokerConfig`, `WorkspaceProfileConfig`, `TelemetryConfig.{decay_half_life_days, demote_after_idle_days, promote_score_threshold}`, `PolicyContext.{workspace_markers, active_profile}`, `LazyFindInput.include_schema`, `LazyFindResultItem.input_schema`, `LazyCallInput.{pipeline, select, max_result_chars}` with `validate_xor()`, `LazyCallOutput.{truncated, offloaded_path, original_chars}`, `CacheScope` / `McpCacheMetadata` / `McpToolDescriptor.{ttl_ms, cache_scope}`, `OptimizationAction` / `ApplyTiming` / `OptimizationRecommendation` / `OptimizationPlan`, and secret-free `AuthServerStatus`.
+- **Workspace Dependencies (`Cargo.toml`):** enabled `"net"` on `tokio` and promoted locked pure-Rust crates (`base64 = "0.22"`, `url = "2.5"`, `getrandom = "0.4"`) with zero OpenSSL / `native-tls` dependencies.
+- **Version SSOT:** bumped workspace package, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap/wrapper tests, bug report template placeholder, and `README.md` to `0.1.0-rc.5`.
+- **Canon Precision:** tightened [[sot:agy-lazy/versioning-and-release]] to state `replaces whitelist_official_marketplace with official_marketplace_policy`.
+
 ## [0.1.0-rc.4] - 2026-12-27
 
 Fourth prerelease candidate eliminating Windows file-lock upgrade failures across the CLI installers, root plugin launcher, Node.js wrapper, and `agy-lazy serve`, and introducing the 3-layer live MCP stdio HMR supervisor ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]], [[change:agy-lazy/20261227013316]], [[evidence:agy-lazy/20261227013315]]).

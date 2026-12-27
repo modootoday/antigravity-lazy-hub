@@ -22,6 +22,8 @@ fn sample_ctx(used: u64, max_budget: u64) -> PolicyContext {
         max_pinned_tokens: max_budget,
         promote_after_searches: 3,
         baseline_turns: 5,
+        workspace_markers: Vec::new(),
+        active_profile: None,
     }
 }
 

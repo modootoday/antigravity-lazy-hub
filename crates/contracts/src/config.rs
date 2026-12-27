@@ -18,9 +18,53 @@ fn default_promote_after_searches() -> u64 {
     3
 }
 
+fn default_decay_half_life_days() -> f64 {
+    7.0
+}
+
+fn default_demote_after_idle_days() -> f64 {
+    14.0
+}
+
+fn default_promote_score_threshold() -> f64 {
+    3.0
+}
+
+fn default_bm25f_name() -> f64 {
+    3.0
+}
+
+fn default_bm25f_tags() -> f64 {
+    2.5
+}
+
+fn default_bm25f_summary() -> f64 {
+    1.5
+}
+
+fn default_bm25f_args() -> f64 {
+    1.0
+}
+
+fn default_rrf_k() -> u32 {
+    60
+}
+
+fn default_max_result_chars() -> usize {
+    16_384
+}
+
+fn default_oauth_callback_timeout_sec() -> u64 {
+    120
+}
+
+fn default_oauth_refresh_skew_sec() -> u64 {
+    60
+}
+
 /// Canonical configuration matching `schemas/config.schema.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct AgyLazyConfig {
     pub schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,6 +74,14 @@ pub struct AgyLazyConfig {
     pub mcp_proxy: McpProxyConfig,
     pub adapter: AdapterConfig,
     pub telemetry: TelemetryConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<RetrievalConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_guard: Option<OutputGuardConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_broker: Option<OAuthBrokerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_profile: Option<WorkspaceProfileConfig>,
 }
 
 impl Default for AgyLazyConfig {
@@ -42,6 +94,10 @@ impl Default for AgyLazyConfig {
             mcp_proxy: McpProxyConfig::default(),
             adapter: AdapterConfig::default(),
             telemetry: TelemetryConfig::default(),
+            retrieval: Some(RetrievalConfig::default()),
+            output_guard: Some(OutputGuardConfig::default()),
+            oauth_broker: Some(OAuthBrokerConfig::default()),
+            workspace_profile: Some(WorkspaceProfileConfig::default()),
         }
     }
 }
@@ -156,16 +212,39 @@ pub enum AdapterMode {
     Projection,
 }
 
-/// Protection, official marketplace whitelist, and direct skill vaulting settings.
+/// Component-level official marketplace protection policy (zero-legacy replacement for
+/// the removed boolean `whitelist_official_marketplace`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficialMarketplacePolicy {
+    All,
+    #[default]
+    CapabilitiesOnly,
+    None,
+}
+
+impl OfficialMarketplacePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CapabilitiesOnly => "capabilities_only",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Protection, official marketplace policy, direct skill vaulting, and reparse-point link vaulting settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct AdapterProtectionConfig {
     #[serde(default = "default_true")]
     pub protect_hooks_rules_agents: bool,
-    #[serde(default = "default_true")]
-    pub whitelist_official_marketplace: bool,
+    #[serde(default)]
+    pub official_marketplace_policy: OfficialMarketplacePolicy,
     #[serde(default = "default_true")]
     pub vault_direct_skills: bool,
+    #[serde(default = "default_true")]
+    pub vault_links: bool,
     #[serde(default)]
     pub protected_plugins: Vec<String>,
     #[serde(default)]
@@ -176,8 +255,9 @@ impl Default for AdapterProtectionConfig {
     fn default() -> Self {
         Self {
             protect_hooks_rules_agents: true,
-            whitelist_official_marketplace: true,
+            official_marketplace_policy: OfficialMarketplacePolicy::CapabilitiesOnly,
             vault_direct_skills: true,
+            vault_links: true,
             protected_plugins: Vec::new(),
             protected_servers: Vec::new(),
         }
@@ -207,9 +287,9 @@ impl Default for AdapterConfig {
     }
 }
 
-/// Telemetry & token-inversion detection settings.
+/// Telemetry, exponential-decay LFU, and token-inversion detection settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct TelemetryConfig {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +298,12 @@ pub struct TelemetryConfig {
     pub min_net_savings_ratio: f64,
     #[serde(default = "default_promote_after_searches")]
     pub promote_after_searches: u64,
+    #[serde(default = "default_decay_half_life_days")]
+    pub decay_half_life_days: f64,
+    #[serde(default = "default_demote_after_idle_days")]
+    pub demote_after_idle_days: f64,
+    #[serde(default = "default_promote_score_threshold")]
+    pub promote_score_threshold: f64,
 }
 
 impl Default for TelemetryConfig {
@@ -228,6 +314,122 @@ impl Default for TelemetryConfig {
             baseline_turns: 5,
             min_net_savings_ratio: 0.3,
             promote_after_searches: default_promote_after_searches(),
+            decay_half_life_days: default_decay_half_life_days(),
+            demote_after_idle_days: default_demote_after_idle_days(),
+            promote_score_threshold: default_promote_score_threshold(),
+        }
+    }
+}
+
+/// Field weights for pre-indexed BM25F hybrid retrieval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Bm25fWeights {
+    #[serde(default = "default_bm25f_name")]
+    pub name: f64,
+    #[serde(default = "default_bm25f_tags")]
+    pub tags: f64,
+    #[serde(default = "default_bm25f_summary")]
+    pub summary: f64,
+    #[serde(default = "default_bm25f_args")]
+    pub args: f64,
+}
+
+impl Default for Bm25fWeights {
+    fn default() -> Self {
+        Self {
+            name: default_bm25f_name(),
+            tags: default_bm25f_tags(),
+            summary: default_bm25f_summary(),
+            args: default_bm25f_args(),
+        }
+    }
+}
+
+/// Pure-Rust hybrid retrieval (`BM25F` + TDWA dense vectors + `RRF`) settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RetrievalConfig {
+    #[serde(default)]
+    pub bm25f_weights: Bm25fWeights,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: u32,
+    #[serde(default = "default_true")]
+    pub enable_synonyms: bool,
+    #[serde(default = "default_true")]
+    pub enable_semantic_rrf: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings_path: Option<String>,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            bm25f_weights: Bm25fWeights::default(),
+            rrf_k: default_rrf_k(),
+            enable_synonyms: true,
+            enable_semantic_rrf: true,
+            embeddings_path: None,
+        }
+    }
+}
+
+/// `OutputGuard` projection, truncation, and offloading settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutputGuardConfig {
+    #[serde(default = "default_max_result_chars")]
+    pub default_max_result_chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_dir: Option<String>,
+}
+
+impl Default for OutputGuardConfig {
+    fn default() -> Self {
+        Self {
+            default_max_result_chars: default_max_result_chars(),
+            offload_dir: None,
+        }
+    }
+}
+
+/// Pure-Rust OAuth 2.1 + PKCE broker settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OAuthBrokerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_oauth_callback_timeout_sec")]
+    pub callback_timeout_sec: u64,
+    #[serde(default = "default_oauth_refresh_skew_sec")]
+    pub refresh_skew_sec: u64,
+}
+
+impl Default for OAuthBrokerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            callback_timeout_sec: default_oauth_callback_timeout_sec(),
+            refresh_skew_sec: default_oauth_refresh_skew_sec(),
+        }
+    }
+}
+
+/// Workspace-marker Lua domain profile detection settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkspaceProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_detect: bool,
+}
+
+impl Default for WorkspaceProfileConfig {
+    fn default() -> Self {
+        Self {
+            active_profile: None,
+            auto_detect: true,
         }
     }
 }

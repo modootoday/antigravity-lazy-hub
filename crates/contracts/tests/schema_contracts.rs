@@ -1,13 +1,18 @@
 use agy_lazy_contracts::{
-    AdapterProtectionConfig, AgyLazyConfig, AgyLazyError, CatalogItemKind, ErrorCode,
-    ErrorEnvelope, LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput,
-    LazyFindResultItem, LazyInspectInput, LazyInspectOutput, ManagedInventory, McpServerConfig,
-    McpTransportKind, PinCandidate, PinTier, PluginCapabilitySummary, ProjectionScope,
-    ProtectedPluginRecord, ProtectionReason, SkillCallContent, SkillDescriptor, SnapshotEntry,
-    SnapshotManifest, SyncDryRunReport, TelemetryBreakdown, TelemetryReport, VaultSnapshotEntry,
-    VaultedSkillEntry, WhitelistedServerRecord, CONFIG_SCHEMA_VERSION, DEFAULT_CALL_TIMEOUT_MS,
-    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS, INVENTORY_SCHEMA_VERSION,
-    SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
+    AdapterProtectionConfig, AgyLazyConfig, AgyLazyError, ApplyTiming, AuthServerStatus,
+    Bm25fWeights, CacheScope, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
+    LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
+    LazyInspectInput, LazyInspectOutput, ManagedInventory, McpCacheMetadata, McpServerConfig,
+    McpToolDescriptor, McpTransportKind, OAuthBrokerConfig, OfficialMarketplacePolicy,
+    OptimizationAction, OptimizationPlan, OptimizationRecommendation, OutputGuardConfig,
+    PinCandidate, PinTier, PluginCapabilitySummary, PolicyContext, ProjectionScope,
+    ProtectedPluginRecord, ProtectionReason, RetrievalConfig, SkillCallContent, SkillDescriptor,
+    SnapshotEntry, SnapshotManifest, SyncDryRunReport, TelemetryBreakdown, TelemetryConfig,
+    TelemetryReport, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry,
+    WhitelistedServerRecord, WorkspaceProfileConfig, CONFIG_SCHEMA_VERSION,
+    DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
+    INVENTORY_SCHEMA_VERSION, OPTIMIZATION_PLAN_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
+    TELEMETRY_SCHEMA_VERSION,
 };
 use chrono::{TimeZone, Utc};
 use jsonschema::Validator;
@@ -59,17 +64,100 @@ fn config_default_matches_draft_2020_12_schema() {
         cfg.adapter.protection,
         AdapterProtectionConfig {
             protect_hooks_rules_agents: true,
-            whitelist_official_marketplace: true,
+            official_marketplace_policy: OfficialMarketplacePolicy::CapabilitiesOnly,
             vault_direct_skills: true,
+            vault_links: true,
             protected_plugins: vec![],
             protected_servers: vec![],
         }
     );
+    assert_eq!(
+        cfg.retrieval,
+        Some(RetrievalConfig {
+            bm25f_weights: Bm25fWeights {
+                name: 3.0,
+                tags: 2.5,
+                summary: 1.5,
+                args: 1.0,
+            },
+            rrf_k: 60,
+            enable_synonyms: true,
+            enable_semantic_rrf: true,
+            embeddings_path: None,
+        })
+    );
+    assert_eq!(
+        cfg.output_guard,
+        Some(OutputGuardConfig {
+            default_max_result_chars: 16_384,
+            offload_dir: None,
+        })
+    );
+    assert_eq!(
+        cfg.oauth_broker,
+        Some(OAuthBrokerConfig {
+            enabled: true,
+            callback_timeout_sec: 120,
+            refresh_skew_sec: 60,
+        })
+    );
+    assert_eq!(
+        cfg.workspace_profile,
+        Some(WorkspaceProfileConfig {
+            active_profile: None,
+            auto_detect: true,
+        })
+    );
+    assert_eq!(cfg.telemetry.decay_half_life_days, 7.0);
+    assert_eq!(cfg.telemetry.demote_after_idle_days, 14.0);
+    assert_eq!(cfg.telemetry.promote_score_threshold, 3.0);
     let val = serde_json::to_value(&cfg).unwrap();
+    assert!(val["adapter"]["protection"]
+        .get("whitelist_official_marketplace")
+        .is_none());
+    assert_eq!(
+        val["adapter"]["protection"]["official_marketplace_policy"],
+        json!("capabilities_only")
+    );
     assert_valid(&schema, &val, "AgyLazyConfig::default");
 
     let roundtrip: AgyLazyConfig = serde_json::from_value(val).unwrap();
     assert_eq!(cfg, roundtrip);
+
+    // Zero-legacy check: removed boolean flag must be rejected.
+    let mut legacy_flag = serde_json::to_value(&cfg).unwrap();
+    legacy_flag["adapter"]["protection"]["whitelist_official_marketplace"] = json!(true);
+    assert_invalid(
+        &schema,
+        &legacy_flag,
+        "legacy whitelist_official_marketplace rejected by schema",
+    );
+    assert!(
+        serde_json::from_value::<AgyLazyConfig>(legacy_flag).is_err(),
+        "legacy whitelist_official_marketplace must be rejected by Rust serde"
+    );
+
+    // Config without explicit optional RC5 sections must deserialize with defaults.
+    let partial: AgyLazyConfig = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(partial, AgyLazyConfig::default());
+
+    let mut telemetry_only_required = serde_json::to_value(&cfg).unwrap();
+    let t_obj = telemetry_only_required["telemetry"]
+        .as_object_mut()
+        .unwrap();
+    t_obj.remove("decay_half_life_days");
+    t_obj.remove("demote_after_idle_days");
+    t_obj.remove("promote_score_threshold");
+    assert_valid(
+        &schema,
+        &telemetry_only_required,
+        "AgyLazyConfig without RC5 telemetry fields",
+    );
+    let decoded_t: TelemetryConfig =
+        serde_json::from_value(telemetry_only_required["telemetry"].clone()).unwrap();
+    assert_eq!(decoded_t.decay_half_life_days, 7.0);
+    assert_eq!(decoded_t.demote_after_idle_days, 14.0);
+    assert_eq!(decoded_t.promote_score_threshold, 3.0);
 
     // Config without explicit `adapter.protection` must deserialize with schema defaults.
     let mut without_protection = serde_json::to_value(&cfg).unwrap();
@@ -138,6 +226,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
         source: Some("workspace".to_string()),
         limit: DEFAULT_FIND_LIMIT,
         cursor: None,
+        include_schema: true,
     };
     let find_in_val = serde_json::to_value(&find_in).unwrap();
     assert_valid(
@@ -147,6 +236,8 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     );
     assert_eq!(find_in, serde_json::from_value(find_in_val).unwrap());
 
+    let mut inline_schema = Map::new();
+    inline_schema.insert("type".to_string(), json!("object"));
     let find_out = LazyFindOutput {
         items: vec![LazyFindResultItem {
             id: "mcp:github:create_pr".to_string(),
@@ -157,6 +248,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
             tier: PinTier::Lazy,
             score: 1.5,
             estimated_tokens: Some(180),
+            input_schema: Some(inline_schema),
         }],
         total: 1,
         truncated: false,
@@ -204,15 +296,88 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let mut args = Map::new();
     args.insert("target".to_string(), json!("pr-5"));
     let call_in = LazyCallInput {
-        id: "skill:spec-gate".to_string(),
-        arguments: args.clone(),
+        id: Some("skill:spec-gate".to_string()),
+        arguments: Some(args.clone()),
+        pipeline: None,
+        select: Some(vec!["items[].id".to_string()]),
+        max_result_chars: Some(8192),
         timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
     };
+    call_in.validate_xor().expect("direct call XOR valid");
     let call_in_val = serde_json::to_value(&call_in).unwrap();
     assert_valid(
         &def_schema(&root, "lazyCallInput"),
         &call_in_val,
-        "LazyCallInput",
+        "LazyCallInput direct",
+    );
+
+    let pipeline_in = LazyCallInput {
+        id: None,
+        arguments: None,
+        pipeline: Some("return call('mcp:github:list_prs', {})".to_string()),
+        select: Some(vec!["title".to_string()]),
+        max_result_chars: Some(4096),
+        timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+    };
+    pipeline_in.validate_xor().expect("pipeline call XOR valid");
+    assert_valid(
+        &def_schema(&root, "lazyCallInput"),
+        &serde_json::to_value(&pipeline_in).unwrap(),
+        "LazyCallInput pipeline",
+    );
+
+    let bad_both = LazyCallInput {
+        id: Some("skill:spec-gate".to_string()),
+        arguments: Some(args.clone()),
+        pipeline: Some("return 1".to_string()),
+        select: None,
+        max_result_chars: None,
+        timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+    };
+    assert_eq!(
+        bad_both.validate_xor().unwrap_err().code,
+        ErrorCode::SchemaInvalid
+    );
+    assert_invalid(
+        &def_schema(&root, "lazyCallInput"),
+        &serde_json::to_value(&bad_both).unwrap(),
+        "LazyCallInput both direct and pipeline",
+    );
+
+    let bad_partial = LazyCallInput {
+        id: Some("skill:spec-gate".to_string()),
+        arguments: None,
+        pipeline: None,
+        select: None,
+        max_result_chars: None,
+        timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+    };
+    assert_eq!(
+        bad_partial.validate_xor().unwrap_err().code,
+        ErrorCode::SchemaInvalid
+    );
+    assert_invalid(
+        &def_schema(&root, "lazyCallInput"),
+        &serde_json::to_value(&bad_partial).unwrap(),
+        "LazyCallInput missing arguments",
+    );
+
+    let bad_empty = LazyCallInput {
+        id: None,
+        arguments: None,
+        pipeline: None,
+        select: None,
+        max_result_chars: None,
+        timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+    };
+    assert_eq!(
+        bad_empty.validate_xor().unwrap_err().code,
+        ErrorCode::SchemaInvalid
+    );
+    assert_invalid(
+        &def_schema(&root, "lazyCallInput"),
+        &serde_json::to_value(&bad_empty).unwrap(),
+        "LazyCallInput empty",
     );
 
     let skill_content = SkillCallContent {
@@ -235,11 +400,15 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
         "LazyCallOutput::skill_ok",
     );
 
-    let mcp_out = LazyCallOutput::mcp_ok("mcp:github:create_pr", json!({ "number": 5 }), 42, true);
+    let mut mcp_out =
+        LazyCallOutput::mcp_ok("mcp:github:create_pr", json!({ "number": 5 }), 42, true);
+    mcp_out.truncated = true;
+    mcp_out.offloaded_path = Some(".agy-lazy/offload/123-pr-deadbeef.json".to_string());
+    mcp_out.original_chars = Some(48_000);
     assert_valid(
         &def_schema(&root, "lazyCallOutput"),
         &serde_json::to_value(&mcp_out).unwrap(),
-        "LazyCallOutput::mcp_ok",
+        "LazyCallOutput::mcp_ok with offload",
     );
 
     let err_out = LazyCallOutput::failure(
@@ -313,6 +482,11 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
             vault_rel_path: "vault/skills/loose-skill/SKILL.md".to_string(),
             sha256: "c".repeat(64),
             size_bytes: 128,
+        }],
+        vault_links: vec![VaultLinkEntry {
+            link_type: VaultLinkKind::Junction,
+            relative_path: "skills/dangling-link".to_string(),
+            target_path: r"C:\Users\alice\.gemini\config\plugins\missing\skills\foo".to_string(),
         }],
     };
 
@@ -467,6 +641,11 @@ fn managed_inventory_schema_and_validation() {
             file_count: 2,
             sha256: "d".repeat(64),
         }],
+        vaulted_links: vec![VaultLinkEntry {
+            link_type: VaultLinkKind::Symlink,
+            relative_path: "skills/cua-driver".to_string(),
+            target_path: "/opt/skills/cua-driver".to_string(),
+        }],
     };
 
     inventory.validate().expect("valid inventory must pass");
@@ -568,12 +747,18 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
         has_sidecars: false,
         has_themes: false,
         oauth_managed_servers: vec!["workspace-mcp".to_string()],
+        has_auth_providers: true,
+        auth_providers: vec!["google".to_string()],
         skill_count: 2,
         mcp_server_count: 1,
     };
     let summary_rt: PluginCapabilitySummary =
         serde_json::from_value(serde_json::to_value(&summary).unwrap()).unwrap();
     assert_eq!(summary, summary_rt);
+    assert_eq!(
+        serde_json::to_value(ProtectionReason::AuthProvider).unwrap(),
+        json!("auth_provider")
+    );
 
     let report = SyncDryRunReport {
         scope: ProjectionScope::Global,
@@ -589,9 +774,15 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
             reasons: vec![
                 ProtectionReason::OfficialMarketplace,
                 ProtectionReason::OAuthManagedMcp,
+                ProtectionReason::AuthProvider,
             ],
         }],
         would_vault_skills: vec!["loose-skill".to_string()],
+        would_vault_links: vec![VaultLinkEntry {
+            link_type: VaultLinkKind::Junction,
+            relative_path: "skills/dangling".to_string(),
+            target_path: r"C:\does\not\exist\skill".to_string(),
+        }],
         estimated_tokens_before: 5_000,
         estimated_tokens_after: 400,
         estimated_tokens_saved: 4_600,
@@ -600,4 +791,204 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
     let report_val = serde_json::to_value(&report).unwrap();
     let report_rt: SyncDryRunReport = serde_json::from_value(report_val).unwrap();
     assert_eq!(report, report_rt);
+}
+
+#[test]
+fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
+    let valid_cases = [
+        VaultLinkEntry {
+            link_type: VaultLinkKind::Junction,
+            relative_path: "skills/dangling-win".to_string(),
+            target_path: r"C:\nonexistent\plugins\arks\skills\arks-merge-order".to_string(),
+        },
+        VaultLinkEntry {
+            link_type: VaultLinkKind::Symlink,
+            relative_path: "skills/dangling-posix".to_string(),
+            target_path: "/nonexistent/plugins/cua-driver".to_string(),
+        },
+    ];
+    for entry in &valid_cases {
+        entry.validate().expect("valid dangling target must pass");
+    }
+
+    let bad_rel_paths = [
+        "",
+        "../escape",
+        "skills/../escape",
+        "/abs/link",
+        r"\abs\link",
+        r"C:\abs\link",
+        "skills/bad:ads",
+        "skills/a\0b",
+        "skills/a\r\nb",
+        "skills/a&b",
+        "skills/a|b",
+        "skills/a<b",
+        "skills/a>b",
+        "skills/a^b",
+        "skills/a%b",
+        "skills/a!b",
+        "skills/a\"b",
+    ];
+    for rel in bad_rel_paths {
+        let entry = VaultLinkEntry {
+            link_type: VaultLinkKind::Junction,
+            relative_path: rel.to_string(),
+            target_path: r"C:\safe\target".to_string(),
+        };
+        assert_eq!(
+            entry.validate().unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid,
+            "expected relative_path rejection for {rel:?}"
+        );
+    }
+
+    let bad_targets = [
+        "",
+        r"C:\a\..\escape",
+        "/a/../escape",
+        "target\0nul",
+        "target\rnewline",
+        "target\nnewline",
+        r"\\?\C:\extended\path",
+        r"\\.\pipe\something",
+        "//?/extended/path",
+        "//./device/path",
+        r"C:\file:ads",
+        "relative:colon",
+        r"C:\a&b",
+        r"C:\a|b",
+        r"C:\a<b",
+        r"C:\a>b",
+        r"C:\a^b",
+        r"C:\a%VAR%",
+        r"C:\a!b",
+        "C:\\a\"b",
+    ];
+    for target in bad_targets {
+        let entry = VaultLinkEntry {
+            link_type: VaultLinkKind::Junction,
+            relative_path: "skills/ok".to_string(),
+            target_path: target.to_string(),
+        };
+        assert_eq!(
+            entry.validate().unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid,
+            "expected target_path rejection for {target:?}"
+        );
+    }
+}
+
+#[test]
+fn optimization_plan_matches_draft_2020_12_schema() {
+    let schema = load_schema("optimization-plan.schema.json");
+    let plan = OptimizationPlan {
+        schema_version: OPTIMIZATION_PLAN_SCHEMA_VERSION,
+        generated_at: Utc.with_ymd_and_hms(2026, 12, 27, 2, 0, 0).unwrap(),
+        half_life_days: 7.0,
+        demote_after_idle_days: 14.0,
+        promote_score_threshold: 3.0,
+        apply_timing: ApplyTiming::SessionBoundary,
+        current_pinned_tokens: 1_200,
+        projected_pinned_tokens: 900,
+        max_pinned_tokens: 2_000,
+        inversion_detected: false,
+        baseline_net_savings_ratio: 0.72,
+        recommendations: vec![
+            OptimizationRecommendation {
+                id: "skill:stale-guide".to_string(),
+                kind: CatalogItemKind::Skill,
+                action: OptimizationAction::Demote,
+                current_tier: PinTier::Pinned,
+                target_tier: PinTier::Lazy,
+                decayed_score: 0.1,
+                raw_hits: 2,
+                call_count: 1,
+                last_used_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap()),
+                idle_days: Some(17.08),
+                estimated_tokens: 500,
+                estimated_savings_delta_tokens: 500,
+                reason: "idle >= 14 days".to_string(),
+            },
+            OptimizationRecommendation {
+                id: "mcp:github:create_pr".to_string(),
+                kind: CatalogItemKind::McpTool,
+                action: OptimizationAction::Promote,
+                current_tier: PinTier::Lazy,
+                target_tier: PinTier::Pinned,
+                decayed_score: 4.5,
+                raw_hits: 6,
+                call_count: 3,
+                last_used_at: None,
+                idle_days: None,
+                estimated_tokens: 200,
+                estimated_savings_delta_tokens: -200,
+                reason: "decayed_score >= 3.0".to_string(),
+            },
+        ],
+    };
+
+    let val = serde_json::to_value(&plan).unwrap();
+    assert_eq!(val["apply_timing"], json!("session_boundary"));
+    assert!(val["recommendations"][1]["last_used_at"].is_null());
+    assert!(val["recommendations"][1]["idle_days"].is_null());
+    assert_valid(&schema, &val, "OptimizationPlan");
+    let rt: OptimizationPlan = serde_json::from_value(val).unwrap();
+    assert_eq!(plan, rt);
+}
+
+#[test]
+fn cache_metadata_policy_context_and_auth_status_roundtrip() {
+    let meta = McpCacheMetadata {
+        ttl_ms: Some(60_000),
+        cache_scope: Some(CacheScope::Session),
+    };
+    let meta_rt: McpCacheMetadata =
+        serde_json::from_value(serde_json::to_value(meta).unwrap()).unwrap();
+    assert_eq!(meta, meta_rt);
+
+    let tool = McpToolDescriptor {
+        id: "mcp:srv:op".to_string(),
+        server_name: "srv".to_string(),
+        name: "op".to_string(),
+        source: "srv".to_string(),
+        summary: "Run op".to_string(),
+        description: "Run op".to_string(),
+        input_schema: json!({"type": "object"}),
+        tags: vec![],
+        estimated_tokens: 25,
+        ttl_ms: Some(30_000),
+        cache_scope: Some(CacheScope::Private),
+    };
+    let tool_rt: McpToolDescriptor =
+        serde_json::from_value(serde_json::to_value(&tool).unwrap()).unwrap();
+    assert_eq!(tool, tool_rt);
+
+    let ctx = PolicyContext {
+        pinned_tokens_used: 400,
+        max_pinned_tokens: 2_000,
+        promote_after_searches: 3,
+        baseline_turns: 5,
+        workspace_markers: vec!["Cargo.toml".to_string()],
+        active_profile: Some("rust-core".to_string()),
+    };
+    let ctx_rt: PolicyContext =
+        serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
+    assert_eq!(ctx, ctx_rt);
+
+    let status = AuthServerStatus {
+        server_name: "workspace-mcp".to_string(),
+        authenticated: true,
+        expires_at: Some(Utc.with_ymd_and_hms(2026, 12, 27, 4, 0, 0).unwrap()),
+        has_refresh_token: Some(true),
+        scopes: vec!["read".to_string()],
+        resource: Some("https://example.com/mcp".to_string()),
+        auth_server: Some("https://auth.example.com".to_string()),
+    };
+    let status_val = serde_json::to_value(&status).unwrap();
+    assert!(status_val.get("access_token").is_none());
+    assert!(status_val.get("refresh_token").is_none());
+    assert!(status_val.get("client_secret").is_none());
+    let status_rt: AuthServerStatus = serde_json::from_value(status_val).unwrap();
+    assert_eq!(status, status_rt);
 }
