@@ -3,7 +3,7 @@ id: sot:agy-lazy/agy-adapter-contract
 title: "Google Antigravity Adapter Contract: Projection, Restore, and Lazy MCP Spawn"
 status: active
 created: 2026-12-26T19:09:20Z
-updated: 2026-12-27T00:00:00Z
+updated: 2026-12-27T00:35:00Z
 owners: [role:project-owner]
 tags: [ai-drafted]
 verify: [manual]
@@ -30,7 +30,7 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
 
 - **`agy-lazy sync --scope <workspace|global> [--index]`** never deletes or mutates user originals without first writing a SHA-256-checksummed snapshot under `adapter.snapshot_dir`.
 - Official Antigravity projection formats (`[확인]`):
-  1. **`mcp_config.json`:** `{"mcpServers": { ... }}` exposing the unified `meta_server` plus all pinned MCP servers.
+  1. **`mcp_config.json`:** `{"mcpServers": { ... }}` exposing the unified `meta_server` (omitted from global top-level `mcp_config.json` when `plugins/agy-lazy/mcp_config.json` is already installed to avoid duplicate registration) plus retained top-level MCP servers. Existing top-level entries marked `disabled: true` are preserved verbatim unless overwritten by an active kept server or `meta_server`. Plugin-owned servers (`workspace:plugin:*`, `global:plugin:*`) are NEVER copied into top-level `mcp_config.json`.
   2. **`skills.json`:** `{"entries": [{"path": "<parent-dir>", "include_only": ["<skill-folder>", ...]}]}` (`{"entries": []}` when no skills are pinned).
   3. **`plugins.json`:** `{"entries": [...]}` (`{"entries": []}` when no plugins are pinned).
   4. **Global `config.json` (`scope == "global"` only):** non-destructively preserves unrelated top-level and plugin keys while setting `plugins.<name>.enabled = false` for non-pinned plugins. Hard rule: `agy-lazy` MUST NEVER be disabled.
@@ -38,8 +38,8 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
   - Captures pre-sync `schema_version` (`const: 1`), `created_at` (RFC 3339 date-time), `scope` (`"workspace" | "global"`), `baseline_static_tokens` (integer `>= 0`), `servers[]` (full `McpServerConfig` objects), `skills[]` (full `SkillDescriptor` objects), `disabled_plugins[]` (unique strings, never containing `"agy-lazy"`), and optional `vaulted_skills[]` (metadata, relative source/vault paths, file counts, and lowercase 64-character hex SHA-256 digests for vaulted direct skills).
   - Eliminates `sync` -> `serve` self-recursion by letting `serve` load managed servers and skills from `inventory.json` instead of re-reading the projected `mcp_config.json`, while preserving pre-sync `baseline_static_tokens` for accurate telemetry reporting.
 - **Protection, Official Marketplace Whitelist & Direct Skill Vaulting (`adapter.protection`):**
-  - **Self & Capability Protection (`protect_hooks_rules_agents`, default `true`):** `agy-lazy` itself (`self_plugin`) and any plugin containing hooks, rules, agents, sidecars, or themes (`has_hooks`, `has_rules`, `has_agents`, `has_sidecars`, `has_themes`) are never automatically disabled during `sync`.
-  - **Official Marketplace & OAuth/Managed MCP Whitelist (`whitelist_official_marketplace`, default `true`):** Plugins sourced from official marketplaces (`antigravity-plugins-official`, `antigravity-plugins-partners`) and MCP servers carrying OAuth or managed remote markers (such as `serverUrl`, `oauth`, or `authProviderType`), plus explicit operator allowlists (`protected_plugins`, `protected_servers`), are preserved in projected `mcp_config.json` and excluded from auto-disable (`official_marketplace`, `oauth_managed_mcp`, `explicit_plugin_allowlist`, `explicit_server_allowlist`).
+  - **Self & Capability Protection (`protect_hooks_rules_agents`, default `true`):** `agy-lazy` itself (`self_plugin`) and any plugin containing hooks, rules, agents, sidecars, or themes (`has_hooks`, `has_rules`, `has_agents`, `has_sidecars`, `has_themes`) are never automatically disabled during `sync`. Already-disabled plugins in `config.json` (`plugins.<name>.enabled == false`) or `agy plugin list` are excluded from discovery and capability scanning so `agy-lazy` never claims or mutates user-disabled plugins.
+  - **Official Marketplace & OAuth/Managed MCP Whitelist (`whitelist_official_marketplace`, default `true`):** Plugins sourced from official marketplaces (`antigravity-plugins-official`, `antigravity-plugins-partners`) and MCP servers carrying OAuth or managed remote markers (`serverUrl`, `oauth`, `authProviderType`, or any non-loopback `https://` URL without static auth headers `Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`), plus explicit operator allowlists (`protected_plugins`, `protected_servers`), are excluded from auto-disable and proxying (`official_marketplace`, `oauth_managed_mcp`, `explicit_plugin_allowlist`, `explicit_server_allowlist`). Protected plugins retain native ownership of their MCP servers: those servers are recorded in `whitelisted_servers`, excluded from `would_proxy_servers`, and never copied into top-level `mcp_config.json`.
   - **Reversible Direct Skill Vaulting (`vault_direct_skills`, default `true`):** Loose non-pinned skill directories directly under `skills` are copied into `<snapshot_dir>/vault/skills/<name>` with strict relative-path validation (rejecting `..`, leading `/` or `\`, `:`, and `\0`) and SHA-256 digest verification before any original directory is removed. `restore` verifies every `vault_entries[]` SHA-256 digest before restoring vaulted directories bit-for-bit.
 - **Zero-Mutation Dry-Run (`sync --dry-run`):**
   - `AdapterProjectionPort::dry_run_sync` returns a `SyncDryRunReport` describing `would_disable_plugins`, `protected_plugins`, `would_proxy_servers`, `whitelisted_servers`, `would_vault_skills`, estimated before/after tokens and savings, and `warnings` without mutating any config or snapshot file.
@@ -63,9 +63,9 @@ Plugin naming constraint: native Antigravity plugins forbid `antigravity-`, `gem
 
 ### 4. Schema Indexing, Caching & Lazy Downstream MCP Spawn
 
-- **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via live `tools/list` requests and writes discovered descriptors into `SchemaCache`.
+- **`agy-lazy index [--server <name>] [--force]`** probes downstream MCP servers via live `tools/list` requests and writes discovered descriptors into `SchemaCache`. When invoked via `agy-lazy sync --index`, indexing probes ONLY `would_proxy_servers` (skipping whitelisted and protected-plugin servers).
 - `discovery` caches downstream MCP tool descriptors (TTL: `schema_cache_ttl_sec`, default `3600`) so `lazy_find` and `lazy_inspect` do not spawn downstream MCP processes.
-- `router` spawns a downstream MCP server only on its first `lazy_call`, enforcing `max_concurrent_servers` (default `8`), `call_timeout_ms` (default `30000`), and idle shutdown after `idle_timeout_sec` (default `300`).
+- `router` spawns a downstream MCP server only on its first `lazy_call`, enforcing `max_concurrent_servers` (default `8`), `call_timeout_ms` (default `30000`), and idle shutdown after `idle_timeout_sec` (default `300`). On Windows, stdio transport resolves `PATHEXT` (`.cmd`/`.bat`/`.exe`) executables directly without shell injection (`[확인]`).
 - `serve` runs a background `idle_timeout_sec` reaper task that periodically calls `shutdown_idle()` without blocking MCP JSON-RPC stdio traffic.
 - **Resilient Third-Party `mcp_config.json` Discovery:**
   - Expands `${PLUGIN_ROOT}` placeholders inside plugin-scoped server commands, arguments, and environment values.

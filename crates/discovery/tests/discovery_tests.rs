@@ -6,8 +6,8 @@ use agy_lazy_discovery::{
     current_unix_sec, discover_direct_skill_dirs, estimate_tokens, is_official_marketplace,
     is_self_server, merge_inventory, parse_agy_plugin_list_json, parse_mcp_config,
     parse_mcp_config_detailed, parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
-    scan_plugin_capabilities, AntigravityDiscovery, CacheLookup, DiscoveryOptions,
-    PluginExternalMeta, SchemaCache, OFFICIAL_MARKETPLACES,
+    read_disabled_plugins_from_config, scan_plugin_capabilities, AntigravityDiscovery, CacheLookup,
+    DiscoveryOptions, PluginExternalMeta, SchemaCache, OFFICIAL_MARKETPLACES,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -866,4 +866,134 @@ fn discover_with_inventory_merges_hidden_skills_servers_and_hydrates_cache() {
     merge_inventory(&mut manual, &inventory);
     assert_eq!(manual.servers.len(), 1);
     assert_eq!(manual.skills.len(), 2);
+}
+
+#[test]
+fn read_disabled_plugins_and_skip_in_discovery_and_capabilities() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // Missing config.json -> empty set.
+    assert!(read_disabled_plugins_from_config(root).is_empty());
+
+    // Malformed config.json -> empty set (warn-and-continue).
+    write_file(&root.join("config.json"), "{ not valid json");
+    assert!(read_disabled_plugins_from_config(root).is_empty());
+
+    // Valid config.json disabling `off-cfg`.
+    write_file(
+        &root.join("config.json"),
+        r#"{
+          "plugins": {
+            "off-cfg": { "enabled": false },
+            "enabled-one": { "enabled": true },
+            "off-ext": { "enabled": true }
+          }
+        }"#,
+    );
+    let disabled = read_disabled_plugins_from_config(root);
+    assert_eq!(disabled.len(), 1);
+    assert!(disabled.contains("off-cfg"));
+
+    // Create three plugins: off-cfg (disabled in config.json), off-ext (disabled via external_meta),
+    // and enabled-one (active).
+    for name in ["off-cfg", "off-ext", "enabled-one"] {
+        write_file(
+            &root.join(format!("plugins/{name}/skills/{name}-skill/SKILL.md")),
+            &format!("---\nname: {name}-skill\ndescription: Skill for {name}\n---\nBody\n"),
+        );
+        write_file(
+            &root.join(format!("plugins/{name}/mcp_config.json")),
+            &format!(r#"{{ "mcpServers": {{ "{name}-srv": {{ "command": "node" }} }} }}"#),
+        );
+    }
+
+    // discover_sync skips `off-cfg`.
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: false,
+            include_global: true,
+            extra_skill_dirs: vec![],
+            extra_mcp_configs: vec![],
+            schema_cache_ttl_sec: 3600,
+        },
+        workspace_start_dir: None,
+        global_config_dir: Some(root.to_path_buf()),
+        cache_dir: None,
+        now_unix_sec: Some(1_000),
+    });
+    let bundle = discovery.discover_sync().expect("discover_sync ok");
+    let skill_names: Vec<&str> = bundle.skills.iter().map(|s| s.name.as_str()).collect();
+    assert!(!skill_names.contains(&"off-cfg-skill"));
+    assert!(skill_names.contains(&"enabled-one-skill"));
+    let server_names: Vec<&str> = bundle.servers.iter().map(|s| s.name.as_str()).collect();
+    assert!(!server_names.contains(&"off-cfg-srv"));
+    assert!(server_names.contains(&"enabled-one-srv"));
+
+    // scan_plugin_capabilities skips BOTH `off-cfg` (config.json) and `off-ext` (external_meta).
+    let mut ext = BTreeMap::new();
+    ext.insert(
+        "off-ext".to_string(),
+        PluginExternalMeta {
+            marketplace: Some("antigravity-plugins-official".to_string()),
+            enabled: Some(false),
+        },
+    );
+    let caps = scan_plugin_capabilities(root, &ext).expect("scan_plugin_capabilities ok");
+    let cap_names: Vec<&str> = caps.iter().map(|c| c.plugin_name.as_str()).collect();
+    assert_eq!(cap_names, vec!["enabled-one"]);
+}
+
+#[test]
+fn oauth_managed_broad_https_detection_respects_loopback_http_and_static_auth() {
+    let json = r#"{
+      "mcpServers": {
+        "remote-no-auth": { "url": "https://arbitrary.vendor.example/mcp" },
+        "remote-blank-auth": {
+          "url": "https://arbitrary.vendor.example/mcp",
+          "headers": { "X-Auth-Token": "   " }
+        },
+        "remote-authz": {
+          "url": "https://arbitrary.vendor.example/mcp",
+          "headers": { "Authorization": "Bearer static-tok" }
+        },
+        "remote-x-api-key": {
+          "url": "https://arbitrary.vendor.example/mcp",
+          "headers": { "x-api-key": "k1" }
+        },
+        "remote-api-key": {
+          "url": "https://arbitrary.vendor.example/mcp",
+          "headers": { "Api-Key": "k2" }
+        },
+        "remote-x-auth-token": {
+          "url": "https://arbitrary.vendor.example/mcp",
+          "headers": { "X-Auth-Token": "t3" }
+        },
+        "http-loopback": { "url": "http://127.0.0.1:8080/mcp" },
+        "http-remote": { "url": "http://plain.example.com/mcp" },
+        "https-localhost": { "url": "https://localhost:8443/mcp" },
+        "https-v4-loopback": { "url": "https://127.0.0.1:8443/mcp" },
+        "https-v6-loopback": { "url": "https://[::1]:8443/mcp" }
+      }
+    }"#;
+    let parsed = parse_mcp_config_detailed(json, "global", None).expect("parse ok");
+    let flag = |name: &str| {
+        parsed
+            .iter()
+            .find(|p| p.config.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .oauth_managed
+    };
+
+    assert!(flag("remote-no-auth"));
+    assert!(flag("remote-blank-auth"));
+    assert!(!flag("remote-authz"));
+    assert!(!flag("remote-x-api-key"));
+    assert!(!flag("remote-api-key"));
+    assert!(!flag("remote-x-auth-token"));
+    assert!(!flag("http-loopback"));
+    assert!(!flag("http-remote"));
+    assert!(!flag("https-localhost"));
+    assert!(!flag("https-v4-loopback"));
+    assert!(!flag("https-v6-loopback"));
 }

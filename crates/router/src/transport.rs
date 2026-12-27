@@ -81,7 +81,8 @@ impl StdioSession {
         env: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Self, AgyLazyError> {
-        let mut cmd = Command::new(command);
+        let resolved_command = resolve_spawn_command(command);
+        let mut cmd = Command::new(&resolved_command);
         cmd.args(args)
             .envs(env)
             .stdin(Stdio::piped())
@@ -783,6 +784,73 @@ impl McpTransportPort for LazyMcpTransport {
             session.shutdown().await;
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_command_with_env(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    let cmd_path = Path::new(command);
+    if cmd_path.components().count() > 1
+        || command.contains('/')
+        || command.contains('\\')
+        || cmd_path.is_file()
+    {
+        return OsString::from(command);
+    }
+
+    let Some(path_val) = path_var else {
+        return OsString::from(command);
+    };
+
+    let has_ext = cmd_path.extension().is_some();
+    let default_pathext = ".COM;.EXE;.BAT;.CMD";
+    let pathext_str = pathext_var
+        .and_then(|v| v.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_pathext);
+    let extensions: Vec<&str> = pathext_str
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for dir in std::env::split_paths(path_val) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(command);
+        if direct.is_file() {
+            return direct.into_os_string();
+        }
+        if !has_ext {
+            for ext in &extensions {
+                let candidate = dir.join(format!("{command}{ext}"));
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+
+    OsString::from(command)
+}
+
+#[cfg(windows)]
+fn resolve_spawn_command(command: &str) -> std::ffi::OsString {
+    let path_var = std::env::var_os("PATH");
+    let pathext_var = std::env::var_os("PATHEXT");
+    resolve_command_with_env(command, path_var.as_deref(), pathext_var.as_deref())
+}
+
+#[cfg(not(windows))]
+fn resolve_spawn_command(command: &str) -> std::ffi::OsString {
+    std::ffi::OsString::from(command)
 }
 
 fn build_initialize_request(id: u64) -> Value {
@@ -1775,5 +1843,37 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(tools[0].id, "mcp:stdio-idx:one");
         assert_eq!(tools[1].id, "mcp:stdio-idx:two");
         assert_eq!(transport.active_count().await, 0);
+    }
+
+    #[test]
+    fn resolve_command_with_env_resolves_pathext_without_shell() {
+        let base = std::env::temp_dir().join(format!(
+            "agy-lazy-pathext-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let empty_dir = base.join("empty");
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let cmd_file = bin_dir.join("npx-mock.cmd");
+        std::fs::write(&cmd_file, "@echo off\r\n").unwrap();
+
+        let path_var = std::env::join_paths([&empty_dir, &bin_dir]).unwrap();
+        let pathext_var = std::ffi::OsString::from(".exe;.cmd;.bat");
+
+        let resolved = resolve_command_with_env("npx-mock", Some(&path_var), Some(&pathext_var));
+        let explicit = "subdir/tool";
+        let resolved_explicit =
+            resolve_command_with_env(explicit, Some(&path_var), Some(&pathext_var));
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(resolved, cmd_file.into_os_string());
+        // Commands containing path separators are returned verbatim.
+        assert_eq!(resolved_explicit, std::ffi::OsString::from(explicit));
     }
 }

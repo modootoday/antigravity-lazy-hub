@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.3] - 2026-12-27
+
+Third prerelease candidate fixing 5 real-world global `sync --scope global --index` defects: skipping already-disabled plugins across discovery and capability scanning, broadening remote `https://` OAuth/managed MCP detection, eliminating plugin-owned server duplication and duplicate top-level `agy-lazy` entries, preserving pre-existing `disabled: true` top-level MCP servers, scoping `sync --index` strictly to `would_proxy_servers`, and resolving Windows `PATHEXT` executables without shell injection ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]]).
+
+### Fixed
+- **Already-Disabled Plugin Exclusion (`crates/discovery`, `crates/cli`):** added and exported `read_disabled_plugins_from_config(scope_dir)` reading `config.json` (`plugins.<name>.enabled == false`); skipped disabled plugins in `scan_scope`, `scan_plugin_capabilities` (also honoring `external_meta` `enabled: Some(false)` and manifest disabled flags), and `collect_disabled_plugins` (preserving entries already tracked in `prev_inventory.disabled_plugins`).
+- **Broadened Remote HTTPS OAuth/Managed Detection (`crates/discovery`):** replaced the static vendor suffix allowlist with automatic `oauth_managed` classification for any non-loopback `https://` server lacking static auth headers (`Authorization`, `X-API-Key`, `Api-Key`, `X-Auth-Token`, case-insensitive), while keeping loopback (`localhost`, `127.0.0.1`, `[::1]`, `::1`), `http://`, and static-auth servers proxyable.
+- **Native Ownership & Zero Duplication (`crates/agy-adapter`):** `evaluate_protection` now propagates protection reasons from any protected plugin to its MCP servers (adding them to `whitelisted_servers` and `keep_server_names`, excluding them from `would_proxy_servers`); `build_effective_keep_servers` filters strictly to top-level servers so plugin-owned servers (`workspace:plugin:*`, `global:plugin:*`) are never copied into top-level `mcp_config.json`; `render_plugins_config` reads `plan.pinned_servers` directly.
+- **Top-Level `disabled: true` Preservation & Meta-Server Deduplication (`crates/agy-adapter`):** `render_mcp_config` preserves existing top-level entries marked `disabled: true` verbatim across `sync`/`restore` and omits duplicate top-level `agy-lazy` on global scope when `plugins/agy-lazy/mcp_config.json` is already installed.
+- **Scoped `sync --index` (`crates/cli`):** added `compute_proxy_server_names` and `allowed_servers: Option<&BTreeSet<String>>` on `run_index` so `sync --index` probes ONLY `would_proxy_servers` (skipping whitelisted, protected-plugin, and pre-disabled servers).
+- **Windows `PATHEXT` Stdio Resolution (`crates/router`):** added shell-free `resolve_command_with_env` / `resolve_spawn_command` for `.COM`/`.EXE`/`.BAT`/`.CMD` executables inside `StdioSession::spawn`.
+- **Version SSOT:** bumped workspace package, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap/wrapper tests, bug report template placeholder, and `README.md` to `0.1.0-rc.3`.
+
 ## [0.1.0-rc.2] - 2026-12-27
 
 Second prerelease candidate hardening real-machine global `sync`/`restore` safety with plugin capability protection, official/partner marketplace & OAuth/managed MCP whitelisting, reversible direct skill vaulting, resilient third-party discovery, and zero-mutation `sync --dry-run` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]], [[change:agy-lazy/20261226233950]], [[evidence:agy-lazy/20261226233950]]).

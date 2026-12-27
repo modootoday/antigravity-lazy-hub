@@ -211,7 +211,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
         }
         Command::Index { server, force } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let summary = commands::run_index(&app, server, force).await?;
+            let summary = commands::run_index(&app, server, force, None).await?;
             commands::write_json_stdout(&summary)
         }
         Command::Sync {
@@ -232,7 +232,9 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             }
             let mut app = runtime::AppRuntime::load(workspace.clone(), cli.config.clone())?;
             if index {
-                let summary = commands::run_index(&app, None, false).await?;
+                let proxy_names =
+                    commands::compute_proxy_server_names(&app, scope.into(), config_root.clone())?;
+                let summary = commands::run_index(&app, None, false, Some(&proxy_names)).await?;
                 tracing::info!(
                     probed_servers = summary.probed_servers,
                     skipped_fresh = summary.skipped_fresh,

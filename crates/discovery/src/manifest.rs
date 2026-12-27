@@ -5,22 +5,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Known managed MCP endpoint hosts that default to OAuth/managed auth when no explicit
-/// static credential header (`Authorization`, `X-API-Key`, `Api-Key`) is configured.
-const MANAGED_MCP_HOST_SUFFIXES: &[&str] = &[
-    "googleapis.com",
-    "cloudflare.com",
-    "githubcopilot.com",
-    "notion.com",
-    "linear.app",
-    "figma.com",
-    "supabase.com",
-    "atlassian.com",
-    "stripe.com",
-    "vercel.com",
-    "sentry.io",
-];
-
 /// Parsed MCP server entry along with whether it carries OAuth/managed MCP markers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedMcpServer {
@@ -171,7 +155,7 @@ pub fn parse_mcp_config_detailed(
                     oauth_managed,
                 )
             }
-            (false, url_present, server_url_present) => {
+            (false, _url_present, server_url_present) => {
                 let field = if server_url_present {
                     "serverUrl"
                 } else {
@@ -185,9 +169,11 @@ pub fn parse_mcp_config_detailed(
                     )));
                 }
                 let headers = parse_string_map(spec.get("headers"), name, "headers")?;
-                let managed_host = url_present && is_managed_http_endpoint(&url, &headers);
-                let oauth_managed =
-                    server_url_present || has_oauth_obj || has_auth_provider || managed_host;
+                let remote_https_no_auth = is_remote_https_without_static_auth(&url, &headers);
+                let oauth_managed = server_url_present
+                    || has_oauth_obj
+                    || has_auth_provider
+                    || remote_https_no_auth;
                 (
                     McpTransportKind::StreamableHttp { url, headers },
                     oauth_managed,
@@ -222,19 +208,19 @@ fn expand_plugin_root(input: &str, plugin_root: Option<&Path>) -> String {
     input.replace("${PLUGIN_ROOT}", root_str.as_ref())
 }
 
-fn is_managed_http_endpoint(url: &str, headers: &BTreeMap<String, String>) -> bool {
-    if has_explicit_static_auth(headers) {
+fn is_remote_https_without_static_auth(url: &str, headers: &BTreeMap<String, String>) -> bool {
+    if !url.starts_with("https://") || has_explicit_static_auth(headers) {
         return false;
     }
     let Some(host) = extract_url_host(url) else {
         return false;
     };
+    !is_loopback_host(host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    MANAGED_MCP_HOST_SUFFIXES.iter().any(|suffix| {
-        lower == *suffix
-            || (lower.ends_with(suffix)
-                && lower.as_bytes().get(lower.len() - suffix.len() - 1) == Some(&b'.'))
-    })
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
 fn has_explicit_static_auth(headers: &BTreeMap<String, String>) -> bool {
@@ -243,7 +229,10 @@ fn has_explicit_static_auth(headers: &BTreeMap<String, String>) -> bool {
             return false;
         }
         let lower = k.to_ascii_lowercase();
-        lower == "authorization" || lower == "x-api-key" || lower == "api-key"
+        matches!(
+            lower.as_str(),
+            "authorization" | "x-api-key" | "api-key" | "x-auth-token"
+        )
     })
 }
 

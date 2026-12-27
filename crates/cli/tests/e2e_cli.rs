@@ -1681,8 +1681,22 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
     fs::create_dir_all(&plugins_root).unwrap();
     fs::create_dir_all(&config_dir).unwrap();
 
-    // 1. Self plugin (must never be disabled)
-    fs::create_dir_all(plugins_root.join("agy-lazy")).unwrap();
+    // 1. Self plugin with mcp_config.json (must never be disabled; omits duplicate top-level agy-lazy)
+    let self_plugin = plugins_root.join("agy-lazy");
+    fs::create_dir_all(&self_plugin).unwrap();
+    fs::write(
+        self_plugin.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "hub": {
+                    "command": "node",
+                    "args": ["/plugins/agy-lazy/scripts/agy-lazy-mcp.mjs", "serve"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     // 2. Pure skill plugin (MUST be disabled)
     write_plugin_skill(
@@ -1692,10 +1706,56 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
     );
 
     // 3. Capability-protected plugins (hooks / rules / agents / sidecars / themes)
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
     let hooked = plugins_root.join("hooked-plugin");
     write_plugin_skill(&hooked, "hooked-skill", "Plugin with hooks.");
     fs::create_dir_all(hooked.join("hooks")).unwrap();
     fs::write(hooked.join("hooks").join("hooks.json"), "{}\n").unwrap();
+    fs::write(
+        hooked.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "hooked-srv": {
+                    "command": current_exe,
+                    "args": [],
+                    "env": {
+                        MOCK_ENV_FLAG: "1",
+                        MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3b. Pre-disabled plugin in config.json (must be skipped entirely)
+    let pre_disabled = plugins_root.join("pre-disabled-plugin");
+    write_plugin_skill(
+        &pre_disabled,
+        "pre-disabled-skill",
+        "Already disabled plugin.",
+    );
+    fs::write(
+        pre_disabled.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "pre-disabled-srv": {
+                    "command": current_exe,
+                    "args": [],
+                    "env": {
+                        MOCK_ENV_FLAG: "1",
+                        MOCK_SPAWN_LOG_ENV: spawn_log.to_string_lossy().into_owned()
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     let ruled = plugins_root.join("ruled-plugin");
     write_plugin_skill(&ruled, "ruled-skill", "Plugin with rules.");
@@ -1724,7 +1784,7 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
     fs::create_dir_all(theme.join("themes")).unwrap();
     fs::write(theme.join("themes").join("dark.json"), "{}\n").unwrap();
 
-    // 4. OAuth / serverUrl managed MCP plugin (protected + server kept natively)
+    // 4. OAuth / serverUrl managed MCP plugin (protected + native ownership, not duplicated)
     let oauth_plugin = plugins_root.join("oauth-mcp-plugin");
     write_plugin_skill(&oauth_plugin, "oauth-skill", "Plugin with OAuth MCP.");
     fs::write(
@@ -1733,6 +1793,26 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
             "mcpServers": {
                 "oauth-remote": {
                     "serverUrl": "http://127.0.0.1:1/mcp"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 4b. Remote https:// plugin server with url only (no static auth headers -> oauth_managed_mcp)
+    let https_oauth_plugin = plugins_root.join("https-oauth-plugin");
+    write_plugin_skill(
+        &https_oauth_plugin,
+        "https-oauth-skill",
+        "Plugin with remote HTTPS MCP without static auth.",
+    );
+    fs::write(
+        https_oauth_plugin.join("mcp_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                "https-oauth-remote": {
+                    "url": "https://remote-vendor.example.com/mcp"
                 }
             }
         }))
@@ -1757,12 +1837,13 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
     fs::write(loose_refs_dir.join("notes.md"), &orig_loose_ref_md).unwrap();
 
     // 7. Global configs (mcp_config.json, skills.json, plugins.json, config.json)
-    let current_exe = std::env::current_exe()
-        .expect("current_exe")
-        .to_string_lossy()
-        .into_owned();
     let orig_mcp = serde_json::to_vec_pretty(&json!({
         "mcpServers": {
+            "GitKraken": {
+                "command": "gk",
+                "args": ["mcp"],
+                "disabled": true
+            },
             "global-mock": {
                 "command": current_exe,
                 "args": [],
@@ -1800,11 +1881,13 @@ fn test_rc2_mixed_env_dry_run_vault_and_tamper_restore() {
             "agy-lazy": { "enabled": true },
             "pure-skills": { "enabled": true },
             "hooked-plugin": { "enabled": true },
+            "pre-disabled-plugin": { "enabled": false },
             "ruled-plugin": { "enabled": true },
             "agent-plugin": { "enabled": true },
             "sidecar-plugin": { "enabled": true },
             "theme-plugin": { "enabled": true },
             "oauth-mcp-plugin": { "enabled": true },
+            "https-oauth-plugin": { "enabled": true },
             "explicit-keep": { "enabled": true }
         }
     }))
@@ -1919,18 +2002,42 @@ promote_after_searches = 3
     for protected in [
         "agy-lazy",
         "hooked-plugin",
+        "pre-disabled-plugin",
         "ruled-plugin",
         "agent-plugin",
         "sidecar-plugin",
         "theme-plugin",
         "oauth-mcp-plugin",
+        "https-oauth-plugin",
         "explicit-keep",
     ] {
         assert!(
             !would_disable.contains(&protected),
-            "protected plugin '{protected}' must never appear in would_disable_plugins: {report}"
+            "protected/pre-disabled plugin '{protected}' must never appear in would_disable_plugins: {report}"
         );
     }
+
+    let protected_plugin_names: Vec<&str> = report["protected_plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["plugin_name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !protected_plugin_names.contains(&"pre-disabled-plugin"),
+        "pre-disabled plugin must not appear in protected_plugins: {report}"
+    );
+    let https_plugin_rec = report["protected_plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["plugin_name"] == "https-oauth-plugin")
+        .expect("https-oauth-plugin must be protected");
+    assert!(https_plugin_rec["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "oauth_managed_mcp"));
 
     let would_vault: Vec<&str> = report["would_vault_skills"]
         .as_array()
@@ -1957,6 +2064,18 @@ promote_after_searches = 3
         whitelisted.contains(&"oauth-remote"),
         "expected oauth-remote in whitelisted_servers: {report}"
     );
+    assert!(
+        whitelisted.contains(&"https-oauth-remote"),
+        "expected https-oauth-remote in whitelisted_servers: {report}"
+    );
+    assert!(
+        whitelisted.contains(&"hooked-srv"),
+        "expected hooked-srv in whitelisted_servers: {report}"
+    );
+    assert!(
+        !whitelisted.contains(&"pre-disabled-srv"),
+        "pre-disabled-srv must not appear in whitelisted_servers: {report}"
+    );
 
     let would_proxy: Vec<&str> = report["would_proxy_servers"]
         .as_array()
@@ -1964,9 +2083,10 @@ promote_after_searches = 3
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(
-        would_proxy.contains(&"global-mock"),
-        "expected global-mock in would_proxy_servers: {report}"
+    assert_eq!(
+        would_proxy,
+        vec!["global-mock"],
+        "only global-mock should be proxied: {report}"
     );
 
     // Zero mutation check after `--dry-run`
@@ -2022,6 +2142,10 @@ promote_after_searches = 3
     let proj_cfg: Value =
         serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
     assert_eq!(proj_cfg["plugins"]["pure-skills"]["enabled"], json!(false));
+    assert_eq!(
+        proj_cfg["plugins"]["pre-disabled-plugin"]["enabled"],
+        json!(false)
+    );
     for protected in [
         "agy-lazy",
         "hooked-plugin",
@@ -2030,6 +2154,7 @@ promote_after_searches = 3
         "sidecar-plugin",
         "theme-plugin",
         "oauth-mcp-plugin",
+        "https-oauth-plugin",
         "explicit-keep",
     ] {
         assert_eq!(
@@ -2039,12 +2164,29 @@ promote_after_searches = 3
         );
     }
 
+    // sync --index must probe ONLY would_proxy_servers (global-mock == 1 spawn).
+    assert_eq!(
+        count_spawns(&spawn_log),
+        1,
+        "sync --index must only probe would_proxy_servers (not whitelisted, protected, or pre-disabled)"
+    );
+
     let proj_mcp: Value =
         serde_json::from_slice(&fs::read(global_root.join("mcp_config.json")).unwrap()).unwrap();
     let mcp_servers = proj_mcp["mcpServers"].as_object().unwrap();
-    assert!(mcp_servers.contains_key("agy-lazy"));
+    assert!(
+        !mcp_servers.contains_key("agy-lazy"),
+        "global sync must omit duplicate top-level agy-lazy when plugins/agy-lazy/mcp_config.json exists"
+    );
     assert!(mcp_servers.contains_key("pinned-keep-srv"));
-    assert!(mcp_servers.contains_key("oauth-remote"));
+    assert_eq!(
+        mcp_servers["GitKraken"],
+        json!({ "command": "gk", "args": ["mcp"], "disabled": true })
+    );
+    assert!(!mcp_servers.contains_key("oauth-remote"));
+    assert!(!mcp_servers.contains_key("https-oauth-remote"));
+    assert!(!mcp_servers.contains_key("hooked-srv"));
+    assert!(!mcp_servers.contains_key("pre-disabled-srv"));
     assert!(!mcp_servers.contains_key("global-mock"));
 
     // Loose direct skill was vaulted and removed from active skills/
