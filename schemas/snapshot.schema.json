@@ -92,6 +92,29 @@
         }
       },
       "default": []
+    },
+    "vault_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["link_type", "relative_path", "target_path"],
+        "additionalProperties": false,
+        "properties": {
+          "link_type": {
+            "type": "string",
+            "enum": ["junction", "symlink"]
+          },
+          "relative_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_path": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "default": []
     }
   }
 }

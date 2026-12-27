@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/optimization-plan.schema.json",
+  "title": "agy-lazy Optimization Plan Schema",
+  "description": "Canonical Draft 2020-12 contract for session-boundary-only Exponential-Decay LFU OptimizationPlan and OptimizationRecommendation snapshots.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "half_life_days",
+    "demote_after_idle_days",
+    "promote_score_threshold",
+    "apply_timing",
+    "current_pinned_tokens",
+    "projected_pinned_tokens",
+    "max_pinned_tokens",
+    "inversion_detected",
+    "baseline_net_savings_ratio",
+    "recommendations"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "half_life_days": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "demote_after_idle_days": {
+      "type": "number",
+      "minimum": 1
+    },
+    "promote_score_threshold": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "apply_timing": {
+      "type": "string",
+      "const": "session_boundary"
+    },
+    "current_pinned_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "projected_pinned_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_pinned_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "inversion_detected": {
+      "type": "boolean"
+    },
+    "baseline_net_savings_ratio": {
+      "type": "number"
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/optimizationRecommendation"
+      }
+    }
+  },
+  "$defs": {
+    "optimizationRecommendation": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "action",
+        "current_tier",
+        "target_tier",
+        "decayed_score",
+        "raw_hits",
+        "call_count",
+        "last_used_at",
+        "idle_days",
+        "estimated_tokens",
+        "estimated_savings_delta_tokens",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["skill", "mcp_tool"]
+        },
+        "action": {
+          "type": "string",
+          "enum": ["promote", "demote"]
+        },
+        "current_tier": {
+          "type": "string",
+          "enum": ["pinned", "lazy", "excluded"]
+        },
+        "target_tier": {
+          "type": "string",
+          "enum": ["pinned", "lazy", "excluded"]
+        },
+        "decayed_score": {
+          "type": "number",
+          "minimum": 0
+        },
+        "raw_hits": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "call_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_used_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "idle_days": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "estimated_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_savings_delta_tokens": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

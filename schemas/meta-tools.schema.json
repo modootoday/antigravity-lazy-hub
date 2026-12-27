@@ -64,6 +64,11 @@
         "cursor": {
           "type": "string",
           "description": "Opaque pagination cursor returned by a previous lazy_find response."
+        },
+        "include_schema": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include stripped, size-bounded input_schema inline to avoid a separate lazy_inspect call."
         }
       }
     },
@@ -91,6 +96,10 @@
         "estimated_tokens": {
           "type": "integer",
           "minimum": 0
+        },
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
@@ -154,7 +163,6 @@
     },
     "lazyCallInput": {
       "type": "object",
-      "required": ["id", "arguments"],
       "additionalProperties": false,
       "properties": {
         "id": {
@@ -165,13 +173,45 @@
           "type": "object",
           "additionalProperties": true
         },
+        "pipeline": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sandboxed Lua 5.4 pipeline script invoking call(id, args); mutually exclusive with id and arguments."
+        },
+        "select": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "maxItems": 32,
+          "description": "Optional dot-path selectors for OutputGuard projection."
+        },
+        "max_result_chars": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 65536,
+          "default": 16384
+        },
         "timeout_ms": {
           "type": "integer",
           "minimum": 100,
           "maximum": 300000,
           "default": 30000
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": ["id", "arguments"],
+          "not": { "required": ["pipeline"] }
+        },
+        {
+          "required": ["pipeline"],
+          "not": {
+            "anyOf": [
+              { "required": ["id"] },
+              { "required": ["arguments"] }
+            ]
+          }
+        }
+      ]
     },
     "skillCallContent": {
       "type": "object",
@@ -201,7 +241,10 @@
         "content": {},
         "error": { "$ref": "#/$defs/errorEnvelope" },
         "latency_ms": { "type": "integer", "minimum": 0 },
-        "spawned_cold": { "type": "boolean" }
+        "spawned_cold": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "offloaded_path": { "type": "string", "minLength": 1 },
+        "original_chars": { "type": "integer", "minimum": 0 }
       },
       "allOf": [
         {
