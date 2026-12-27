@@ -232,4 +232,57 @@ mod tests {
             ErrorCode::ConfigInvalid
         );
     }
+
+    #[test]
+    fn builder_forwards_normalized_markers_and_active_profile() {
+        use std::sync::{Arc, Mutex};
+
+        struct CapturingPolicy {
+            seen: Arc<Mutex<Vec<PolicyContext>>>,
+        }
+
+        impl PolicyEnginePort for CapturingPolicy {
+            fn classify(&self, _item: &PolicyItemView, ctx: &PolicyContext) -> PinTier {
+                self.seen.lock().unwrap().push(ctx.clone());
+                PinTier::Lazy
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = CapturingPolicy {
+            seen: Arc::clone(&seen),
+        };
+
+        let engine = PinningEngine::new(PinningConfig::default(), 3, 5)
+            .with_workspace_markers(vec![
+                "firebase.json".to_string(),
+                " Cargo.toml ".to_string(),
+                "Cargo.toml".to_string(),
+                "   ".to_string(),
+            ])
+            .with_active_profile(Some("  Rust-Core ".to_string()));
+
+        let items = vec![make_item("tool:a", 100, 1)];
+        let _ = engine.classify_all(&items, Some(&policy));
+
+        {
+            let captured = seen.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0].workspace_markers,
+                vec!["Cargo.toml".to_string(), "firebase.json".to_string()]
+            );
+            assert_eq!(captured[0].active_profile.as_deref(), Some("rust-core"));
+        }
+
+        // Blank profile normalizes to None; default engine sends empty markers and None.
+        let engine_blank = PinningEngine::new(PinningConfig::default(), 3, 5)
+            .with_active_profile(Some("   ".to_string()));
+        let _ = engine_blank.classify_all(&items, Some(&policy));
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].workspace_markers.is_empty());
+        assert_eq!(captured[1].active_profile, None);
+    }
 }

@@ -7,6 +7,7 @@
 //! stdlib restrictions, instruction count hooks, and memory limits. Always fails
 //! closed to `PinTier::Lazy` via [`PolicyEnginePort`].
 
+mod pipeline;
 mod sandbox;
 
 use agy_lazy_contracts::{
@@ -18,6 +19,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+pub use pipeline::{
+    LuaPipelineExecutor, PipelineLimits, PipelineResult, DEFAULT_PIPELINE_MAX_CALLS,
+    DEFAULT_PIPELINE_MAX_RESULT_BYTES, DEFAULT_PIPELINE_MAX_VALUE_DEPTH, MAX_PIPELINE_MAX_CALLS,
+    MAX_PIPELINE_MAX_RESULT_BYTES, MAX_PIPELINE_MAX_VALUE_DEPTH,
+};
 pub use sandbox::validate_lua_policy_config;
 
 /// Thread-safe, sandboxed Lua 5.4 implementation of [`PolicyEnginePort`].
