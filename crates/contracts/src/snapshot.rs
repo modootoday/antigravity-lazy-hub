@@ -196,6 +196,18 @@ pub struct VaultSnapshotEntry {
     pub backed_up_at: DateTime<Utc>,
 }
 
+/// Target for surgical sub-plugin skill vaulting inside an enabled protected plugin.
+///
+/// When `skill_dir` is `None`, the entire `plugins/<plugin_name>/skills` directory is vaulted
+/// (flat-root layouts such as `SKILL.md` directly under `skills/`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSkillVaultTarget {
+    pub plugin_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_dir: Option<String>,
+}
+
 /// Zero-mutation preview report returned by `AdapterProjectionPort::dry_run_sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +218,8 @@ pub struct SyncDryRunReport {
     pub would_proxy_servers: Vec<String>,
     pub whitelisted_servers: Vec<WhitelistedServerRecord>,
     pub would_vault_skills: Vec<String>,
+    #[serde(default)]
+    pub would_vault_plugin_skills: Vec<String>,
     #[serde(default)]
     pub would_vault_links: Vec<VaultLinkEntry>,
     pub estimated_tokens_before: u64,
@@ -366,6 +380,8 @@ pub struct ProjectionPlan {
     pub whitelisted_servers: Vec<WhitelistedServerRecord>,
     #[serde(default)]
     pub vault_skill_dirs: Vec<String>,
+    #[serde(default)]
+    pub vault_plugin_skill_targets: Vec<PluginSkillVaultTarget>,
     #[serde(default)]
     pub vault_link_dirs: Vec<String>,
 }

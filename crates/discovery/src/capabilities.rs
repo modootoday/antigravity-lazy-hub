@@ -1,6 +1,6 @@
 use crate::frontmatter::parse_err;
 use crate::manifest::parse_mcp_config_detailed;
-use agy_lazy_contracts::{AgyLazyError, PluginCapabilitySummary};
+use agy_lazy_contracts::{AgyLazyError, PluginCapabilitySummary, PluginSkillVaultTarget};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -543,6 +543,20 @@ fn sorted_child_dirs(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
     Ok(dirs)
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn is_plain_dir_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -551,4 +565,138 @@ fn is_plain_dir_name(name: &str) -> bool {
         && !name.contains('\\')
         && !name.contains(':')
         && !name.contains('\0')
+}
+
+/// Discovers non-symlink skill targets inside enabled candidate plugins for surgical
+/// sub-plugin skill vaulting (`plugins/<P>/skills/<dir>/SKILL.md` or flat-root
+/// `plugins/<P>/skills/SKILL.md`). Never emits targets for `"agy-lazy"` or excluded plugins.
+pub fn discover_plugin_skill_vault_targets(
+    config_root: &Path,
+    candidate_plugins: &[String],
+    exclude_plugins: &[String],
+) -> Vec<PluginSkillVaultTarget> {
+    let excluded: BTreeSet<&str> = exclude_plugins.iter().map(|s| s.trim()).collect();
+    let mut targets = Vec::new();
+    let mut seen_plugins = BTreeSet::new();
+
+    for raw_name in candidate_plugins {
+        let plugin_name = raw_name.trim();
+        if !is_plain_dir_name(plugin_name)
+            || plugin_name == "agy-lazy"
+            || excluded.contains(plugin_name)
+            || !seen_plugins.insert(plugin_name.to_string())
+        {
+            continue;
+        }
+        let plugin_dir = config_root.join("plugins").join(plugin_name);
+        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+            continue;
+        }
+        let skills_dir = plugin_dir.join("skills");
+        let Ok(skills_meta) = fs::symlink_metadata(&skills_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&skills_meta) || !skills_meta.file_type().is_dir() {
+            continue;
+        }
+
+        // Flat-root plugin skills directory (e.g. `android-cli-plugin/skills/SKILL.md`).
+        let flat_skill_md = skills_dir.join("SKILL.md");
+        if fs::symlink_metadata(&flat_skill_md)
+            .is_ok_and(|m| !is_reparse_or_symlink(&m) && m.file_type().is_file())
+        {
+            targets.push(PluginSkillVaultTarget {
+                plugin_name: plugin_name.to_string(),
+                skill_dir: None,
+            });
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(&skills_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(skill_dir) = name_os.to_str() else {
+                continue;
+            };
+            if !is_plain_dir_name(skill_dir) {
+                continue;
+            }
+            let child_path = entry.path();
+            let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&child_meta) || !child_meta.file_type().is_dir() {
+                continue;
+            }
+            let child_skill_md = child_path.join("SKILL.md");
+            if fs::symlink_metadata(&child_skill_md)
+                .is_ok_and(|m| !is_reparse_or_symlink(&m) && m.file_type().is_file())
+            {
+                targets.push(PluginSkillVaultTarget {
+                    plugin_name: plugin_name.to_string(),
+                    skill_dir: Some(skill_dir.to_string()),
+                });
+            }
+        }
+    }
+
+    targets.sort();
+    targets
+}
+
+/// Measures markdown files inside `plugins/<P>/rules/` for each enabled plugin
+/// without following symlinks/reparse points. Returns sorted `(plugin_name, file_count, total_bytes)`.
+pub fn measure_plugin_rules_bytes(
+    config_root: &Path,
+    enabled_plugins: &[String],
+) -> Vec<(String, usize, u64)> {
+    let mut results = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw_name in enabled_plugins {
+        let plugin_name = raw_name.trim();
+        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name.to_string()) {
+            continue;
+        }
+        let rules_dir = config_root.join("plugins").join(plugin_name).join("rules");
+        let Ok(meta) = fs::symlink_metadata(&rules_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+            continue;
+        }
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        sum_rule_files_recursive(&rules_dir, &mut count, &mut bytes);
+        if bytes > 0 {
+            results.push((plugin_name.to_string(), count, bytes));
+        }
+    }
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+
+fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            sum_rule_files_recursive(&path, count, bytes);
+        } else if meta.file_type().is_file() {
+            *count += 1;
+            *bytes = bytes.saturating_add(meta.len());
+        }
+    }
 }

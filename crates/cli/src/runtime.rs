@@ -678,7 +678,9 @@ pub fn resolve_oauth_auth_dir(workspace: &Path) -> PathBuf {
 }
 
 /// Ensures every entry in `inventory.vaulted_skills` is present in `inventory.skills`
-/// with its full runbook body and references loaded from `<snapshot_dir>/<vault_rel_path>/SKILL.md`.
+/// with its full runbook body and references loaded from `<snapshot_dir>/<vault_rel_path>`.
+/// Supports both direct skills (`skills/<dir>`) and surgical plugin skill vaults
+/// (`plugins/<plugin>/skills/<dir>` and flat-root `plugins/<plugin>/skills`).
 /// Existing non-empty entries are deduplicated without duplication; path escapes are rejected.
 fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path, source: &str) {
     if inventory.vaulted_skills.is_empty() {
@@ -691,13 +693,6 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
     }
 
     for vaulted in &inventory.vaulted_skills {
-        let default_id = format!("skill:{}", vaulted.name);
-        if let Some(&existing_idx) = skill_idx_by_id.get(&default_id) {
-            if !inventory.skills[existing_idx].body.trim().is_empty() {
-                continue;
-            }
-        }
-
         let Some(vault_skill_dir) = resolve_vault_skill_dir(snapshot_dir, &vaulted.vault_rel_path)
         else {
             tracing::warn!(
@@ -708,64 +703,105 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
             continue;
         };
 
-        let skill_md_path = vault_skill_dir.join("SKILL.md");
-        let raw = match fs::read_to_string(&skill_md_path) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(
-                    dir_name = %vaulted.dir_name,
-                    path = %skill_md_path.display(),
-                    error = %err,
-                    "failed to read vaulted SKILL.md"
-                );
-                continue;
+        let norm_src = vaulted.source_rel_path.replace('\\', "/");
+        let plugin_owner = norm_src
+            .strip_prefix("plugins/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|name| !name.is_empty());
+        let effective_source = match plugin_owner {
+            Some(plugin) => format!("{source}:plugin:{plugin}"),
+            None => source.to_string(),
+        };
+
+        let mut skill_md_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
+        if vault_skill_dir.join("SKILL.md").is_file() {
+            skill_md_dirs.push((vault_skill_dir.clone(), Some(vaulted.name.clone())));
+        }
+        // Flat-root plugin vaults (e.g. `android-cli-plugin/skills`) may also contain child skill dirs.
+        if plugin_owner.is_some() && norm_src.ends_with("/skills") {
+            if let Ok(entries) = fs::read_dir(&vault_skill_dir) {
+                let mut child_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join("SKILL.md").is_file())
+                    .collect();
+                child_dirs.sort();
+                for child in child_dirs {
+                    let fallback = child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    skill_md_dirs.push((child, fallback));
+                }
             }
-        };
+        }
 
-        let fm = match parse_skill_markdown(&raw) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                tracing::warn!(
-                    dir_name = %vaulted.dir_name,
-                    path = %skill_md_path.display(),
-                    error = %err,
-                    "failed to parse vaulted SKILL.md"
-                );
-                continue;
+        for (dir, fallback_name) in skill_md_dirs {
+            let skill_md_path = dir.join("SKILL.md");
+            let raw = match fs::read_to_string(&skill_md_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::warn!(
+                        dir_name = %vaulted.dir_name,
+                        path = %skill_md_path.display(),
+                        error = %err,
+                        "failed to read vaulted SKILL.md"
+                    );
+                    continue;
+                }
+            };
+
+            let fm = match parse_skill_markdown(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        dir_name = %vaulted.dir_name,
+                        path = %skill_md_path.display(),
+                        error = %err,
+                        "failed to parse vaulted SKILL.md"
+                    );
+                    continue;
+                }
+            };
+
+            let name = fm
+                .name
+                .or(fallback_name)
+                .unwrap_or_else(|| vaulted.name.clone());
+            let id = match plugin_owner {
+                Some(plugin) => format!("skill:{plugin}:{name}"),
+                None => format!("skill:{name}"),
+            };
+            let description = if fm.description.is_empty() && dir == vault_skill_dir {
+                vaulted.description.clone()
+            } else {
+                fm.description
+            };
+            let references = list_vault_references(&dir);
+            let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
+            let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
+
+            let hydrated = SkillDescriptor {
+                id: id.clone(),
+                name,
+                source: effective_source.clone(),
+                summary,
+                description,
+                body: fm.body,
+                references,
+                tags: fm.tags,
+                estimated_tokens,
+            };
+
+            if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
+                if inventory.skills[existing_idx].body.trim().is_empty() {
+                    inventory.skills[existing_idx] = hydrated;
+                }
+            } else {
+                let new_idx = inventory.skills.len();
+                inventory.skills.push(hydrated);
+                skill_idx_by_id.insert(id, new_idx);
             }
-        };
-
-        let name = fm.name.unwrap_or_else(|| vaulted.name.clone());
-        let id = format!("skill:{name}");
-        let description = if fm.description.is_empty() {
-            vaulted.description.clone()
-        } else {
-            fm.description
-        };
-        let references = list_vault_references(&vault_skill_dir);
-        let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
-        let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
-
-        let hydrated = SkillDescriptor {
-            id: id.clone(),
-            name,
-            source: source.to_string(),
-            summary,
-            description,
-            body: fm.body,
-            references,
-            tags: fm.tags,
-            estimated_tokens,
-        };
-
-        if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
-            if inventory.skills[existing_idx].body.trim().is_empty() {
-                inventory.skills[existing_idx] = hydrated;
-            }
-        } else {
-            let new_idx = inventory.skills.len();
-            inventory.skills.push(hydrated);
-            skill_idx_by_id.insert(id, new_idx);
         }
     }
 }

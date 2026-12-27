@@ -41,14 +41,15 @@ pub use ports::{
     McpCallOutcome, McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
 };
 pub use snapshot::{
-    validate_snapshot_id, ManagedInventory, PluginCapabilitySummary, ProjectionPlan,
-    ProjectionScope, ProtectedPluginRecord, ProtectionReason, SnapshotEntry, SnapshotManifest,
-    SnapshotSummary, SyncDryRunReport, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
-    VaultedSkillEntry, WhitelistedServerRecord, INVENTORY_SCHEMA_VERSION,
+    validate_snapshot_id, ManagedInventory, PluginCapabilitySummary, PluginSkillVaultTarget,
+    ProjectionPlan, ProjectionScope, ProtectedPluginRecord, ProtectionReason, SnapshotEntry,
+    SnapshotManifest, SnapshotSummary, SyncDryRunReport, VaultLinkEntry, VaultLinkKind,
+    VaultSnapshotEntry, VaultedSkillEntry, WhitelistedServerRecord, INVENTORY_SCHEMA_VERSION,
     SNAPSHOT_MANIFEST_VERSION,
 };
 pub use telemetry::{
-    ApplyTiming, OptimizationAction, OptimizationPlan, OptimizationRecommendation, PinCandidate,
-    TelemetryBreakdown, TelemetryReport, OPTIMIZATION_PLAN_SCHEMA_VERSION,
-    TELEMETRY_SCHEMA_VERSION,
+    ApplyTiming, KvCacheCostAnalysis, OptimizationAction, OptimizationPlan,
+    OptimizationRecommendation, PinCandidate, PromptAuditReport, PromptBudgetBreakdown,
+    ServerHealthEntry, TelemetryBreakdown, TelemetryReport, TokenHogCategory, TokenHogEntry,
+    AUDIT_REPORT_SCHEMA_VERSION, OPTIMIZATION_PLAN_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
 };

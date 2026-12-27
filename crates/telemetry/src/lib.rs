@@ -3,11 +3,13 @@
 
 //! Net token savings calculator, break-even estimator, token estimator, and JSONL reporter.
 
+mod audit;
 mod calculator;
 mod estimator;
 mod jsonl_sink;
 mod optimizer;
 
+pub use audit::{PromptAuditCalculator, PromptAuditInput, DEFAULT_CACHE_READ_DISCOUNT};
 pub use calculator::{compute_break_even_turn, TelemetryCalculator, TelemetryInput};
 pub use estimator::{estimate_json_tokens, estimate_text_tokens};
 pub use jsonl_sink::JsonlTelemetrySink;

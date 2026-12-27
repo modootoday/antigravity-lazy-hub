@@ -1514,6 +1514,7 @@ data: \"result\":{\"ok\":true}}\n\
             idle_timeout_sec: 0,
             call_timeout_ms: 5_000,
             max_concurrent_servers: 2,
+            ..McpProxyConfig::default()
         })
         .unwrap();
 
@@ -1560,6 +1561,7 @@ data: \"result\":{\"ok\":true}}\n\
             idle_timeout_sec: 300,
             call_timeout_ms: 5_000,
             max_concurrent_servers: 1,
+            ..McpProxyConfig::default()
         })
         .unwrap();
 
@@ -1656,6 +1658,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             idle_timeout_sec: 0,
             call_timeout_ms: 10_000,
             max_concurrent_servers: 2,
+            ..McpProxyConfig::default()
         })
         .unwrap();
 
@@ -1845,6 +1848,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             idle_timeout_sec: 300,
             call_timeout_ms: 5_000,
             max_concurrent_servers: 1,
+            ..McpProxyConfig::default()
         })
         .unwrap();
 

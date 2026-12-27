@@ -172,6 +172,19 @@ enum Command {
         turns: Option<u64>,
     },
 
+    /// Audit real per-turn Antigravity prompt tokens, rules/, KV-Cache costs, and server health.
+    Audit {
+        /// Target projection scope (`workspace` or `global`).
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents` or `~/.gemini/config`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        /// Override turn count used for KV-Cache effective token analysis.
+        #[arg(long)]
+        turns: Option<u64>,
+    },
+
     /// Compute or apply session-boundary Exponential-Decay LFU pinning optimizations.
     Optimize {
         /// Preview the JSON optimization plan without mutating config (default).
@@ -440,6 +453,15 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
         Command::Report { turns } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
             let report = commands::run_report(&app, turns)?;
+            commands::write_json_stdout(&report)
+        }
+        Command::Audit {
+            scope,
+            config_root,
+            turns,
+        } => {
+            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let report = commands::run_audit(&app, scope.into(), config_root, turns)?;
             commands::write_json_stdout(&report)
         }
         Command::Optimize {

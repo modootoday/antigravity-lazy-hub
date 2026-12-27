@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/modootoday/antigravity-lazy-hub/schemas/audit-report.schema.json",
+  "title": "agy-lazy Prompt Audit Report Schema",
+  "description": "Canonical Draft 2020-12 contract for `agy-lazy audit` reporting real per-turn Antigravity system-prompt tokens, KV-Cache cost economics, top remaining token hogs, and unhealthy downstream MCP servers.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "scope",
+    "turns",
+    "before_per_turn",
+    "after_per_turn",
+    "saved_per_turn",
+    "net_savings_ratio",
+    "kv_cache_cost",
+    "top_remaining_hogs",
+    "unhealthy_servers",
+    "warnings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["workspace", "global"]
+    },
+    "turns": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "before_per_turn": {
+      "$ref": "#/$defs/promptBudgetBreakdown"
+    },
+    "after_per_turn": {
+      "$ref": "#/$defs/promptBudgetBreakdown"
+    },
+    "saved_per_turn": {
+      "type": "integer"
+    },
+    "net_savings_ratio": {
+      "type": "number"
+    },
+    "kv_cache_cost": {
+      "$ref": "#/$defs/kvCacheCostAnalysis"
+    },
+    "top_remaining_hogs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/tokenHogEntry"
+      }
+    },
+    "unhealthy_servers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/serverHealthEntry"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "promptBudgetBreakdown": {
+      "type": "object",
+      "required": [
+        "mcp_schema_tokens",
+        "skill_index_tokens",
+        "rules_tokens",
+        "meta_tool_tokens",
+        "total_tokens"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mcp_schema_tokens": { "type": "integer", "minimum": 0 },
+        "skill_index_tokens": { "type": "integer", "minimum": 0 },
+        "rules_tokens": { "type": "integer", "minimum": 0 },
+        "meta_tool_tokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "kvCacheCostAnalysis": {
+      "type": "object",
+      "required": [
+        "cache_read_discount",
+        "eager_effective_tokens",
+        "dynamic_tools_mutation_effective_tokens",
+        "agy_lazy_effective_tokens",
+        "savings_vs_eager_ratio",
+        "savings_vs_dynamic_mutation_ratio"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cache_read_discount": { "type": "number", "minimum": 0, "maximum": 1 },
+        "eager_effective_tokens": { "type": "integer", "minimum": 0 },
+        "dynamic_tools_mutation_effective_tokens": { "type": "integer", "minimum": 0 },
+        "agy_lazy_effective_tokens": { "type": "integer", "minimum": 0 },
+        "savings_vs_eager_ratio": { "type": "number" },
+        "savings_vs_dynamic_mutation_ratio": { "type": "number" }
+      }
+    },
+    "tokenHogEntry": {
+      "type": "object",
+      "required": ["category", "name", "item_count", "tokens_per_turn", "note"],
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["plugin_skills", "plugin_rules", "mcp_server", "direct_skill"]
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "item_count": { "type": "integer", "minimum": 0 },
+        "tokens_per_turn": { "type": "integer", "minimum": 0 },
+        "note": { "type": "string" }
+      }
+    },
+    "serverHealthEntry": {
+      "type": "object",
+      "required": [
+        "server_name",
+        "consecutive_failures",
+        "circuit_open",
+        "last_error",
+        "last_failure_unix_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "server_name": { "type": "string", "minLength": 1 },
+        "consecutive_failures": { "type": "integer", "minimum": 0 },
+        "circuit_open": { "type": "boolean" },
+        "open_until_unix_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "last_error": { "type": "string" },
+        "last_failure_unix_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

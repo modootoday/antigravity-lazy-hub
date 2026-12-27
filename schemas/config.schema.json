@@ -111,6 +111,24 @@
           "minimum": 1,
           "maximum": 64,
           "default": 8
+        },
+        "ignore_servers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "default": []
+        },
+        "circuit_breaker_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 2
+        },
+        "circuit_breaker_cooldown_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "default": 1800
         }
       }
     },
@@ -151,6 +169,16 @@
             "vault_links": {
               "type": "boolean",
               "default": true
+            },
+            "vault_plugin_skills": {
+              "type": "boolean",
+              "default": true
+            },
+            "vault_plugin_skills_exclude": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true,
+              "default": []
             },
             "protected_plugins": {
               "type": "array",
