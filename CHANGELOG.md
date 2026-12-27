@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.0-rc.4] - 2026-12-27
 
-Fourth prerelease candidate eliminating Windows file-lock upgrade failures across the CLI installers, root plugin launcher, Node.js wrapper, and `agy-lazy serve` ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
+Fourth prerelease candidate eliminating Windows file-lock upgrade failures across the CLI installers, root plugin launcher, Node.js wrapper, and `agy-lazy serve`, and introducing the 3-layer live MCP stdio HMR supervisor ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]], [[change:agy-lazy/20261227013316]], [[evidence:agy-lazy/20261227013315]]).
 
 ### Added
 - **3-Layer Live MCP Stdio HMR Architecture (`scripts/agy-lazy-mcp.mjs`, `scripts/agy-lazy-hmr.mjs`):**
@@ -27,6 +27,11 @@ Fourth prerelease candidate eliminating Windows file-lock upgrade failures acros
 - **Node.js Wrapper Race-Safe Cache Rename (`wrappers/node/bin/agy-lazy.mjs`, `wrappers/node/lib/checksum.mjs`):** exported `digestsEqual` and applied `installStagedBinary` with SHA-256 verification (zero external dependencies, `node:*` built-ins only), guarding main execution with `isMainModule()`.
 - **Defensive Server `cwd` Release (`crates/cli/src/main.rs`):** added `is_inside_self_plugin_dir` so `agy-lazy serve` without `--workspace` shifts `cwd` and default `workspace` to the user home directory when launched inside `plugins/agy-lazy` (case-insensitive on Windows).
 - **Version SSOT:** bumped workspace package, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap/wrapper tests, bug report template placeholder, and `README.md` to `0.1.0-rc.4`.
+
+### Verified
+- **Real-machine read-only `sync --scope global --dry-run`:** zero regression vs `v0.1.0-rc.3` — `6` active non-protected plugins to disable, `26` protected plugins (`12/12` mandatory plugins + `modootoday-suite` `oauth_managed_mcp`; `9/9` pre-disabled plugins excluded with `0` leaks), `8` whitelisted native MCP servers, `3` proxied servers (`cua-driver`, `tweaks-studio`, `windows-mcp`), `1` vaulted direct skill (`stitch`), `1,485,620` -> `221,932` estimated tokens (`1,263,688` saved / `85.06%`), `1` expected warning (`existing snapshot.json detected; running sync will overwrite the current snapshot`), zero config timestamps mutated.
+- **Lock-free upgrade & 3-layer HMR verification:** NTFS rename-aside swap (`install.ps1`), SHA-256 race-safe staged cache rename (`installStagedBinary` / `digestsEqual`), plugin-dir `cwd` release (`releasePluginRootCwd` / `is_inside_self_plugin_dir`), strict `PATH` version match (`binaryMatchesVersion`), zero-`fs.watch` polling, FIFO `pendingQueue` reload ordering, live HMR self-reload + rollback, broken-candidate rollback, and `-32000` crash auto-respawn all verified (`PR #24`, `PR #25`).
+- **5-turn benchmark & full suites:** `3` meta-tools (`245` estimated tokens `< 400`), `89.86%` net savings (`break_even_turn: 1`, `inversion_detected: false`), `82` Rust harnessed tests (`adapter 14`, `cli 6`, `contracts 7`, `discovery 13`, `pinning 6`, `policy-lua 9`, `registry 7`, `router 14`, `telemetry 6`) + `8/8` `e2e_cli` suites, `28/28` Node.js tests (`tests/plugin-bootstrap.test.mjs`: `20/20`, `wrappers/node/test/*.test.mjs`: `8/8`), `5/5` Draft 2020-12 schemas, `cargo fmt`/`clippy` exit `0`, and `agy plugin validate --json .` exit `0` (`0` errors).
 
 ## [0.1.0-rc.3] - 2026-12-27
 

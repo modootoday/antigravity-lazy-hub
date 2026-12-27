@@ -4,8 +4,8 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 
 - **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
 - **ADR count:** <!-- spec:count find type=adr -->4<!-- /spec:count -->
-- **Evidence count:** <!-- spec:count find type=evidence -->3<!-- /spec:count -->
-- **Change count:** <!-- spec:count find type=change -->3<!-- /spec:count -->
+- **Evidence count:** <!-- spec:count find type=evidence -->4<!-- /spec:count -->
+- **Change count:** <!-- spec:count find type=change -->4<!-- /spec:count -->
 - **Plan count:** <!-- spec:count find type=plan -->1<!-- /spec:count -->
 
 ## 1. Canonical Sources of Truth (`.spec/sot/`)
