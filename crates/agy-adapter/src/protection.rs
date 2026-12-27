@@ -61,6 +61,7 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                 reasons.insert(ProtectionReason::HasThemes);
             }
         }
+        let has_auth = cap.has_auth_providers || !cap.auth_providers.is_empty();
         match plan.protection.official_marketplace_policy {
             OfficialMarketplacePolicy::All => {
                 if is_official_marketplace(cap.marketplace.as_deref()) {
@@ -69,10 +70,16 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                 if !cap.oauth_managed_servers.is_empty() {
                     reasons.insert(ProtectionReason::OAuthManagedMcp);
                 }
+                if has_auth {
+                    reasons.insert(ProtectionReason::AuthProvider);
+                }
             }
             OfficialMarketplacePolicy::CapabilitiesOnly => {
                 if !cap.oauth_managed_servers.is_empty() {
                     reasons.insert(ProtectionReason::OAuthManagedMcp);
+                }
+                if has_auth {
+                    reasons.insert(ProtectionReason::AuthProvider);
                 }
             }
             OfficialMarketplacePolicy::None => {}
@@ -135,6 +142,9 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                         {
                             reasons.insert(ProtectionReason::OAuthManagedMcp);
                         }
+                        if cap.has_auth_providers || !cap.auth_providers.is_empty() {
+                            reasons.insert(ProtectionReason::AuthProvider);
+                        }
                     }
                 }
                 OfficialMarketplacePolicy::CapabilitiesOnly => {
@@ -145,6 +155,9 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                             .any(|oauth_name| oauth_name == &server.name)
                         {
                             reasons.insert(ProtectionReason::OAuthManagedMcp);
+                        }
+                        if cap.has_auth_providers || !cap.auth_providers.is_empty() {
+                            reasons.insert(ProtectionReason::AuthProvider);
                         }
                     }
                 }

@@ -1,8 +1,22 @@
-use crate::integrity::{atomic_write_bytes, resolve_contained_path, sha256_hex};
-use agy_lazy_contracts::{AgyLazyError, ErrorCode, VaultSnapshotEntry, VaultedSkillEntry};
-use std::collections::BTreeSet;
+use crate::integrity::{
+    atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
+};
+use crate::protection::extract_source_plugin;
+use agy_lazy_contracts::{
+    AgyLazyError, ErrorCode, ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
+    VaultedSkillEntry,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Validated, pre-read plan for vaulting a single direct `skills/<dir_name>/` directory.
 pub(crate) struct PreparedVaultSkill {
@@ -17,6 +31,158 @@ pub(crate) struct PreparedVaultFile {
     pub(crate) vault_path: PathBuf,
     pub(crate) bytes: Vec<u8>,
     pub(crate) sha256: String,
+}
+
+/// Validated plan for safely unlinking a direct `skills/<dir_name>` junction or symlink.
+pub(crate) struct PreparedVaultLink {
+    pub(crate) link_path: PathBuf,
+    pub(crate) entry: VaultLinkEntry,
+}
+
+/// Verified restore action for a vaulted junction or symlink.
+pub(crate) struct PreparedVaultLinkRestore {
+    pub(crate) link_path: PathBuf,
+    pub(crate) entry: VaultLinkEntry,
+    pub(crate) skip_existing: bool,
+}
+
+/// Returns `true` when `meta` (from `fs::symlink_metadata`) represents a symlink or, on
+/// Windows, any NTFS reparse point (including junctions).
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Returns `true` when `meta` (from `fs::symlink_metadata`) is a directory link on Windows
+/// (junction or directory symlink). On Unix, `fs::remove_file` unlinks all symlinks.
+#[cfg(windows)]
+fn is_windows_dir_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+fn detect_link_kind(meta: &fs::Metadata) -> VaultLinkKind {
+    #[cfg(windows)]
+    {
+        if !meta.file_type().is_symlink() && is_reparse_or_symlink(meta) {
+            VaultLinkKind::Junction
+        } else {
+            VaultLinkKind::Symlink
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        VaultLinkKind::Symlink
+    }
+}
+
+/// Strips Windows verbatim/NT object prefixes (`\??\`, `\\?\`, and `UNC\` variants) returned
+/// by `fs::read_link` for NTFS junctions.
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix(r"\??\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\UNC\"))
+    {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\??\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+    {
+        return rest.to_string();
+    }
+    raw.to_string()
+}
+
+/// Rejects control characters and `cmd.exe` metacharacters from a path before invoking `mklink`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_cmd_safe_path(path: &Path, field: &str) -> Result<(), AgyLazyError> {
+    let raw = path.to_str().ok_or_else(|| {
+        AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} is not valid UTF-8: '{}'", path.display()),
+        )
+    })?;
+    for ch in raw.chars() {
+        if ch == '\0' || ch.is_control() {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("{field} contains forbidden control character"),
+            ));
+        }
+        if matches!(ch, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"') {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("{field} contains forbidden shell metacharacter '{ch}': '{raw}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_normalized_link_target(link_path: &Path) -> Result<String, AgyLazyError> {
+    let raw_target = fs::read_link(link_path).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!(
+                "failed to read link target for '{}': {err}",
+                link_path.display()
+            ),
+        )
+    })?;
+    let target_str = raw_target.to_str().ok_or_else(|| {
+        AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!(
+                "link target for '{}' is not valid UTF-8: '{}'",
+                link_path.display(),
+                raw_target.display()
+            ),
+        )
+    })?;
+    Ok(strip_windows_verbatim_prefix(target_str))
+}
+
+fn normalize_target_for_compare(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(raw);
+    let unified = if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped
+    };
+    let trimmed = if unified.len() > 1 {
+        let bytes = unified.as_bytes();
+        let is_drive_root = cfg!(windows)
+            && bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if is_drive_root {
+            unified.as_str()
+        } else {
+            unified.trim_end_matches(['/', '\\'])
+        }
+    } else {
+        unified.as_str()
+    };
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn link_targets_match(existing: &str, expected: &str) -> bool {
+    normalize_target_for_compare(existing) == normalize_target_for_compare(expected)
 }
 
 /// Strictly validates a plain direct skill directory name, rejecting traversal, path
@@ -60,19 +226,22 @@ pub(crate) fn preview_vault_skill_dirs(
     let mut warnings = Vec::new();
     for dir_name in unique {
         let source_dir = config_root.join("skills").join(&dir_name);
-        if !source_dir.exists() {
-            warnings.push(format!(
-                "vault skill directory 'skills/{dir_name}' does not exist; skipping"
-            ));
-            continue;
-        }
-        let meta = fs::symlink_metadata(&source_dir).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to inspect '{}': {err}", source_dir.display()),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        let meta = match fs::symlink_metadata(&source_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                warnings.push(format!(
+                    "vault skill directory 'skills/{dir_name}' does not exist; skipping"
+                ));
+                continue;
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect '{}': {err}", source_dir.display()),
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
             warnings.push(format!(
                 "vault skill path 'skills/{dir_name}' is not a regular directory; skipping"
             ));
@@ -109,22 +278,25 @@ pub(crate) fn prepare_vault_plans(
 
     for dir_name in unique {
         let source_dir = resolve_contained_path(config_root, &format!("skills/{dir_name}"))?;
-        if !source_dir.exists() {
-            warnings.push(format!(
-                "vault skill directory 'skills/{dir_name}' does not exist; skipping"
-            ));
-            continue;
-        }
-        let dir_meta = fs::symlink_metadata(&source_dir).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to stat '{}': {err}", source_dir.display()),
-            )
-        })?;
-        if dir_meta.file_type().is_symlink() {
+        let dir_meta = match fs::symlink_metadata(&source_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                warnings.push(format!(
+                    "vault skill directory 'skills/{dir_name}' does not exist; skipping"
+                ));
+                continue;
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to stat '{}': {err}", source_dir.display()),
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&dir_meta) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
-                format!("refusing to vault symlink directory 'skills/{dir_name}'"),
+                format!("refusing to vault symlink or reparse-point directory 'skills/{dir_name}'"),
             ));
         }
         if !dir_meta.file_type().is_dir() {
@@ -242,20 +414,41 @@ pub(crate) fn write_and_verify_vault(plans: &[PreparedVaultSkill]) -> Result<(),
 }
 
 /// Phase 3 of vaulting: removes original `skills/<dir_name>/` directories ONLY after all
-/// vaulted copies and manifests have been verified and committed.
+/// vaulted copies and manifests have been verified and committed. Re-checks symlink/reparse
+/// status immediately before calling `remove_dir_all` (TOCTOU guard).
 pub(crate) fn remove_vaulted_originals(plans: &[PreparedVaultSkill]) -> Result<(), AgyLazyError> {
     for plan in plans {
-        if plan.source_dir.exists() {
-            fs::remove_dir_all(&plan.source_dir).map_err(|err| {
-                AgyLazyError::new(
+        let meta = match fs::symlink_metadata(&plan.source_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(AgyLazyError::new(
                     ErrorCode::AdapterIoError,
                     format!(
-                        "failed to remove vaulted skill directory 'skills/{}': {err}",
+                        "failed to re-stat vaulted skill directory 'skills/{}': {err}",
                         plan.dir_name
                     ),
-                )
-            })?;
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "refusing to remove 'skills/{}': path changed to symlink, reparse point, or non-directory",
+                    plan.dir_name
+                ),
+            ));
         }
+        fs::remove_dir_all(&plan.source_dir).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to remove vaulted skill directory 'skills/{}': {err}",
+                    plan.dir_name
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -282,7 +475,7 @@ pub(crate) fn verify_vault_for_restore(
                 ),
             )
         })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
@@ -395,11 +588,11 @@ fn collect_regular_files_no_symlinks(
                 format!("failed to stat '{}': {err}", path.display()),
             )
         })?;
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
-                    "refusing to vault symlink inside skill directory: '{}'",
+                    "refusing to vault symlink or reparse point inside skill directory: '{}'",
                     path.display()
                 ),
             ));
@@ -499,4 +692,451 @@ fn unquote_scalar(raw: &str) -> String {
         return inner.replace("''", "'");
     }
     trimmed.to_string()
+}
+
+/// Read-only preview check for `dry_run_sync`: validates all requested link directory names,
+/// inspects each link (including dangling junctions/symlinks), validates its `VaultLinkEntry`,
+/// and returns sorted preview entries plus warnings for missing or non-link paths.
+pub(crate) fn preview_vault_link_dirs(
+    config_root: &Path,
+    dir_names: &[String],
+) -> Result<(Vec<VaultLinkEntry>, Vec<String>), AgyLazyError> {
+    let (plans, warnings) = prepare_vault_link_plans(config_root, dir_names)?;
+    let entries = plans.into_iter().map(|p| p.entry).collect();
+    Ok((entries, warnings))
+}
+
+/// Phase 1 of link vaulting (read-only): validates all link names, reads targets via
+/// `fs::read_link` (allowing dangling targets), strips Windows verbatim prefixes, and
+/// validates every `VaultLinkEntry`.
+pub(crate) fn prepare_vault_link_plans(
+    config_root: &Path,
+    dir_names: &[String],
+) -> Result<(Vec<PreparedVaultLink>, Vec<String>), AgyLazyError> {
+    let mut unique = BTreeSet::new();
+    for name in dir_names {
+        validate_plain_dir_name(name)?;
+        unique.insert(name.clone());
+    }
+
+    let mut plans = Vec::new();
+    let mut warnings = Vec::new();
+    for dir_name in unique {
+        let rel_path = format!("skills/{dir_name}");
+        let link_path = resolve_contained_path(config_root, &rel_path)?;
+        let meta = match fs::symlink_metadata(&link_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                warnings.push(format!(
+                    "vault link path '{rel_path}' does not exist; skipping"
+                ));
+                continue;
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect '{}': {err}", link_path.display()),
+                ));
+            }
+        };
+        if !is_reparse_or_symlink(&meta) {
+            warnings.push(format!(
+                "vault link path '{rel_path}' is not a symlink or junction; skipping"
+            ));
+            continue;
+        }
+
+        let target_path = read_normalized_link_target(&link_path)?;
+        reject_normalized_device_prefix(&target_path, "vault_links.target_path")?;
+        let link_type = detect_link_kind(&meta);
+        let entry = VaultLinkEntry {
+            link_type,
+            relative_path: rel_path,
+            target_path,
+        };
+        entry.validate()?;
+
+        plans.push(PreparedVaultLink { link_path, entry });
+    }
+
+    Ok((plans, warnings))
+}
+
+/// Phase 3 of link vaulting: unlinks recorded junctions/symlinks ONLY after `snapshot.json`
+/// and `inventory.json` are committed. Re-verifies `is_reparse_or_symlink` immediately before
+/// unlinking (TOCTOU guard) and NEVER calls `remove_dir_all`.
+pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), AgyLazyError> {
+    for plan in plans {
+        let meta = match fs::symlink_metadata(&plan.link_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to re-stat link '{}' before unlinking: {err}",
+                        plan.entry.relative_path
+                    ),
+                ));
+            }
+        };
+        if !is_reparse_or_symlink(&meta) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "refusing to unlink '{}': path is no longer a symlink or reparse point",
+                    plan.entry.relative_path
+                ),
+            ));
+        }
+
+        #[cfg(windows)]
+        let unlink_res = if is_windows_dir_link(&meta) {
+            fs::remove_dir(&plan.link_path)
+        } else {
+            fs::remove_file(&plan.link_path)
+        };
+        #[cfg(not(windows))]
+        let unlink_res = fs::remove_file(&plan.link_path);
+
+        unlink_res.map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to unlink '{}': {err}", plan.entry.relative_path),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Phase 1 of link restore (fail-closed): validates every `VaultLinkEntry`, checks target
+/// slot safety (skips if identical link already exists; rejects regular directories or
+/// conflicting links), and validates `cmd.exe` path safety on Windows before mutating disk.
+pub(crate) fn verify_vault_links_for_restore(
+    config_root: &Path,
+    vault_links: &[VaultLinkEntry],
+) -> Result<Vec<PreparedVaultLinkRestore>, AgyLazyError> {
+    let mut plans = Vec::with_capacity(vault_links.len());
+    for entry in vault_links {
+        entry.validate()?;
+        reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
+        reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
+        let link_path = resolve_contained_path(config_root, &entry.relative_path)?;
+
+        let skip_existing = match fs::symlink_metadata(&link_path) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    let existing_target = read_normalized_link_target(&link_path)?;
+                    if link_targets_match(&existing_target, &entry.target_path) {
+                        true
+                    } else {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::AdapterSnapshotInvalid,
+                            format!(
+                                "cannot restore link '{}': existing link points to '{existing_target}', expected '{}'",
+                                entry.relative_path, entry.target_path
+                            ),
+                        ));
+                    }
+                } else {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "cannot restore link '{}': non-link path already exists",
+                            entry.relative_path
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to inspect restore slot for '{}': {err}",
+                        entry.relative_path
+                    ),
+                ));
+            }
+        };
+
+        #[cfg(windows)]
+        if !skip_existing && entry.link_type == VaultLinkKind::Junction {
+            validate_cmd_safe_path(&link_path, "vault_links.link_path")?;
+        }
+
+        plans.push(PreparedVaultLinkRestore {
+            link_path,
+            entry: entry.clone(),
+            skip_existing,
+        });
+    }
+    Ok(plans)
+}
+
+/// Phase 2 of link restore: recreates each verified junction/symlink (skipping identical
+/// existing links) and verifies the restored link target matches the manifest.
+pub(crate) fn apply_vault_links_restore(
+    plans: &[PreparedVaultLinkRestore],
+) -> Result<(), AgyLazyError> {
+    for plan in plans {
+        if plan.skip_existing {
+            continue;
+        }
+        if let Some(parent) = plan.link_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to create parent directory '{}' for link restore: {err}",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
+
+        create_restored_link(&plan.link_path, &plan.entry)?;
+
+        let meta = fs::symlink_metadata(&plan.link_path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to verify restored link '{}': {err}",
+                    plan.entry.relative_path
+                ),
+            )
+        })?;
+        if !is_reparse_or_symlink(&meta) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "restored path '{}' is not a symlink or reparse point",
+                    plan.entry.relative_path
+                ),
+            ));
+        }
+        let actual_target = read_normalized_link_target(&plan.link_path)?;
+        if !link_targets_match(&actual_target, &plan.entry.target_path) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "restored link '{}' target mismatch: expected '{}', got '{actual_target}'",
+                    plan.entry.relative_path, plan.entry.target_path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), AgyLazyError> {
+    match entry.link_type {
+        VaultLinkKind::Junction => {
+            entry.validate()?;
+            reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
+            reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
+            validate_cmd_safe_path(link_path, "vault_links.link_path")?;
+            // Normalize `/` to `\` because `cmd.exe`'s `mklink /J` treats `/` as a switch delimiter.
+            let win_link = link_path.to_string_lossy().replace('/', "\\");
+            let win_target = entry.target_path.replace('/', "\\");
+            reject_normalized_device_prefix(&win_target, "vault_links.target_path")?;
+            let output = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&win_link)
+                .arg(&win_target)
+                .output()
+                .map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to invoke mklink /J for '{}': {err}",
+                            entry.relative_path
+                        ),
+                    )
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "mklink /J failed for '{}' -> '{}': {} {}",
+                        entry.relative_path,
+                        entry.target_path,
+                        stderr.trim(),
+                        stdout.trim()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        VaultLinkKind::Symlink => {
+            let target = Path::new(&entry.target_path);
+            let res = if target.is_file() {
+                std::os::windows::fs::symlink_file(target, link_path)
+            } else {
+                std::os::windows::fs::symlink_dir(target, link_path)
+            };
+            res.map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to restore Windows symlink '{}' -> '{}': {err}",
+                        entry.relative_path, entry.target_path
+                    ),
+                )
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), AgyLazyError> {
+    std::os::unix::fs::symlink(&entry.target_path, link_path).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to restore Unix symlink '{}' -> '{}': {err}",
+                entry.relative_path, entry.target_path
+            ),
+        )
+    })
+}
+
+/// Read-only duplicate detection: emits warnings when a direct skill directory or link in
+/// `skills/` duplicates an active plugin skill by target path (under `plugins/<p>/skills/...`)
+/// or by skill name (directory name or `SKILL.md` frontmatter `name`).
+pub(crate) fn detect_duplicate_direct_skill_warnings(
+    config_root: &Path,
+    plan: &ProjectionPlan,
+    disabled_plugins: &[String],
+) -> Vec<String> {
+    let disabled_set: BTreeSet<&str> = disabled_plugins.iter().map(|s| s.trim()).collect();
+
+    // Active plugin skill lookup by lowercased skill name -> (plugin_name, skill_name).
+    let mut active_plugin_skills: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for skill in &plan.inventory.skills {
+        if let Some(plugin) = extract_source_plugin(&skill.source) {
+            if !disabled_set.contains(plugin) {
+                active_plugin_skills
+                    .entry(skill.name.trim().to_ascii_lowercase())
+                    .or_insert_with(|| (plugin.to_string(), skill.name.clone()));
+            }
+        }
+    }
+
+    // Active plugin skill target directory lookup by normalized path -> (plugin_name, skill_dir).
+    let mut active_plugin_skill_paths: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let plugins_dir = config_root.join("plugins");
+    if let Ok(plugin_entries) = fs::read_dir(&plugins_dir) {
+        for p_entry in plugin_entries.flatten() {
+            let p_name = p_entry.file_name().to_string_lossy().into_owned();
+            if disabled_set.contains(p_name.as_str()) {
+                continue;
+            }
+            let p_skills_dir = p_entry.path().join("skills");
+            if let Ok(s_entries) = fs::read_dir(&p_skills_dir) {
+                for s_entry in s_entries.flatten() {
+                    let s_path = s_entry.path();
+                    let s_dir = s_entry.file_name().to_string_lossy().into_owned();
+                    if let Some(raw) = s_path.to_str() {
+                        active_plugin_skill_paths.insert(
+                            normalize_target_for_compare(raw),
+                            (p_name.clone(), s_dir.clone()),
+                        );
+                    }
+                    if let Ok(canon) = fs::canonicalize(&s_path) {
+                        if let Some(raw) = canon.to_str() {
+                            active_plugin_skill_paths.insert(
+                                normalize_target_for_compare(raw),
+                                (p_name.clone(), s_dir.clone()),
+                            );
+                        }
+                    }
+                    if s_path.join("SKILL.md").is_file() {
+                        if let Ok(text) = fs::read_to_string(s_path.join("SKILL.md")) {
+                            let (fm_name, _) = extract_frontmatter_summary(&text);
+                            let effective = fm_name.unwrap_or_else(|| s_dir.clone());
+                            active_plugin_skills
+                                .entry(effective.trim().to_ascii_lowercase())
+                                .or_insert_with(|| (p_name.clone(), effective));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates: BTreeMap<String, bool> = BTreeMap::new(); // dir_name -> is_link_list
+    if plan.protection.vault_direct_skills {
+        for name in &plan.vault_skill_dirs {
+            if validate_plain_dir_name(name).is_ok() {
+                candidates.insert(name.clone(), false);
+            }
+        }
+    }
+    if plan.protection.vault_links {
+        for name in &plan.vault_link_dirs {
+            if validate_plain_dir_name(name).is_ok() {
+                candidates.insert(name.clone(), true);
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (dir_name, from_link_list) in candidates {
+        let entry_path = config_root.join("skills").join(&dir_name);
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        let is_link = is_reparse_or_symlink(&meta);
+
+        // 1. Target-path match (highest confidence) for links.
+        if is_link {
+            if let Ok(target) = read_normalized_link_target(&entry_path) {
+                let norm_target = normalize_target_for_compare(&target);
+                let canon_match = fs::canonicalize(&entry_path)
+                    .ok()
+                    .and_then(|p| p.to_str().map(normalize_target_for_compare))
+                    .and_then(|norm| active_plugin_skill_paths.get(&norm));
+                let matched = active_plugin_skill_paths.get(&norm_target).or(canon_match);
+                if let Some((plugin, skill_dir)) = matched {
+                    warnings.push(format!(
+                        "direct skill 'skills/{dir_name}' duplicates plugin '{plugin}' skill 'plugins/{plugin}/skills/{skill_dir}' target; vaulting link only"
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // 2. Skill name match (dir name or SKILL.md frontmatter name).
+        let mut names_to_check = vec![dir_name.to_ascii_lowercase()];
+        if !is_link && entry_path.join("SKILL.md").is_file() {
+            if let Ok(text) = fs::read_to_string(entry_path.join("SKILL.md")) {
+                if let (Some(fm_name), _) = extract_frontmatter_summary(&text) {
+                    let norm_fm = fm_name.trim().to_ascii_lowercase();
+                    if !norm_fm.is_empty() && !names_to_check.contains(&norm_fm) {
+                        names_to_check.push(norm_fm);
+                    }
+                }
+            }
+        }
+
+        for key in names_to_check {
+            if let Some((plugin, skill_name)) = active_plugin_skills.get(&key) {
+                let action = if is_link || from_link_list {
+                    "vaulting link only"
+                } else {
+                    "vaulting directory copy"
+                };
+                warnings.push(format!(
+                    "direct skill 'skills/{dir_name}' duplicates active plugin '{plugin}' skill '{skill_name}'; {action}"
+                ));
+                break;
+            }
+        }
+    }
+
+    warnings
 }
