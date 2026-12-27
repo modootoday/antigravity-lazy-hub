@@ -205,6 +205,24 @@ function workerFingerprintKey(fingerprintJson) {
   });
 }
 
+const TOOLS_LIST_CHANGED_NOTIFICATION = JSON.stringify({
+  jsonrpc: "2.0",
+  method: "notifications/tools/list_changed",
+});
+const WORKER_CHANGE_REASONS = new Set([
+  "plugin-version",
+  "binary",
+  "path-binary",
+  "inventory",
+]);
+
+function shouldEmitToolsListChanged(reason) {
+  if (typeof reason !== "string" || !reason) {
+    return false;
+  }
+  return reason.split(",").some((part) => WORKER_CHANGE_REASONS.has(part));
+}
+
 function describeWorkerChange(prevFp, nextFp) {
   try {
     const prev = JSON.parse(prevFp);
@@ -958,6 +976,16 @@ export async function runHmrSession({
         findOnPathFn,
       });
       updateLastKnownVersion(currentFingerprint);
+
+      if (
+        !shuttingDown &&
+        !sessionEnded &&
+        !reloadingHmr &&
+        Boolean(cachedInitializedFrame || cachedInitializeFrame) &&
+        shouldEmitToolsListChanged(reason)
+      ) {
+        writeLineSafe(stdout, TOOLS_LIST_CHANGED_NOTIFICATION);
+      }
 
       logStderr(
         `[agy-lazy] hot-swapped MCP worker (${reason}) -> ${newBinaryPath}`,

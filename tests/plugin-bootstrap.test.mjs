@@ -834,6 +834,13 @@ test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain
     );
     assert.match(h.getStderr(), /hot-swapped MCP worker \(binary\)/);
 
+    const listChanged = h.messages.filter(
+      (m) => m.method === "notifications/tools/list_changed",
+    );
+    assert.deepEqual(listChanged, [
+      { jsonrpc: "2.0", method: "notifications/tools/list_changed" },
+    ]);
+
     h.stdin.end();
     const exitCode = await loaderPromise;
     assert.equal(exitCode, 0);
@@ -887,6 +894,13 @@ test("HMR 3-layer loader hot-reloads worker when inventory.json changes", async 
     assert.equal(r3.result.invTag, "reloaded-catalog");
     assert.notEqual(r3.result.pid, pid1);
     assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    const listChanged = h.messages.filter(
+      (m) => m.method === "notifications/tools/list_changed",
+    );
+    assert.deepEqual(listChanged, [
+      { jsonrpc: "2.0", method: "notifications/tools/list_changed" },
+    ]);
 
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
@@ -943,6 +957,12 @@ test("HMR 3-layer loader rolls back to active worker on broken candidate handsha
     assert.equal(r3.result.version, "v2");
     assert.equal(r3.result.pid, v2Pid);
     assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed")
+        .length,
+      0,
+      "Rollback must not emit notifications/tools/list_changed",
+    );
 
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
@@ -1075,6 +1095,12 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     h.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "echo" } });
     const r4 = await h.waitForMessage((m) => m.id === 4);
     assert.equal(r4.result.pid, workerPid, "Worker PID must stay alive across HMR layer reload");
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed")
+        .length,
+      0,
+      "JS-only reload_hmr must not emit notifications/tools/list_changed",
+    );
 
     // 3. Kill worker after v2 reload to confirm cachedInitializeFrame survived handoff!
     process.kill(workerPid);
@@ -1083,6 +1109,57 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     const r5 = await h.waitForMessage((m) => m.id === 5);
     assert.notEqual(r5.result.pid, workerPid);
     assert.equal(h.messages.filter((m) => m.id === 1).length, 1);
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR 3-layer loader suppresses notifications/tools/list_changed before client initialization", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-preinit-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "initial" }));
+    const serverScript = path.join(tmpDir, "mock-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 40,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    // Wait briefly so the initial worker has started before triggering an inventory swap pre-init.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "updated-before-init" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) =>
+      s.includes("hot-swapped MCP worker (inventory)"),
+    );
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed")
+        .length,
+      0,
+      "notifications/tools/list_changed must never be emitted before initialize",
+    );
 
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
