@@ -63,6 +63,8 @@ pub struct PinningEngine {
     baseline_turns: u64,
     excluded_set: BTreeSet<String>,
     pinned_priority: BTreeMap<String, usize>,
+    workspace_markers: Vec<String>,
+    active_profile: Option<String>,
 }
 
 impl PinningEngine {
@@ -80,7 +82,30 @@ impl PinningEngine {
             baseline_turns,
             excluded_set,
             pinned_priority,
+            workspace_markers: Vec::new(),
+            active_profile: None,
         }
+    }
+
+    /// Attaches shallow workspace markers (trimmed, sorted, deduplicated) forwarded to policy evaluation.
+    pub fn with_workspace_markers(mut self, markers: Vec<String>) -> Self {
+        let mut normalized: Vec<String> = markers
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        self.workspace_markers = normalized;
+        self
+    }
+
+    /// Attaches an optional normalized active profile ID forwarded to policy evaluation.
+    pub fn with_active_profile(mut self, profile: Option<String>) -> Self {
+        self.active_profile = profile
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+        self
     }
 
     /// Returns `true` if `id` is explicitly excluded in static configuration.
@@ -176,8 +201,8 @@ impl PinningEngine {
                         max_pinned_tokens: self.config.max_pinned_tokens,
                         promote_after_searches: self.promote_after_searches,
                         baseline_turns: self.baseline_turns,
-                        workspace_markers: Vec::new(),
-                        active_profile: None,
+                        workspace_markers: self.workspace_markers.clone(),
+                        active_profile: self.active_profile.clone(),
                     };
                     engine.classify(&item.to_policy_view(), &ctx)
                 }

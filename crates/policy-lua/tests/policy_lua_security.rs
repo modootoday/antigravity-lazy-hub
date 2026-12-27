@@ -380,3 +380,375 @@ fn canonical_default_pinning_lua_policy_matches_contract() {
         PinTier::Lazy
     );
 }
+
+fn item_with_source(id: &str, source: &str, tokens: u64, hits: u64) -> PolicyItemView {
+    PolicyItemView {
+        id: id.to_string(),
+        kind: CatalogItemKind::Skill,
+        name: id.to_string(),
+        source: source.to_string(),
+        estimated_tokens: tokens,
+        search_hits: hits,
+    }
+}
+
+fn ctx_with_profile(markers: &[&str], active_profile: Option<&str>) -> PolicyContext {
+    PolicyContext {
+        pinned_tokens_used: 0,
+        max_pinned_tokens: 2000,
+        promote_after_searches: 3,
+        baseline_turns: 5,
+        workspace_markers: markers.iter().map(|s| s.to_string()).collect(),
+        active_profile: active_profile.map(|s| s.to_string()),
+    }
+}
+
+#[test]
+fn ctx_exposes_readonly_workspace_markers_and_active_profile() {
+    let read_script = r#"
+        function classify(item, ctx)
+            if ctx.active_profile == "rust-core"
+                and #ctx.workspace_markers == 2
+                and ctx.workspace_markers[1] == "Cargo.toml"
+                and ctx.workspace_markers[2] == "DESIGN.md" then
+                local seen = {}
+                for i, m in ipairs(ctx.workspace_markers) do
+                    seen[i] = m
+                end
+                if seen[1] == "Cargo.toml" and seen[2] == "DESIGN.md" then
+                    return "pinned"
+                end
+            end
+            return "lazy"
+        end
+    "#;
+    let engine = LuaPolicyEngine::from_source(read_script, &default_cfg()).unwrap();
+    let ctx = ctx_with_profile(&["Cargo.toml", "DESIGN.md"], Some("rust-core"));
+    assert_eq!(
+        engine.evaluate(&sample_item(100, 1), &ctx).unwrap(),
+        PinTier::Pinned
+    );
+
+    let nil_profile_script = r#"
+        function classify(item, ctx)
+            if ctx.active_profile == nil and #ctx.workspace_markers == 0 then
+                return "pinned"
+            end
+            return "lazy"
+        end
+    "#;
+    let engine_nil = LuaPolicyEngine::from_source(nil_profile_script, &default_cfg()).unwrap();
+    assert_eq!(
+        engine_nil
+            .evaluate(&sample_item(100, 1), &sample_ctx(0, 2000))
+            .unwrap(),
+        PinTier::Pinned
+    );
+
+    let mutate_markers = r#"
+        function classify(item, ctx)
+            ctx.workspace_markers[1] = "evil"
+            return "pinned"
+        end
+    "#;
+    let engine_mut = LuaPolicyEngine::from_source(mutate_markers, &default_cfg()).unwrap();
+    assert_eq!(
+        engine_mut
+            .evaluate(&sample_item(100, 5), &ctx)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicySandboxError
+    );
+    assert_eq!(
+        engine_mut.classify(&sample_item(100, 5), &ctx),
+        PinTier::Lazy
+    );
+}
+
+#[test]
+fn default_policy_domain_profiles_activate_union_sleep_and_fallback() {
+    let engine = LuaPolicyEngine::from_file(default_policy_path(), &default_cfg()).unwrap();
+
+    // rust-core: Cargo.toml activates rust/core plugins and sleeps web/firebase/design/google/science.
+    let rust_ctx = ctx_with_profile(&["Cargo.toml"], None);
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source(
+                    "skill:dev-engineering-kit/tdd",
+                    "dev-engineering-kit",
+                    200,
+                    5
+                ),
+                &rust_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source(
+                    "skill:google-antigravity-sdk/ref",
+                    "google-antigravity-sdk",
+                    200,
+                    5
+                ),
+                &rust_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:agy-lazy/ops", "agy-lazy", 200, 5),
+                &rust_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    for sleeping in [
+        "firebase",
+        "cloudflare",
+        "android-cli-plugin",
+        "stitch",
+        "apps-in-toss",
+        "dev-web-kit",
+        "modern-web-guidance-plugin",
+        "chrome-devtools-plugin",
+        "gdocs",
+        "chemistry",
+    ] {
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source(&format!("skill:{sleeping}/run"), sleeping, 200, 50),
+                    &rust_ctx
+                )
+                .unwrap(),
+            PinTier::Lazy,
+            "expected `{sleeping}` to sleep under rust-core"
+        );
+    }
+
+    // firebase-app: firebase/gcp/web active, cloudflare/android/stitch/science/workspace sleep.
+    let fb_ctx = ctx_with_profile(&["firebase.json"], None);
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:firebase/deploy", "firebase", 200, 5),
+                &fb_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source(
+                    "skill:google-cloud-developer/run",
+                    "google-cloud-developer",
+                    200,
+                    5
+                ),
+                &fb_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:cloudflare/wrangler", "cloudflare", 200, 50),
+                &fb_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:gmail/send", "gmail", 200, 50),
+                &fb_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+    // Additional firebase markers (.firebaserc, firestore.rules, apphosting.yaml).
+    for marker in [".firebaserc", "firestore.rules", "apphosting.yaml"] {
+        let mctx = ctx_with_profile(&[marker], None);
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source("skill:firebase/deploy", "firebase", 200, 5),
+                    &mctx
+                )
+                .unwrap(),
+            PinTier::Pinned,
+            "marker `{marker}` should activate firebase-app"
+        );
+    }
+
+    // cloudflare-worker: wrangler.* glob.
+    let cf_ctx = ctx_with_profile(&["wrangler.jsonc"], None);
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:cloudflare/deploy", "cloudflare", 200, 5),
+                &cf_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:firebase/deploy", "firebase", 200, 50),
+                &cf_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+
+    // android: build.gradle*, settings.gradle*, AndroidManifest.xml.
+    for marker in ["build.gradle.kts", "settings.gradle", "AndroidManifest.xml"] {
+        let actx = ctx_with_profile(&[marker], None);
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source(
+                        "skill:android-cli-plugin/build",
+                        "android-cli-plugin",
+                        200,
+                        5
+                    ),
+                    &actx
+                )
+                .unwrap(),
+            PinTier::Pinned,
+            "marker `{marker}` should activate android"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source("skill:stitch/ui", "stitch", 200, 50),
+                    &actx
+                )
+                .unwrap(),
+            PinTier::Lazy
+        );
+    }
+
+    // design: .stitch and DESIGN.md.
+    for marker in [".stitch", "DESIGN.md"] {
+        let dctx = ctx_with_profile(&[marker], None);
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source("skill:stitch/screen", "stitch", 200, 5),
+                    &dctx
+                )
+                .unwrap(),
+            PinTier::Pinned,
+            "marker `{marker}` should activate design"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    &item_with_source("skill:firebase/deploy", "firebase", 200, 50),
+                    &dctx
+                )
+                .unwrap(),
+            PinTier::Lazy
+        );
+    }
+
+    // Hybrid multi-marker union: firebase.json + .stitch keeps both active while sleeping cloudflare.
+    let hybrid_ctx = ctx_with_profile(&[".stitch", "firebase.json"], None);
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:firebase/deploy", "firebase", 200, 5),
+                &hybrid_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:stitch/screen", "stitch", 200, 5),
+                &hybrid_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:cloudflare/deploy", "cloudflare", 200, 50),
+                &hybrid_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+
+    // Explicit active_profile overrides workspace_markers.
+    let override_ctx = ctx_with_profile(&["Cargo.toml"], Some("firebase-app"));
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:firebase/deploy", "firebase", 200, 5),
+                &override_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source(
+                    "skill:google-antigravity-sdk/ref",
+                    "google-antigravity-sdk",
+                    200,
+                    5
+                ),
+                &override_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned // not in firebase-app sleep list
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:stitch/ui", "stitch", 200, 50),
+                &override_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+
+    // ID prefix fallback when item.source is generic/unrelated.
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:firebase/deploy", "local", 200, 50),
+                &rust_ctx
+            )
+            .unwrap(),
+        PinTier::Lazy
+    );
+
+    // Unknown marker falls back conservatively (all non-excluded eligible).
+    let unknown_ctx = ctx_with_profile(&["README.md"], None);
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:chemistry/analyze", "chemistry", 200, 5),
+                &unknown_ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+}

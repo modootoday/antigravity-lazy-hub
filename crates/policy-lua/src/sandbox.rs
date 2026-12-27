@@ -5,10 +5,10 @@ use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Va
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const MIN_INSTRUCTION_LIMIT: u64 = 1_000;
-const MAX_INSTRUCTION_LIMIT: u64 = 10_000_000;
-const MIN_MEMORY_LIMIT_BYTES: u64 = 65_536;
-const MAX_MEMORY_LIMIT_BYTES: u64 = 67_108_864;
+pub(crate) const MIN_INSTRUCTION_LIMIT: u64 = 1_000;
+pub(crate) const MAX_INSTRUCTION_LIMIT: u64 = 10_000_000;
+pub(crate) const MIN_MEMORY_LIMIT_BYTES: u64 = 65_536;
+pub(crate) const MAX_MEMORY_LIMIT_BYTES: u64 = 67_108_864;
 
 const FORBIDDEN_GLOBALS: &[&str] = &[
     "io",
@@ -26,86 +26,117 @@ const FORBIDDEN_GLOBALS: &[&str] = &[
     "warn",
 ];
 
-/// Validates `LuaPolicyConfig` against canonical `schemas/config.schema.json` bounds.
-pub fn validate_lua_policy_config(config: &LuaPolicyConfig) -> Result<(), AgyLazyError> {
-    if !(MIN_INSTRUCTION_LIMIT..=MAX_INSTRUCTION_LIMIT).contains(&config.instruction_limit) {
+/// Validates instruction and memory limits against canonical sandbox bounds.
+pub(crate) fn validate_sandbox_limits(
+    instruction_limit: u64,
+    memory_limit_bytes: u64,
+    prefix: &str,
+) -> Result<(), AgyLazyError> {
+    if !(MIN_INSTRUCTION_LIMIT..=MAX_INSTRUCTION_LIMIT).contains(&instruction_limit) {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!(
-                "lua_policy.instruction_limit ({}) must be in [{MIN_INSTRUCTION_LIMIT}, {MAX_INSTRUCTION_LIMIT}]",
-                config.instruction_limit
+                "{prefix}.instruction_limit ({instruction_limit}) must be in [{MIN_INSTRUCTION_LIMIT}, {MAX_INSTRUCTION_LIMIT}]"
             ),
         ));
     }
-    if !(MIN_MEMORY_LIMIT_BYTES..=MAX_MEMORY_LIMIT_BYTES).contains(&config.memory_limit_bytes) {
+    if !(MIN_MEMORY_LIMIT_BYTES..=MAX_MEMORY_LIMIT_BYTES).contains(&memory_limit_bytes) {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!(
-                "lua_policy.memory_limit_bytes ({}) must be in [{MIN_MEMORY_LIMIT_BYTES}, {MAX_MEMORY_LIMIT_BYTES}]",
-                config.memory_limit_bytes
+                "{prefix}.memory_limit_bytes ({memory_limit_bytes}) must be in [{MIN_MEMORY_LIMIT_BYTES}, {MAX_MEMORY_LIMIT_BYTES}]"
             ),
         ));
     }
     Ok(())
 }
 
-pub(crate) struct LuaSandbox {
-    lua: Lua,
-    instructions_used: Arc<AtomicU64>,
+/// Validates `LuaPolicyConfig` against canonical `schemas/config.schema.json` bounds.
+pub fn validate_lua_policy_config(config: &LuaPolicyConfig) -> Result<(), AgyLazyError> {
+    validate_sandbox_limits(
+        config.instruction_limit,
+        config.memory_limit_bytes,
+        "lua_policy",
+    )
+}
+
+/// Pre-hardened Lua 5.4 VM shared by both `LuaPolicyEngine` and `LuaPipelineExecutor`.
+pub(crate) struct SandboxedVm {
+    pub(crate) lua: Lua,
+    pub(crate) instructions_used: Arc<AtomicU64>,
+    pub(crate) instruction_limit: u64,
+    pub(crate) readonly_metatable: mlua::RegistryKey,
+}
+
+/// Constructs a hardened Lua 5.4 VM with restricted stdlib, scrubbed globals,
+/// read-only proxy support, instruction-count abort hook, and memory quota.
+pub(crate) fn create_sandboxed_lua(
     instruction_limit: u64,
-    readonly_metatable: mlua::RegistryKey,
+    memory_limit_bytes: u64,
+) -> Result<SandboxedVm, AgyLazyError> {
+    let allowed_stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
+    let lua = Lua::new_with(allowed_stdlib, LuaOptions::default()).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::PolicySandboxError,
+            format!("failed to initialize Lua 5.4 VM: {err}"),
+        )
+    })?;
+
+    scrub_globals(&lua)?;
+    let readonly_metatable = build_readonly_metatable(&lua)?;
+
+    let instructions_used = Arc::new(AtomicU64::new(0));
+    let step = (instruction_limit / 100).clamp(1, 1_000) as u32;
+    let hook_counter = Arc::clone(&instructions_used);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(step),
+        move |_lua, _debug| {
+            let total = hook_counter
+                .fetch_add(u64::from(step), Ordering::Relaxed)
+                .saturating_add(u64::from(step));
+            if total > instruction_limit {
+                Err(mlua::Error::RuntimeError(format!(
+                    "instruction limit exceeded ({instruction_limit})"
+                )))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    );
+
+    let memory_limit = usize::try_from(memory_limit_bytes).map_err(|_| {
+        AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            "memory_limit_bytes does not fit in usize",
+        )
+    })?;
+    lua.set_memory_limit(memory_limit).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::PolicySandboxError,
+            format!("failed to apply Lua memory limit ({memory_limit} bytes): {err}"),
+        )
+    })?;
+
+    Ok(SandboxedVm {
+        lua,
+        instructions_used,
+        instruction_limit,
+        readonly_metatable,
+    })
+}
+
+pub(crate) struct LuaSandbox {
+    vm: SandboxedVm,
 }
 
 impl LuaSandbox {
     pub(crate) fn new(source: &str, config: &LuaPolicyConfig) -> Result<Self, AgyLazyError> {
         validate_lua_policy_config(config)?;
+        let vm = create_sandboxed_lua(config.instruction_limit, config.memory_limit_bytes)?;
 
-        let allowed_stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
-        let lua = Lua::new_with(allowed_stdlib, LuaOptions::default()).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::PolicySandboxError,
-                format!("failed to initialize Lua 5.4 VM: {err}"),
-            )
-        })?;
-
-        scrub_globals(&lua)?;
-        let readonly_metatable = build_readonly_metatable(&lua)?;
-
-        let instructions_used = Arc::new(AtomicU64::new(0));
-        let limit = config.instruction_limit;
-        let step = (limit / 100).clamp(1, 1_000) as u32;
-        let hook_counter = Arc::clone(&instructions_used);
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(step),
-            move |_lua, _debug| {
-                let total = hook_counter
-                    .fetch_add(u64::from(step), Ordering::Relaxed)
-                    .saturating_add(u64::from(step));
-                if total > limit {
-                    Err(mlua::Error::RuntimeError(format!(
-                        "instruction limit exceeded ({limit})"
-                    )))
-                } else {
-                    Ok(VmState::Continue)
-                }
-            },
-        );
-
-        let memory_limit = usize::try_from(config.memory_limit_bytes).map_err(|_| {
-            AgyLazyError::new(
-                ErrorCode::ConfigInvalid,
-                "lua_policy.memory_limit_bytes does not fit in usize",
-            )
-        })?;
-        lua.set_memory_limit(memory_limit).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::PolicySandboxError,
-                format!("failed to apply Lua memory limit ({memory_limit} bytes): {err}"),
-            )
-        })?;
-
-        instructions_used.store(0, Ordering::Relaxed);
-        lua.load(source)
+        vm.instructions_used.store(0, Ordering::Relaxed);
+        vm.lua
+            .load(source)
             .set_name("agy-lazy-policy")
             .set_mode(ChunkMode::Text)
             .exec()
@@ -117,7 +148,7 @@ impl LuaSandbox {
             })?;
 
         // Verify `classify` is defined and callable right after script load.
-        let classify_val: Value = lua.globals().get("classify").map_err(|err| {
+        let classify_val: Value = vm.lua.globals().get("classify").map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::PolicySandboxError,
                 format!("failed to inspect `classify` global: {err}"),
@@ -130,12 +161,7 @@ impl LuaSandbox {
             ));
         }
 
-        Ok(Self {
-            lua,
-            instructions_used,
-            instruction_limit: limit,
-            readonly_metatable,
-        })
+        Ok(Self { vm })
     }
 
     pub(crate) fn evaluate(
@@ -143,20 +169,20 @@ impl LuaSandbox {
         item: &PolicyItemView,
         ctx: &PolicyContext,
     ) -> Result<PinTier, AgyLazyError> {
-        self.instructions_used.store(0, Ordering::Relaxed);
+        self.vm.instructions_used.store(0, Ordering::Relaxed);
 
         let result = self.invoke_classify(item, ctx);
         // Reclaim any temporary Lua allocations created during evaluation.
-        let _ = self.lua.gc_collect();
+        let _ = self.vm.lua.gc_collect();
 
         if result.is_err()
-            && self.instructions_used.load(Ordering::Relaxed) > self.instruction_limit
+            && self.vm.instructions_used.load(Ordering::Relaxed) > self.vm.instruction_limit
         {
             return Err(AgyLazyError::new(
                 ErrorCode::PolicySandboxError,
                 format!(
                     "Lua policy exceeded instruction limit ({})",
-                    self.instruction_limit
+                    self.vm.instruction_limit
                 ),
             ));
         }
@@ -169,7 +195,7 @@ impl LuaSandbox {
         item: &PolicyItemView,
         ctx: &PolicyContext,
     ) -> Result<PinTier, AgyLazyError> {
-        let globals = self.lua.globals();
+        let globals = self.vm.lua.globals();
         let classify: Function = globals.get("classify").map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::PolicySandboxError,
@@ -191,7 +217,7 @@ impl LuaSandbox {
     }
 
     fn make_item_table(&self, item: &PolicyItemView) -> Result<Table, AgyLazyError> {
-        let backing = self.lua.create_table().map_err(sandbox_err)?;
+        let backing = self.vm.lua.create_table().map_err(sandbox_err)?;
         backing.set("id", item.id.as_str()).map_err(sandbox_err)?;
         backing
             .set("kind", item.kind.as_str())
@@ -208,11 +234,11 @@ impl LuaSandbox {
         backing
             .set("search_hits", item.search_hits)
             .map_err(sandbox_err)?;
-        self.wrap_readonly(backing)
+        wrap_readonly(&self.vm.lua, &self.vm.readonly_metatable, backing)
     }
 
     fn make_ctx_table(&self, ctx: &PolicyContext) -> Result<Table, AgyLazyError> {
-        let backing = self.lua.create_table().map_err(sandbox_err)?;
+        let backing = self.vm.lua.create_table().map_err(sandbox_err)?;
         backing
             .set("pinned_tokens_used", ctx.pinned_tokens_used)
             .map_err(sandbox_err)?;
@@ -225,26 +251,33 @@ impl LuaSandbox {
         backing
             .set("baseline_turns", ctx.baseline_turns)
             .map_err(sandbox_err)?;
-        self.wrap_readonly(backing)
-    }
 
-    fn wrap_readonly(&self, backing: Table) -> Result<Table, AgyLazyError> {
-        let proxy = self.lua.create_table().map_err(sandbox_err)?;
-        let mt = self.lua.create_table().map_err(sandbox_err)?;
-        let template: Table = self
-            .lua
-            .registry_value(&self.readonly_metatable)
+        let markers_backing = self.vm.lua.create_table().map_err(sandbox_err)?;
+        for (idx, marker) in ctx.workspace_markers.iter().enumerate() {
+            markers_backing
+                .raw_set(idx + 1, marker.as_str())
+                .map_err(sandbox_err)?;
+        }
+        let markers_proxy =
+            wrap_readonly(&self.vm.lua, &self.vm.readonly_metatable, markers_backing)?;
+        backing
+            .set("workspace_markers", markers_proxy)
             .map_err(sandbox_err)?;
-        let deny_write: Function = template.get("__newindex").map_err(sandbox_err)?;
-        mt.set("__index", backing).map_err(sandbox_err)?;
-        mt.set("__newindex", deny_write).map_err(sandbox_err)?;
-        mt.set("__metatable", false).map_err(sandbox_err)?;
-        proxy.set_metatable(Some(mt));
-        Ok(proxy)
+
+        match ctx.active_profile.as_deref() {
+            Some(profile) => backing
+                .set("active_profile", profile)
+                .map_err(sandbox_err)?,
+            None => backing
+                .set("active_profile", Value::Nil)
+                .map_err(sandbox_err)?,
+        }
+
+        wrap_readonly(&self.vm.lua, &self.vm.readonly_metatable, backing)
     }
 }
 
-fn scrub_globals(lua: &Lua) -> Result<(), AgyLazyError> {
+pub(crate) fn scrub_globals(lua: &Lua) -> Result<(), AgyLazyError> {
     let globals = lua.globals();
     for name in FORBIDDEN_GLOBALS {
         globals.raw_set(*name, Value::Nil).map_err(|err| {
@@ -263,19 +296,94 @@ fn scrub_globals(lua: &Lua) -> Result<(), AgyLazyError> {
     Ok(())
 }
 
-fn build_readonly_metatable(lua: &Lua) -> Result<mlua::RegistryKey, AgyLazyError> {
-    let mt = lua.create_table().map_err(sandbox_err)?;
+pub(crate) fn build_readonly_metatable(lua: &Lua) -> Result<mlua::RegistryKey, AgyLazyError> {
+    let template = lua.create_table().map_err(sandbox_err)?;
     let deny_write = lua
         .create_function(
             |_lua, (_tbl, key, _val): (Table, Value, Value)| -> mlua::Result<()> {
                 Err(mlua::Error::RuntimeError(format!(
-                    "attempt to mutate read-only policy table field: {key:?}"
+                    "attempt to mutate read-only sandbox table field: {key:?}"
                 )))
             },
         )
         .map_err(sandbox_err)?;
+    let next_fn: Function = lua.globals().raw_get("next").map_err(sandbox_err)?;
+
+    // Registry-only weak-key map so Rust serializers can inspect read-only proxies
+    // without ever exposing the backing table to Lua code.
+    let proxies = lua.create_table().map_err(sandbox_err)?;
+    let proxies_mt = lua.create_table().map_err(sandbox_err)?;
+    proxies_mt.set("__mode", "k").map_err(sandbox_err)?;
+    proxies.set_metatable(Some(proxies_mt));
+
+    template
+        .set("__newindex", deny_write)
+        .map_err(sandbox_err)?;
+    template.set("__next", next_fn).map_err(sandbox_err)?;
+    template.set("__proxies", proxies).map_err(sandbox_err)?;
+    lua.create_registry_value(template).map_err(sandbox_err)
+}
+
+pub(crate) fn wrap_readonly(
+    lua: &Lua,
+    template_key: &mlua::RegistryKey,
+    backing: Table,
+) -> Result<Table, AgyLazyError> {
+    let proxy = lua.create_table().map_err(sandbox_err)?;
+    let mt = lua.create_table().map_err(sandbox_err)?;
+    let template: Table = lua.registry_value(template_key).map_err(sandbox_err)?;
+    let deny_write: Function = template.get("__newindex").map_err(sandbox_err)?;
+    let next_fn: Function = template.get("__next").map_err(sandbox_err)?;
+    let proxies: Table = template.get("__proxies").map_err(sandbox_err)?;
+
+    let backing_len = backing.clone();
+    let len_fn = lua
+        .create_function(move |_lua, _tbl: Table| Ok(backing_len.raw_len()))
+        .map_err(sandbox_err)?;
+
+    let backing_pairs = backing.clone();
+    let iter_fn = lua
+        .create_function(move |_lua, (_tbl, key): (Table, Value)| {
+            let (k, v): (Value, Value) = next_fn.call((backing_pairs.clone(), key))?;
+            Ok((k, v))
+        })
+        .map_err(sandbox_err)?;
+    let pairs_fn = lua
+        .create_function(move |_lua, tbl: Table| Ok((iter_fn.clone(), tbl, Value::Nil)))
+        .map_err(sandbox_err)?;
+
+    mt.set("__index", backing.clone()).map_err(sandbox_err)?;
     mt.set("__newindex", deny_write).map_err(sandbox_err)?;
-    lua.create_registry_value(mt).map_err(sandbox_err)
+    mt.set("__len", len_fn).map_err(sandbox_err)?;
+    mt.set("__pairs", pairs_fn).map_err(sandbox_err)?;
+    mt.set("__metatable", false).map_err(sandbox_err)?;
+    proxy.set_metatable(Some(mt));
+
+    proxies
+        .raw_set(proxy.clone(), backing)
+        .map_err(sandbox_err)?;
+    Ok(proxy)
+}
+
+/// Resolves a read-only proxy table back to its private backing table for Rust-side serialization.
+pub(crate) fn resolve_readonly_backing(
+    lua: &Lua,
+    template_key: &mlua::RegistryKey,
+    table: &Table,
+) -> Result<Table, AgyLazyError> {
+    let template: Table = lua.registry_value(template_key).map_err(sandbox_err)?;
+    let proxies: Table = template.get("__proxies").map_err(sandbox_err)?;
+    let mut current = table.clone();
+    for _ in 0..8 {
+        match proxies
+            .raw_get::<Value>(current.clone())
+            .map_err(sandbox_err)?
+        {
+            Value::Table(backing) => current = backing,
+            _ => return Ok(current),
+        }
+    }
+    Ok(current)
 }
 
 fn parse_pin_tier(value: Value) -> Result<PinTier, AgyLazyError> {
@@ -309,7 +417,7 @@ fn parse_pin_tier(value: Value) -> Result<PinTier, AgyLazyError> {
     }
 }
 
-fn sandbox_err(err: mlua::Error) -> AgyLazyError {
+pub(crate) fn sandbox_err(err: mlua::Error) -> AgyLazyError {
     AgyLazyError::new(
         ErrorCode::PolicySandboxError,
         format!("Lua sandbox error: {err}"),
