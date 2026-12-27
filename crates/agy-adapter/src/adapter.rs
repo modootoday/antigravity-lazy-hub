@@ -101,6 +101,7 @@ impl AntigravityAdapter {
     /// and all vaulted files/blobs (SHA-256 + symlink checks).
     /// Returns `(entry_count, vault_entry_count, vault_link_count)`.
     pub fn verify_snapshot_integrity(&self) -> Result<(usize, usize, usize), AgyLazyError> {
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
         let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
         if !manifest_path.is_file() {
             return Ok((0, 0, 0));
@@ -166,6 +167,7 @@ impl AntigravityAdapter {
             &manifest.vault_entries,
             true,
         )?;
+        verify_vault_links_for_restore(&self.config_root, &manifest.vault_links)?;
 
         Ok((
             manifest.entries.len(),
@@ -187,6 +189,57 @@ impl AntigravityAdapter {
             }
         }
         Ok(())
+    }
+
+    fn prepare_entry_restore(
+        &self,
+        entry: &SnapshotEntry,
+    ) -> Result<(PathBuf, Option<Vec<u8>>), AgyLazyError> {
+        verify_no_symlink_ancestors(&self.config_root, &entry.relative_path)?;
+        let target_path = resolve_contained_path(&self.config_root, &entry.relative_path)?;
+        if entry.original_exists {
+            let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("missing backup_file for '{}'", entry.relative_path),
+                )
+            })?;
+            let expected_sha = entry.sha256.as_deref().ok_or_else(|| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("missing sha256 for '{}'", entry.relative_path),
+                )
+            })?;
+
+            verify_no_symlink_ancestors(&self.snapshot_dir, backup_name)?;
+            let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
+            let backup_bytes = fs::read(&backup_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "missing or unreadable backup file '{}': {err}",
+                        backup_path.display()
+                    ),
+                )
+            })?;
+
+            if self.verify_checksums_on_restore {
+                let actual_sha = sha256_hex(&backup_bytes);
+                if actual_sha != expected_sha {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterChecksumMismatch,
+                        format!(
+                            "SHA-256 mismatch for '{}' (backup '{}'): expected {expected_sha}, got {actual_sha}",
+                            entry.relative_path, backup_name
+                        ),
+                    ));
+                }
+            }
+
+            Ok((target_path, Some(backup_bytes)))
+        } else {
+            Ok((target_path, None))
+        }
     }
 
     fn restore_from_manifest_path(
@@ -216,87 +269,66 @@ impl AntigravityAdapter {
         // target file (fail-closed, zero partial restore).
         let mut restore_plan: Vec<(PathBuf, Option<Vec<u8>>)> =
             Vec::with_capacity(manifest.entries.len());
+        let mut seen_entries: HashSet<String> = HashSet::with_capacity(manifest.entries.len());
 
         for entry in &manifest.entries {
-            verify_no_symlink_ancestors(&self.config_root, &entry.relative_path)?;
-            let target_path = resolve_contained_path(&self.config_root, &entry.relative_path)?;
-            if entry.original_exists {
-                let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
-                    AgyLazyError::new(
-                        ErrorCode::AdapterSnapshotInvalid,
-                        format!("missing backup_file for '{}'", entry.relative_path),
-                    )
-                })?;
-                let expected_sha = entry.sha256.as_deref().ok_or_else(|| {
-                    AgyLazyError::new(
-                        ErrorCode::AdapterSnapshotInvalid,
-                        format!("missing sha256 for '{}'", entry.relative_path),
-                    )
-                })?;
-
-                verify_no_symlink_ancestors(&self.snapshot_dir, backup_name)?;
-                let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
-                let backup_bytes = fs::read(&backup_path).map_err(|err| {
-                    AgyLazyError::new(
-                        ErrorCode::AdapterSnapshotInvalid,
-                        format!(
-                            "missing or unreadable backup file '{}': {err}",
-                            backup_path.display()
-                        ),
-                    )
-                })?;
-
-                if self.verify_checksums_on_restore {
-                    let actual_sha = sha256_hex(&backup_bytes);
-                    if actual_sha != expected_sha {
-                        return Err(AgyLazyError::new(
-                            ErrorCode::AdapterChecksumMismatch,
-                            format!(
-                                "SHA-256 mismatch for '{}' (backup '{}'): expected {expected_sha}, got {actual_sha}",
-                                entry.relative_path, backup_name
-                            ),
-                        ));
-                    }
-                }
-
-                restore_plan.push((target_path, Some(backup_bytes)));
-            } else {
-                restore_plan.push((target_path, None));
-            }
+            seen_entries.insert(path_map_key(&entry.relative_path));
+            restore_plan.push(self.prepare_entry_restore(entry)?);
         }
 
         // When restoring an older history snapshot while a newer active snapshot holds
-        // additional vaulted files or links, merge those extra entries into the restore
-        // plan so removing `vault/` never permanently destroys files vaulted after `manifest`.
+        // additional entries, vaulted files, or links, fail-closed validate the active
+        // manifest and merge those extra entries into the restore plan so files added
+        // or vaulted after `manifest` are cleanly restored.
         let mut effective_vault_entries = manifest.vault_entries.clone();
         let mut effective_vault_links = manifest.vault_links.clone();
         let active_manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
-        if manifest_path != active_manifest_path && active_manifest_path.is_file() {
-            if let Ok(active_bytes) = fs::read(&active_manifest_path) {
-                if let Ok(active_manifest) =
-                    serde_json::from_slice::<SnapshotManifest>(&active_bytes)
-                {
-                    if validate_manifest_strict(&active_manifest).is_ok() {
-                        let mut seen_vault: HashSet<String> = effective_vault_entries
-                            .iter()
-                            .map(|ve| path_map_key(&ve.relative_path))
-                            .collect();
-                        for ve in active_manifest.vault_entries {
-                            let k = path_map_key(&ve.relative_path);
-                            if seen_vault.insert(k) {
-                                effective_vault_entries.push(ve);
-                            }
-                        }
-                        let mut seen_links: HashSet<String> = effective_vault_links
-                            .iter()
-                            .map(|vl| path_map_key(&vl.relative_path))
-                            .collect();
-                        for vl in active_manifest.vault_links {
-                            let k = path_map_key(&vl.relative_path);
-                            if seen_links.insert(k) {
-                                effective_vault_links.push(vl);
-                            }
-                        }
+        if manifest_path != active_manifest_path {
+            verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
+            if active_manifest_path.is_file() {
+                let active_bytes = fs::read(&active_manifest_path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "failed to read active snapshot manifest '{}': {err}",
+                            active_manifest_path.display()
+                        ),
+                    )
+                })?;
+                let active_manifest: SnapshotManifest = serde_json::from_slice(&active_bytes)
+                    .map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::AdapterSnapshotInvalid,
+                            format!("malformed active snapshot manifest: {err}"),
+                        )
+                    })?;
+                validate_manifest_strict(&active_manifest)?;
+
+                for entry in &active_manifest.entries {
+                    let k = path_map_key(&entry.relative_path);
+                    if seen_entries.insert(k) {
+                        restore_plan.push(self.prepare_entry_restore(entry)?);
+                    }
+                }
+
+                let mut seen_vault: HashSet<String> = effective_vault_entries
+                    .iter()
+                    .map(|ve| path_map_key(&ve.relative_path))
+                    .collect();
+                for ve in active_manifest.vault_entries {
+                    let k = path_map_key(&ve.relative_path);
+                    if seen_vault.insert(k) {
+                        effective_vault_entries.push(ve);
+                    }
+                }
+                let mut seen_links: HashSet<String> = effective_vault_links
+                    .iter()
+                    .map(|vl| path_map_key(&vl.relative_path))
+                    .collect();
+                for vl in active_manifest.vault_links {
+                    let k = path_map_key(&vl.relative_path);
+                    if seen_links.insert(k) {
+                        effective_vault_links.push(vl);
                     }
                 }
             }
@@ -405,7 +437,7 @@ impl AntigravityAdapter {
         let mut baseline_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut entries_by_key: BTreeMap<String, SnapshotEntry> = BTreeMap::new();
         for entry in &manifest.entries {
-            let key = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
+            let key = path_map_key(&entry.relative_path);
             if entry.original_exists {
                 let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
                     AgyLazyError::new(
@@ -419,6 +451,7 @@ impl AntigravityAdapter {
                         format!("missing sha256 for '{}'", entry.relative_path),
                     )
                 })?;
+                verify_no_symlink_ancestors(&self.snapshot_dir, backup_name)?;
                 let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
                 let bytes = fs::read(&backup_path).map_err(|err| {
                     AgyLazyError::new(
@@ -446,13 +479,14 @@ impl AntigravityAdapter {
             entries_by_key.insert(key, entry.clone());
         }
 
-        // Fail closed if any previously vaulted file is missing or corrupted before re-syncing.
+        // Fail closed if any previously vaulted file or link is missing or corrupted before re-syncing.
         let _ = verify_vault_for_restore(
             &self.config_root,
             &self.snapshot_dir,
             &manifest.vault_entries,
             self.verify_checksums_on_restore,
         )?;
+        let _ = verify_vault_links_for_restore(&self.config_root, &manifest.vault_links)?;
 
         Ok(ActiveResyncState {
             manifest,
@@ -473,7 +507,7 @@ struct ActiveResyncState {
 fn validate_inventory_strict(inventory: &ManagedInventory) -> Result<(), AgyLazyError> {
     inventory.validate()?;
     for plugin in &inventory.disabled_plugins {
-        if plugin.trim() == "agy-lazy" {
+        if plugin.trim().eq_ignore_ascii_case("agy-lazy") {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 "self-plugin 'agy-lazy' must never appear in disabled_plugins",
@@ -616,7 +650,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 .is_file());
 
         for (idx, rel_path) in self.target_files.iter().enumerate() {
-            let key = rel_path.replace('\\', "/").to_ascii_lowercase();
+            let key = path_map_key(rel_path);
             covered_keys.insert(key.clone());
             let target_path = resolve_contained_path(&self.config_root, rel_path)?;
             let live_bytes = if target_path.exists() {
@@ -636,17 +670,18 @@ impl AdapterProjectionPort for AntigravityAdapter {
             let file_name = key.rsplit('/').next().unwrap_or(key.as_str());
             let projected_bytes = if let Some(ref resync) = active_resync {
                 let baseline_ref = resync.baseline_bytes.get(&key).map(Vec::as_slice);
-                let effective_existing: Option<Vec<u8>> = match file_name {
-                    "config.json" => reconcile_global_config_baseline(
-                        live_bytes.as_deref(),
-                        baseline_ref,
-                        &resync.inventory.disabled_plugins,
-                    )?,
-                    "mcp_config.json" => {
-                        merge_disabled_mcp_servers(live_bytes.as_deref(), baseline_ref)
-                    }
-                    _ => live_bytes.clone(),
-                };
+                let effective_existing: Option<Vec<u8>> =
+                    match file_name.to_ascii_lowercase().as_str() {
+                        "config.json" => reconcile_global_config_baseline(
+                            live_bytes.as_deref(),
+                            baseline_ref,
+                            &resync.inventory.disabled_plugins,
+                        )?,
+                        "mcp_config.json" => {
+                            merge_disabled_mcp_servers(live_bytes.as_deref(), baseline_ref)
+                        }
+                        _ => live_bytes.clone(),
+                    };
                 render_projected_file(
                     rel_path,
                     plan,
@@ -812,6 +847,9 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 };
                 let projected_bytes =
                     render_proxied_plugin_mcp_config(&source_bytes, &target.server_names)?;
+                if projected_bytes == source_bytes && preserved.is_none() {
+                    continue;
+                }
                 covered_keys.insert(key.clone());
                 projections.push((target_path, projected_bytes));
                 if let Some(p) = preserved {
@@ -836,8 +874,73 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         if let Some(ref resync) = active_resync {
             for entry in &resync.manifest.entries {
-                let key = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
-                if !covered_keys.contains(&key) {
+                let norm_rel = entry.relative_path.replace('\\', "/");
+                let key = path_map_key(&norm_rel);
+                if covered_keys.contains(&key) {
+                    continue;
+                }
+                if norm_rel.starts_with("plugins/") {
+                    // Previously demoted non-always-on plugin rules are omitted from
+                    // `discover_plugin_rule_demote_targets` on re-sync because they already
+                    // carry `trigger: model_decision` on disk. Keep them preserved while
+                    // rule demotion stays enabled for that plugin and the file still exists.
+                    let keep_already_demoted_rule = if plan.protection.demote_plugin_rules {
+                        if let Some(rest) = norm_rel.strip_prefix("plugins/") {
+                            let mut parts = rest.splitn(3, '/');
+                            let pname = parts.next().unwrap_or("");
+                            let subdir = parts.next().unwrap_or("");
+                            let tail = parts.next().unwrap_or("");
+                            let file_name = tail.rsplit('/').next().unwrap_or(tail);
+                            let is_always_on_name = file_name.eq_ignore_ascii_case("AGENTS.md")
+                                || file_name.eq_ignore_ascii_case("GEMINI.md");
+                            let is_excluded = plan
+                                .protection
+                                .demote_plugin_rules_exclude
+                                .iter()
+                                .any(|ex| ex.trim().eq_ignore_ascii_case(pname));
+                            let is_disabled = disabled_plugin_set.contains(pname);
+                            if subdir == "rules"
+                                && norm_rel.to_ascii_lowercase().ends_with(".md")
+                                && !is_always_on_name
+                                && !pname.eq_ignore_ascii_case("agy-lazy")
+                                && !is_excluded
+                                && !is_disabled
+                            {
+                                verify_no_symlink_ancestors(
+                                    &self.config_root,
+                                    &entry.relative_path,
+                                )?;
+                                let target_path = resolve_contained_path(
+                                    &self.config_root,
+                                    &entry.relative_path,
+                                )?;
+                                target_path.exists()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if keep_already_demoted_rule {
+                        entries.push(entry.clone());
+                        continue;
+                    }
+                    // Otherwise the previously managed plugin file is no longer targeted:
+                    // restore its baseline onto disk (if it still exists) and drop it from manifest.entries.
+                    if entry.original_exists {
+                        if let Some(baseline) = resync.baseline_bytes.get(&key) {
+                            verify_no_symlink_ancestors(&self.config_root, &entry.relative_path)?;
+                            let target_path =
+                                resolve_contained_path(&self.config_root, &entry.relative_path)?;
+                            if target_path.exists() {
+                                projections.push((target_path, baseline.clone()));
+                            }
+                        }
+                    }
+                } else {
                     entries.push(entry.clone());
                 }
             }
@@ -3760,5 +3863,328 @@ mod tests {
             fs::read(config_root.join("plugins/arks/mcp_config.json")).unwrap(),
             arks_mcp_orig
         );
+    }
+
+    #[test]
+    fn resync_restores_dropped_plugin_rule_and_mcp_and_removes_from_manifest() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/p1/rules")).unwrap();
+        fs::create_dir_all(config_root.join("plugins/p2/rules")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let rule1_orig = b"---\ntrigger: always_on\ndescription: P1 rule\n---\n# P1\nBody 1\n";
+        let rule2_orig = b"# P2\nBody 2\n";
+        let mcp1_orig =
+            br#"{"mcpServers":{"srv1":{"command":"srv1","args":[]},"oauth":{"url":"https://e.com"}}}"#;
+        fs::write(config_root.join("plugins/p1/rules/r1.md"), rule1_orig).unwrap();
+        fs::write(config_root.join("plugins/p2/rules/r2.md"), rule2_orig).unwrap();
+        fs::write(config_root.join("plugins/p1/mcp_config.json"), mcp1_orig).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection = AdapterProtectionConfig::default();
+        plan.demote_plugin_rule_targets = vec![
+            agy_lazy_contracts::PluginRuleDemoteTarget {
+                plugin_name: "p1".to_string(),
+                rel_path: "plugins/p1/rules/r1.md".to_string(),
+            },
+            agy_lazy_contracts::PluginRuleDemoteTarget {
+                plugin_name: "p2".to_string(),
+                rel_path: "plugins/p2/rules/r2.md".to_string(),
+            },
+        ];
+        plan.proxy_plugin_mcp_targets = vec![agy_lazy_contracts::PluginMcpProxyTarget {
+            plugin_name: "p1".to_string(),
+            mcp_config_rel_path: "plugins/p1/mcp_config.json".to_string(),
+            server_names: vec!["srv1".to_string()],
+        }];
+
+        let m1 = adapter.sync(&plan).expect("sync1 ok");
+        assert!(m1
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "plugins/p1/rules/r1.md"));
+        assert!(m1
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "plugins/p2/rules/r2.md"));
+        assert!(m1
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "plugins/p1/mcp_config.json"));
+
+        // User deletes p2 rule before re-sync; p1 rule & mcp are toggled off in plan.
+        fs::remove_file(config_root.join("plugins/p2/rules/r2.md")).unwrap();
+        plan.protection.demote_plugin_rules = false;
+        plan.protection.proxy_plugin_mcp_servers = false;
+
+        let m2 = adapter.sync(&plan).expect("sync2 ok");
+        assert_eq!(
+            fs::read(config_root.join("plugins/p1/rules/r1.md")).unwrap(),
+            rule1_orig
+        );
+        assert_eq!(
+            fs::read(config_root.join("plugins/p1/mcp_config.json")).unwrap(),
+            mcp1_orig
+        );
+        assert!(
+            !config_root.join("plugins/p2/rules/r2.md").exists(),
+            "deleted plugin file must not be recreated on re-sync"
+        );
+        assert!(
+            !m2.entries
+                .iter()
+                .any(|e| e.relative_path.starts_with("plugins/")),
+            "dropped plugin entries must be removed from manifest.entries"
+        );
+        adapter.verify_snapshot_integrity().expect("integrity ok");
+    }
+
+    #[test]
+    fn noop_plugin_mcp_config_is_not_backed_up_or_rewritten() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/p1")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        // Compact JSON with disabled server: proxying it is a no-op.
+        let mcp_orig = br#"{"mcpServers":{"srv1":{"command":"srv1","disabled":true}}}"#;
+        fs::write(config_root.join("plugins/p1/mcp_config.json"), mcp_orig).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection = AdapterProtectionConfig::default();
+        plan.proxy_plugin_mcp_targets = vec![agy_lazy_contracts::PluginMcpProxyTarget {
+            plugin_name: "p1".to_string(),
+            mcp_config_rel_path: "plugins/p1/mcp_config.json".to_string(),
+            server_names: vec!["srv1".to_string()],
+        }];
+
+        let manifest = adapter.sync(&plan).expect("sync ok");
+        assert_eq!(
+            fs::read(config_root.join("plugins/p1/mcp_config.json")).unwrap(),
+            mcp_orig
+        );
+        assert!(
+            !manifest
+                .entries
+                .iter()
+                .any(|e| e.relative_path == "plugins/p1/mcp_config.json"),
+            "no-op plugin mcp_config.json must not be added to manifest.entries"
+        );
+        let has_plugin_backup = fs::read_dir(&snapshot_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("plugins_p1_mcp_config")
+            });
+        assert!(!has_plugin_backup, "no-op must not create a backup file");
+    }
+
+    #[test]
+    fn restore_snapshot_merges_newer_active_entries_and_fails_closed_on_corrupt_active_manifest() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/p1/rules")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let rule_orig = b"---\ntrigger: always_on\ndescription: Rule\n---\n# Body\n";
+        let mcp_orig = br#"{"mcpServers":{"s1":{"command":"s1","args":[]}}}"#;
+        fs::write(config_root.join("plugins/p1/rules/r.md"), rule_orig).unwrap();
+        fs::write(config_root.join("plugins/p1/mcp_config.json"), mcp_orig).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection.demote_plugin_rules = false;
+        plan.protection.proxy_plugin_mcp_servers = false;
+
+        // Sync 1 does not manage plugin files yet.
+        adapter.sync(&plan).expect("sync1 ok");
+        let history_id_1 = adapter.list_snapshots().unwrap()[0].snapshot_id.clone();
+
+        // Sync 2 enables rule demotion and MCP proxying.
+        plan.protection.demote_plugin_rules = true;
+        plan.protection.proxy_plugin_mcp_servers = true;
+        plan.demote_plugin_rule_targets = vec![agy_lazy_contracts::PluginRuleDemoteTarget {
+            plugin_name: "p1".to_string(),
+            rel_path: "plugins/p1/rules/r.md".to_string(),
+        }];
+        plan.proxy_plugin_mcp_targets = vec![agy_lazy_contracts::PluginMcpProxyTarget {
+            plugin_name: "p1".to_string(),
+            mcp_config_rel_path: "plugins/p1/mcp_config.json".to_string(),
+            server_names: vec!["s1".to_string()],
+        }];
+        adapter.sync(&plan).expect("sync2 ok");
+        assert_ne!(
+            fs::read(config_root.join("plugins/p1/rules/r.md")).unwrap(),
+            rule_orig
+        );
+
+        // Corrupt active snapshot.json -> restoring older history snapshot must fail closed.
+        let active_path = snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        let valid_active_bytes = fs::read(&active_path).unwrap();
+        fs::write(&active_path, b"{not valid json").unwrap();
+        let err = adapter
+            .restore_snapshot(&history_id_1)
+            .expect_err("corrupt active manifest must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+
+        // Restore valid active manifest -> restoring older history snapshot merges newer
+        // active entries and restores both plugin files bit-for-bit.
+        fs::write(&active_path, &valid_active_bytes).unwrap();
+        adapter
+            .restore_snapshot(&history_id_1)
+            .expect("restore_snapshot ok");
+        assert_eq!(
+            fs::read(config_root.join("plugins/p1/rules/r.md")).unwrap(),
+            rule_orig
+        );
+        assert_eq!(
+            fs::read(config_root.join("plugins/p1/mcp_config.json")).unwrap(),
+            mcp_orig
+        );
+    }
+
+    #[test]
+    fn verify_snapshot_integrity_validates_vault_links() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        let target_dir = dir.path().join("linked-target");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("SKILL.md"), b"---\nname: linked\n---\n").unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let link_path = config_root.join("skills").join("linked-skill");
+        create_test_dir_link(&link_path, &target_dir);
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.vault_link_dirs = vec!["linked-skill".to_string()];
+
+        adapter.sync(&plan).expect("sync ok");
+        let (_, _, link_count) = adapter
+            .verify_snapshot_integrity()
+            .expect("integrity ok with valid unlinked slot");
+        assert_eq!(link_count, 1);
+
+        // Creating a conflicting regular directory at the vaulted link slot must fail integrity.
+        fs::create_dir_all(&link_path).unwrap();
+        let err = adapter
+            .verify_snapshot_integrity()
+            .expect_err("conflicting directory at vault_links slot must fail integrity");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+    }
+
+    #[test]
+    fn render_demoted_rule_markdown_handles_bom_empty_comments_and_empty_description() {
+        // 1. Empty & BOM+whitespace files are returned unchanged.
+        assert_eq!(render_demoted_rule_markdown(b"", "p"), b"");
+        let bom_ws = b"\xef\xbb\xbf  \r\n\t ";
+        assert_eq!(render_demoted_rule_markdown(bom_ws, "p"), bom_ws);
+
+        // 2. UTF-8 BOM + existing frontmatter does not emit duplicate `---` header.
+        let bom_fm =
+            b"\xef\xbb\xbf---\ntrigger: always_on\ndescription: \"\"\n---\n# Title\nBody\n";
+        let rendered_bom =
+            String::from_utf8(render_demoted_rule_markdown(bom_fm, "my-plugin")).unwrap();
+        assert!(!rendered_bom.starts_with('\u{feff}'));
+        assert_eq!(rendered_bom.matches("---\n").count(), 2);
+        assert!(rendered_bom.contains("trigger: model_decision\n"));
+        assert!(rendered_bom.contains("description: \"Title (read when working with my-plugin)\""));
+        assert!(!rendered_bom.contains("description: \"\""));
+
+        // 3. Inline `#` comment on `trigger: model_decision # note` is recognized as already demoted.
+        let inline_comment =
+            b"\xef\xbb\xbf---\ntrigger: model_decision # keep me\ndescription: Keep\n---\n# Title\n";
+        assert_eq!(
+            render_demoted_rule_markdown(inline_comment, "p"),
+            inline_comment
+        );
+
+        // 4. Inline `#` comment containing `model_decision` on `always_on` is NOT treated as demoted.
+        let misleading_comment =
+            b"---\ntrigger: always_on # model_decision\ndescription: ''\n---\n# Rule\n";
+        let rendered_misleading =
+            String::from_utf8(render_demoted_rule_markdown(misleading_comment, "p")).unwrap();
+        assert!(rendered_misleading.contains("trigger: model_decision\n"));
+        assert!(rendered_misleading.contains("description: \"Rule (read when working with p)\""));
+
+        // 5. Block scalar `description: >` is preserved as non-empty.
+        let block_scalar =
+            b"---\ntrigger: always_on\ndescription: >\n  Multi-line description\n---\n# Rule\n";
+        let rendered_block =
+            String::from_utf8(render_demoted_rule_markdown(block_scalar, "p")).unwrap();
+        assert!(rendered_block.contains("description: >\n  Multi-line description"));
+        assert!(!rendered_block.contains("Rule (read when working with p)"));
+
+        // 6. BOM without frontmatter strips BOM before body so no mid-file BOM appears.
+        let bom_plain = b"\xef\xbb\xbf# Plain Rule\nUse carefully.\n";
+        let rendered_plain =
+            String::from_utf8(render_demoted_rule_markdown(bom_plain, "p")).unwrap();
+        assert!(!rendered_plain.contains('\u{feff}'));
+        assert!(rendered_plain.starts_with("---\ntrigger: model_decision\n"));
+        assert!(rendered_plain.ends_with("# Plain Rule\nUse carefully.\n"));
+    }
+
+    #[test]
+    fn render_proxied_plugin_mcp_config_preserves_disabled_servers() {
+        let orig = br#"{
+  "mcpServers": {
+    "enabled-srv": { "command": "npx", "args": ["a"] },
+    "disabled-srv": { "command": "npx", "args": ["b"], "disabled": true },
+    "kept-srv": { "url": "https://example.com/mcp" }
+  },
+  "extraKey": 42
+}"#;
+        let out = render_proxied_plugin_mcp_config(
+            orig,
+            &["enabled-srv".to_string(), "disabled-srv".to_string()],
+        )
+        .expect("render ok");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(parsed["mcpServers"].get("enabled-srv").is_none());
+        assert!(parsed["mcpServers"].get("disabled-srv").is_some());
+        assert!(parsed["mcpServers"].get("kept-srv").is_some());
+        assert_eq!(parsed["extraKey"], 42);
     }
 }

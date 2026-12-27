@@ -5,12 +5,21 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "agy-lazy";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
 
 /// Serves the unified 3-meta-tool MCP JSON-RPC 2.0 protocol over `stdin`/`stdout`.
 ///
@@ -31,8 +40,11 @@ pub async fn serve_stdio(
         }));
     });
 
-    let app =
-        AppRuntime::load_with_list_changed(workspace, explicit_config, Some(list_changed_cb))?;
+    let app = Arc::new(AppRuntime::load_with_list_changed(
+        workspace,
+        explicit_config,
+        Some(list_changed_cb),
+    )?);
 
     let idle_timeout_sec = app.config.mcp_proxy.idle_timeout_sec;
     let reaper_handle = if idle_timeout_sec > 0 {
@@ -56,7 +68,7 @@ pub async fn serve_stdio(
 
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let result = serve_loop_with_io(&app, stdin, stdout, notify_rx).await;
+    let result = serve_loop_with_io(Arc::clone(&app), stdin, stdout, notify_rx).await;
 
     if let Some(handle) = reaper_handle {
         handle.abort();
@@ -68,72 +80,272 @@ pub async fn serve_stdio(
 }
 
 async fn serve_loop_with_io<R, W>(
-    app: &AppRuntime,
+    app: Arc<AppRuntime>,
     reader: R,
-    mut writer: W,
-    mut notify_rx: mpsc::UnboundedReceiver<Value>,
+    writer: W,
+    notify_rx: mpsc::UnboundedReceiver<Value>,
 ) -> Result<(), AgyLazyError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
+    serve_loop_with_io_bounded(app, reader, writer, notify_rx, MAX_JSONRPC_LINE_BYTES).await
+}
+
+async fn serve_loop_with_io_bounded<R, W>(
+    app: Arc<AppRuntime>,
+    reader: R,
+    mut writer: W,
+    mut notify_rx: mpsc::UnboundedReceiver<Value>,
+    max_line_bytes: usize,
+) -> Result<(), AgyLazyError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf_reader = BufReader::new(reader);
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<Value>();
+    let mut tasks: JoinSet<()> = JoinSet::new();
     let mut notify_open = true;
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+    let mut disconnected = false;
 
     loop {
         tokio::select! {
-            line_res = lines.next_line() => {
-                let maybe_line = line_res.map_err(|err| {
+            line_res = read_bounded_line(&mut buf_reader, &mut line_buf, &mut discarding, max_line_bytes) => {
+                let bounded = line_res.map_err(|err| {
                     AgyLazyError::new(
                         ErrorCode::RouterTransportError,
                         format!("failed reading stdin JSON-RPC frame: {err}"),
                     )
                 })?;
-                let Some(line) = maybe_line else {
-                    break;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                match bounded {
+                    BoundedLine::Eof => break,
+                    BoundedLine::TooLong => {
+                        let frame = jsonrpc_error(
+                            Value::Null,
+                            -32600,
+                            "request line exceeds maximum size",
+                        );
+                        if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                    BoundedLine::Line(bytes) => {
+                        let text = match std::str::from_utf8(&bytes) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let frame = jsonrpc_error(
+                                    Value::Null,
+                                    -32700,
+                                    format!("parse error: invalid UTF-8: {err}"),
+                                );
+                                if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+                                    disconnected = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(msg) => {
+                                let app_cloned = Arc::clone(&app);
+                                let tx = resp_tx.clone();
+                                tasks.spawn(async move {
+                                    if let Some(frame) = handle_message(&app_cloned, msg).await {
+                                        let _ = tx.send(frame);
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                let frame = jsonrpc_error(
+                                    Value::Null,
+                                    -32700,
+                                    format!("parse error: {err}"),
+                                );
+                                if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-
-                let response = match serde_json::from_str::<Value>(trimmed) {
-                    Ok(msg) => handle_message(app, msg).await,
-                    Err(err) => Some(jsonrpc_error(
-                        Value::Null,
-                        -32700,
-                        format!("parse error: {err}"),
-                    )),
-                };
-
-                if let Some(frame) = response {
-                    write_ndjson_frame(&mut writer, &frame).await?;
+            }
+            maybe_resp = resp_rx.recv() => {
+                if let Some(frame) = maybe_resp {
+                    if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
             maybe_notif = notify_rx.recv(), if notify_open => {
                 match maybe_notif {
                     Some(notif) => {
-                        write_ndjson_frame(&mut writer, &notif).await?;
+                        if !write_ndjson_frame_or_disconnect(&mut writer, &notif).await? {
+                            disconnected = true;
+                            break;
+                        }
                     }
                     None => {
                         notify_open = false;
                     }
                 }
             }
+            Some(join_res) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(err) = join_res {
+                    tracing::warn!(error = %err, "JSON-RPC request task failed");
+                }
+            }
         }
     }
 
+    drop(resp_tx);
+    if !disconnected && !tasks.is_empty() {
+        let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        loop {
+            if tasks.is_empty() {
+                break;
+            }
+            tokio::select! {
+                maybe_resp = resp_rx.recv() => {
+                    match maybe_resp {
+                        Some(frame) => {
+                            if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                maybe_notif = notify_rx.recv(), if notify_open => {
+                    match maybe_notif {
+                        Some(notif) => {
+                            if !write_ndjson_frame_or_disconnect(&mut writer, &notif).await? {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        None => notify_open = false,
+                    }
+                }
+                res = tasks.join_next() => {
+                    if let Some(Err(err)) = res {
+                        tracing::warn!(error = %err, "JSON-RPC request task failed during shutdown");
+                    }
+                }
+                _ = tokio::time::sleep_until(drain_deadline) => {
+                    tracing::warn!("timed out draining in-flight JSON-RPC tasks on stdin EOF; aborting remaining tasks");
+                    tasks.abort_all();
+                    break;
+                }
+            }
+        }
+    }
+
+    if disconnected {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        return Ok(());
+    }
+
+    while let Ok(frame) = resp_rx.try_recv() {
+        if !write_ndjson_frame_or_disconnect(&mut writer, &frame).await? {
+            return Ok(());
+        }
+    }
     while let Ok(notif) = notify_rx.try_recv() {
-        write_ndjson_frame(&mut writer, &notif).await?;
+        if !write_ndjson_frame_or_disconnect(&mut writer, &notif).await? {
+            return Ok(());
+        }
     }
 
     Ok(())
 }
 
-async fn write_ndjson_frame<W: AsyncWrite + Unpin>(
+/// Cancel-safe bounded NDJSON line reader: `line_buf` and `discarding` live in the caller
+/// across `tokio::select!` branches so partial chunks are never lost on branch cancellation.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    discarding: &mut bool,
+    max_bytes: usize,
+) -> Result<BoundedLine, std::io::Error> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if *discarding {
+                line_buf.clear();
+                *discarding = false;
+                return Ok(BoundedLine::TooLong);
+            }
+            if line_buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(std::mem::take(line_buf)));
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let consume_len = nl_pos + 1;
+            if *discarding {
+                reader.consume(consume_len);
+                line_buf.clear();
+                *discarding = false;
+                return Ok(BoundedLine::TooLong);
+            }
+            if line_buf.len().saturating_add(nl_pos) > max_bytes {
+                reader.consume(consume_len);
+                line_buf.clear();
+                *discarding = false;
+                return Ok(BoundedLine::TooLong);
+            }
+            line_buf.extend_from_slice(&available[..nl_pos]);
+            reader.consume(consume_len);
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            return Ok(BoundedLine::Line(std::mem::take(line_buf)));
+        }
+
+        let len = available.len();
+        if *discarding {
+            reader.consume(len);
+            continue;
+        }
+        if line_buf.len().saturating_add(len) > max_bytes {
+            *line_buf = Vec::new();
+            *discarding = true;
+            reader.consume(len);
+            continue;
+        }
+        line_buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn is_disconnect_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Writes an NDJSON frame, returning `Ok(false)` on normal client disconnect IO errors
+/// (`BrokenPipe`, `UnexpectedEof`, `ConnectionReset`).
+async fn write_ndjson_frame_or_disconnect<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Value,
-) -> Result<(), AgyLazyError> {
+) -> Result<bool, AgyLazyError> {
     let mut serialized = serde_json::to_string(frame).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::SchemaInvalid,
@@ -141,35 +353,56 @@ async fn write_ndjson_frame<W: AsyncWrite + Unpin>(
         )
     })?;
     serialized.push('\n');
-    writer
-        .write_all(serialized.as_bytes())
-        .await
-        .map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::RouterTransportError,
-                format!("failed writing stdout JSON-RPC frame: {err}"),
-            )
-        })?;
-    writer.flush().await.map_err(|err| {
-        AgyLazyError::new(
+    if let Err(err) = writer.write_all(serialized.as_bytes()).await {
+        if is_disconnect_io_error(&err) {
+            return Ok(false);
+        }
+        return Err(AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("failed writing stdout JSON-RPC frame: {err}"),
+        ));
+    }
+    if let Err(err) = writer.flush().await {
+        if is_disconnect_io_error(&err) {
+            return Ok(false);
+        }
+        return Err(AgyLazyError::new(
             ErrorCode::RouterTransportError,
             format!("failed flushing stdout JSON-RPC frame: {err}"),
-        )
-    })
+        ));
+    }
+    Ok(true)
 }
 
 async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = match msg.get("method").and_then(Value::as_str) {
-        Some(m) => m,
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid JSON-RPC request: frame must be a JSON object",
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+    let method = match obj.get("method") {
+        Some(Value::String(m)) => m.as_str(),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid JSON-RPC request: method must be a string",
+            ));
+        }
         None => {
-            return id.map(|req_id| {
-                jsonrpc_error(req_id, -32600, "invalid JSON-RPC request: missing method")
-            });
+            return Some(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid JSON-RPC request: missing method",
+            ));
         }
     };
 
-    // Notifications omit `id` and expect no reply frame.
+    // Notifications (objects with `method` and no `id`) expect no reply frame.
     let req_id = match id {
         Some(i) => i,
         None => {
@@ -178,7 +411,7 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
         }
     };
 
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
         "initialize" => Some(jsonrpc_ok(
@@ -274,7 +507,19 @@ fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::DEFAULT_CACHE_REL;
+    use agy_lazy_contracts::{McpServerConfig, McpToolDescriptor, McpTransportKind};
+    use agy_lazy_discovery::{current_unix_ms, SchemaCache};
+    use std::collections::BTreeMap;
+    use std::fs;
     use tokio::io::AsyncReadExt;
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn app_runtime_is_send_sync_static() {
+        assert_send_sync_static::<AppRuntime>();
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn initialize_advertises_list_changed_and_tools_list_is_canonical() {
@@ -306,7 +551,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn serve_loop_multiplexes_list_changed_notifications_as_ndjson() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = AppRuntime::load(tmp.path().to_path_buf(), None).unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
 
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(json!({
@@ -321,7 +566,7 @@ mod tests {
 
         let server_task =
             tokio::spawn(
-                async move { serve_loop_with_io(&app, server_read, server_write, rx).await },
+                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
             );
 
         client_write
@@ -345,5 +590,224 @@ mod tests {
             .any(|f| f.get("method").and_then(Value::as_str)
                 == Some("notifications/tools/list_changed")));
         assert!(frames.iter().any(|f| f.get("id") == Some(&json!(1))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn non_object_and_empty_object_frames_return_invalid_request_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let (_tx, rx) = mpsc::unbounded_channel();
+
+        let (mut client_write, server_read) = tokio::io::duplex(4096);
+        let (server_write, mut client_read) = tokio::io::duplex(4096);
+
+        let server_task =
+            tokio::spawn(
+                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
+            );
+
+        client_write
+            .write_all(
+                b"[1,2,3]\n42\n{}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n",
+            )
+            .await
+            .unwrap();
+        client_write.shutdown().await.unwrap();
+
+        let mut output = String::new();
+        client_read.read_to_string(&mut output).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let frames: Vec<Value> = output
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid NDJSON"))
+            .collect();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["error"]["code"] == json!(-32600))
+                .count(),
+            3
+        );
+        assert!(frames
+            .iter()
+            .any(|f| f["id"] == json!(9) && f["result"] == json!({})));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_request_line_returns_32600_and_recovers_on_next_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let (_tx, rx) = mpsc::unbounded_channel();
+
+        let (mut client_write, server_read) = tokio::io::duplex(4096);
+        let (server_write, mut client_read) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io_bounded(app, server_read, server_write, rx, 64).await
+        });
+
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n",
+            "x".repeat(128)
+        );
+        client_write.write_all(oversized.as_bytes()).await.unwrap();
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        client_write.shutdown().await.unwrap();
+
+        let mut output = String::new();
+        client_read.read_to_string(&mut output).await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let frames: Vec<Value> = output
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid NDJSON"))
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["error"]["code"], json!(-32600));
+        assert!(frames[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum size"));
+        assert_eq!(frames[1]["id"], json!(2));
+        assert_eq!(frames[1]["result"], json!({}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_writer_on_eof_returns_ok_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed"
+        }))
+        .unwrap();
+        drop(tx);
+
+        let (mut client_write, server_read) = tokio::io::duplex(4096);
+        let (server_write, client_read) = tokio::io::duplex(4096);
+        drop(client_read);
+        client_write.shutdown().await.unwrap();
+
+        let result = serve_loop_with_io(app, server_read, server_write, rx).await;
+        assert!(
+            result.is_ok(),
+            "expected clean EOF on closed writer: {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_ping_completes_while_slow_tools_call_is_in_flight() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_slow_srv = Arc::clone(&release_slow);
+
+        let mock_http = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            release_slow_srv.notified().await;
+            drop(socket);
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join(".agents");
+        let cache_dir = tmp.path().join(DEFAULT_CACHE_REL);
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "slow-http": {
+                        "serverUrl": format!("http://{addr}/mcp")
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let srv = McpServerConfig {
+            name: "slow-http".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        let tool = McpToolDescriptor {
+            id: "mcp:slow-http:slow_op".to_string(),
+            server_name: "slow-http".to_string(),
+            name: "slow_op".to_string(),
+            source: "workspace".to_string(),
+            summary: "Slow HTTP op".to_string(),
+            description: "Slow HTTP op".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 15,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        SchemaCache::new(cache_dir, 3600)
+            .store_scoped(&srv, "workspace", &[tool], current_unix_ms(), None)
+            .unwrap();
+
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let mut client_lines = BufReader::new(client_read).lines();
+
+        let server_task =
+            tokio::spawn(
+                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
+            );
+
+        // 1. Start slow tools/call (id=1) and wait until mock TCP listener accepts it.
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lazy_call\",\"arguments\":{\"id\":\"mcp:slow-http:slow_op\",\"arguments\":{}}}}\n",
+            )
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        // 2. Send ping (id=2) while id=1 is blocked on slow HTTP and assert id=2 returns first!
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+
+        let first_line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .expect("ping must not be head-of-line blocked")
+            .unwrap()
+            .expect("ping frame");
+        let first_json: Value = serde_json::from_str(&first_line).unwrap();
+        assert_eq!(first_json["id"], json!(2));
+        assert_eq!(first_json["result"], json!({}));
+
+        // 3. Release slow request and verify id=1 completes cleanly.
+        release_slow.notify_one();
+        client_write.shutdown().await.unwrap();
+
+        let second_line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .expect("slow request completes after release")
+            .unwrap()
+            .expect("slow frame");
+        let second_json: Value = serde_json::from_str(&second_line).unwrap();
+        assert_eq!(second_json["id"], json!(1));
+
+        mock_http.await.unwrap();
+        server_task.await.unwrap().unwrap();
     }
 }

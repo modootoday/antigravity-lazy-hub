@@ -40,9 +40,10 @@ fn main() {
     test_idle_reaper_reaps_without_stalling_serve();
     test_global_scope_sync_inventory_and_restore();
     test_rc2_mixed_env_dry_run_vault_and_tamper_restore();
+    test_sync_config_root_index_reloads_cache_and_proxies_plugin_mcp();
     rc5::run_all();
 
-    eprintln!("PASS: all 20 E2E integration suites succeeded");
+    eprintln!("PASS: all 21 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -2360,6 +2361,105 @@ promote_after_searches = 3
     );
     assert!(!loose_skill_dir.exists());
     assert!(snapshot_dir.join("inventory.json").is_file());
+}
+
+fn test_sync_config_root_index_reloads_cache_and_proxies_plugin_mcp() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let custom_root = tmp.path().join("custom-global-root");
+    let plugin_dir = custom_root.join("plugins").join("custom-plug");
+    fs::create_dir_all(fake_home.join(".gemini").join("config")).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&plugin_dir).unwrap();
+
+    fs::write(custom_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+    fs::write(custom_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+    fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+
+    let self_bin = std::env::current_exe().expect("current_exe");
+    let orig_plugin_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "custom-mock": {
+                "command": self_bin,
+                "args": [],
+                "env": {
+                    (MOCK_ENV_FLAG): "1"
+                }
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(plugin_dir.join("mcp_config.json"), &orig_plugin_mcp).unwrap();
+
+    let custom_root_str = custom_root.to_string_lossy().into_owned();
+    let sync_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "sync",
+            "--scope",
+            "global",
+            "--config-root",
+            &custom_root_str,
+            "--index",
+        ])
+        .output()
+        .expect("run sync --config-root --index");
+    assert!(
+        sync_out.status.success(),
+        "sync --config-root --index failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    let cache_dir = custom_root.join(".agy-lazy").join("cache");
+    assert!(
+        cache_dir.is_dir(),
+        "expected cache dir at {}",
+        cache_dir.display()
+    );
+    let has_cached_json = fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
+    assert!(
+        has_cached_json,
+        "expected cached schema JSON in {}",
+        cache_dir.display()
+    );
+
+    let live_plugin_mcp: Value =
+        serde_json::from_slice(&fs::read(plugin_dir.join("mcp_config.json")).unwrap()).unwrap();
+    assert!(
+        live_plugin_mcp["mcpServers"].get("custom-mock").is_none(),
+        "expected custom-mock to be proxied after post-index reload, got: {live_plugin_mcp}"
+    );
+
+    let live_global_mcp: Value =
+        serde_json::from_slice(&fs::read(custom_root.join("mcp_config.json")).unwrap()).unwrap();
+    assert!(live_global_mcp["mcpServers"].get("agy-lazy").is_some());
+
+    let restore_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "restore",
+            "--scope",
+            "global",
+            "--config-root",
+            &custom_root_str,
+        ])
+        .output()
+        .expect("run restore");
+    assert!(restore_out.status.success());
+    assert_eq!(
+        fs::read(plugin_dir.join("mcp_config.json")).unwrap(),
+        orig_plugin_mcp
+    );
 }
 
 fn load_schema(filename: &str) -> Value {

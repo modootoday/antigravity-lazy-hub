@@ -5,8 +5,9 @@ use agy_lazy_contracts::{
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, current_unix_sec, detect_workspace_markers,
     discover_direct_skill_dirs, discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
-    discover_plugin_rule_demote_targets, estimate_tokens, is_official_marketplace, is_self_server,
-    measure_plugin_rules_bytes, measure_rule_file_effective_bytes, merge_inventory,
+    discover_plugin_rule_demote_targets, estimate_tokens, is_always_on_rule_filename,
+    is_official_marketplace, is_self_server, measure_plugin_rules_bytes,
+    measure_plugin_rules_files, measure_rule_file_effective_bytes, merge_inventory,
     parse_agy_plugin_list_json, parse_mcp_config, parse_mcp_config_detailed,
     parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
     read_disabled_plugins_from_config, scan_plugin_capabilities, AntigravityDiscovery, CacheLookup,
@@ -1757,6 +1758,7 @@ fn rc10_conditional_rules_and_verified_subplugin_mcp_targets() {
     let auth_plugins: BTreeSet<String> = ["stitch"].into_iter().map(str::to_string).collect();
     let proxy = discover_plugin_mcp_proxy_targets(
         &global,
+        "global",
         &[
             "gcd".to_string(),
             "stitch".to_string(),
@@ -1771,4 +1773,283 @@ fn rc10_conditional_rules_and_verified_subplugin_mcp_targets() {
     assert_eq!(proxy.len(), 1);
     assert_eq!(proxy[0].plugin_name, "gcd");
     assert_eq!(proxy[0].server_names, vec!["dev-docs".to_string()]);
+}
+
+#[test]
+fn always_on_rule_filenames_and_mdc_filtering_and_frontmatter_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+    let rules_dir = global.join("plugins/p1/rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+
+    // AGENTS.md & GEMINI.md are always_on even if frontmatter says model_decision.
+    assert!(is_always_on_rule_filename(Path::new("AGENTS.md")));
+    assert!(is_always_on_rule_filename(Path::new("dir/gemini.md")));
+    assert!(!is_always_on_rule_filename(Path::new("custom.md")));
+
+    let agents_raw = "---\ntrigger: model_decision\ndescription: ignored\n---\nAlways loaded\n";
+    let gemini_raw = "---\ntrigger: model_decision\ndescription: ignored\n---\nGemini rules\n";
+    write_file(&rules_dir.join("AGENTS.md"), agents_raw);
+    write_file(&rules_dir.join("GEMINI.md"), gemini_raw);
+    write_file(&rules_dir.join("empty.md"), "   \n\t\n");
+    write_file(&rules_dir.join("cursor.mdc"), "must be ignored completely");
+
+    // UTF-8 BOM + inline # comment on trigger + multiline YAML description (> and |)
+    let bom_folded = "\u{feff}---\ntrigger: model_decision # inline comment\ndescription: >\n  First line\n  second line\n---\nLong body content here\n".to_string() + &"x".repeat(300);
+    let literal_block =
+        "---\ntrigger: \"model_decision\" # quoted\ndescription: |\n  Line A\n  Line B\n---\n"
+            .to_string()
+            + &"y".repeat(300);
+    write_file(&rules_dir.join("bom_folded.md"), &bom_folded);
+    write_file(&rules_dir.join("literal.md"), &literal_block);
+    write_file(&rules_dir.join("normal.md"), "# Normal rule\nAlways on\n");
+
+    let (is_cond_agents, eff_agents) =
+        measure_rule_file_effective_bytes(&rules_dir.join("AGENTS.md"), agents_raw);
+    assert!(!is_cond_agents);
+    assert_eq!(eff_agents, agents_raw.len() as u64);
+
+    let (is_cond_bom, eff_bom) =
+        measure_rule_file_effective_bytes(&rules_dir.join("bom_folded.md"), &bom_folded);
+    assert!(is_cond_bom);
+    assert!(eff_bom < 200);
+
+    let (is_cond_lit, eff_lit) =
+        measure_rule_file_effective_bytes(&rules_dir.join("literal.md"), &literal_block);
+    assert!(is_cond_lit);
+    assert!(eff_lit < 200);
+
+    // .mdc must be ignored by both measure_plugin_rules_bytes and measure_plugin_rules_files.
+    let bytes_summary = measure_plugin_rules_bytes(&global, &["p1".to_string()]);
+    assert_eq!(bytes_summary.len(), 1);
+    assert_eq!(bytes_summary[0].0, "p1");
+    assert_eq!(bytes_summary[0].1, 6); // AGENTS.md, GEMINI.md, bom_folded.md, empty.md, literal.md, normal.md (NOT cursor.mdc)
+
+    let files_map = measure_plugin_rules_files(&global, &["p1".to_string()]);
+    let p1_files = files_map.get("p1").expect("p1 entry present");
+    assert!(!p1_files.contains_key("plugins/p1/rules/cursor.mdc"));
+    assert_eq!(
+        p1_files.get("plugins/p1/rules/AGENTS.md").copied(),
+        Some(agents_raw.len() as u64)
+    );
+    assert_eq!(
+        p1_files.get("plugins/p1/rules/bom_folded.md").copied(),
+        Some(eff_bom)
+    );
+
+    // Demote targets skip AGENTS.md, GEMINI.md, empty.md, cursor.mdc, and already-conditional rules.
+    let demote = discover_plugin_rule_demote_targets(&global, &["p1".to_string()], &[]);
+    let rels: Vec<&str> = demote.iter().map(|d| d.rel_path.as_str()).collect();
+    assert_eq!(rels, vec!["plugins/p1/rules/normal.md"]);
+}
+
+#[test]
+fn discovers_all_plugin_mcp_candidates_inline_and_protects_auth_disabled_and_scope() {
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+
+    // Plugin `multi`: has mcp.json + com.google.antigravity/mcp_config.json + inline plugin.json mcpServers
+    write_file(
+        &global.join("plugins/multi/mcp.json"),
+        r#"{
+          "mcpServers": {
+            "from-mcp-json": { "command": "mcp-bin" },
+            "disabled-srv": { "command": "off", "disabled": true },
+            "auth-protected": { "serverUrl": "https://a.example/mcp" }
+          }
+        }"#,
+    );
+    write_file(
+        &global.join("plugins/multi/com.google.antigravity/mcp_config.json"),
+        r#"{
+          "mcpServers": {
+            "auth-protected": { "authProviderType": "google_oauth" },
+            "from-cga": { "command": "cga-bin" }
+          }
+        }"#,
+    );
+    write_file(
+        &global.join("plugins/multi/plugin.json"),
+        r#"{
+          "name": "multi",
+          "mcpServers": {
+            "inline-srv": { "url": "https://inline.example/mcp" }
+          }
+        }"#,
+    );
+
+    // Plugin `remote-auth`: has remote_auth.json -> must be skipped from MCP proxy targets
+    write_file(&global.join("plugins/remote-auth/remote_auth.json"), "{}");
+    write_file(
+        &global.join("plugins/remote-auth/mcp.json"),
+        r#"{ "mcpServers": { "rem-srv": { "command": "rem" } } }"#,
+    );
+
+    // Scanner discovers mcp.json, com.google.antigravity/mcp_config.json, and inline plugin.json mcpServers
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: false,
+            include_global: true,
+            ..Default::default()
+        },
+        workspace_start_dir: None,
+        global_config_dir: Some(global.clone()),
+        cache_dir: None,
+        global_cache_dir: None,
+        now_unix_sec: Some(1_000),
+    });
+    let bundle = discovery.discover_sync().expect("discover_sync ok");
+    let discovered_names: BTreeSet<&str> = bundle.servers.iter().map(|s| s.name.as_str()).collect();
+    assert!(discovered_names.contains("from-mcp-json"));
+    assert!(discovered_names.contains("from-cga"));
+    assert!(discovered_names.contains("inline-srv"));
+    assert!(discovered_names.contains("auth-protected"));
+    assert!(!discovered_names.contains("disabled-srv"));
+
+    // Proxy targets protect authProviderType cross-file, skip remote_auth.json, and enforce exact scope_prefix
+    let cached: BTreeSet<String> = [
+        "from-mcp-json",
+        "from-cga",
+        "auth-protected",
+        "disabled-srv",
+        "rem-srv",
+        "inv-ws-only",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let inv_servers = vec![McpServerConfig {
+        name: "inv-ws-only".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "ws".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "workspace:plugin:multi".to_string(),
+    }];
+
+    let targets = discover_plugin_mcp_proxy_targets(
+        &global,
+        "global",
+        &["multi".to_string(), "remote-auth".to_string()],
+        &[],
+        &cached,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &inv_servers,
+    );
+    assert_eq!(targets.len(), 2);
+    assert_eq!(
+        targets[0].mcp_config_rel_path,
+        "plugins/multi/com.google.antigravity/mcp_config.json"
+    );
+    assert_eq!(targets[0].server_names, vec!["from-cga".to_string()]);
+    assert_eq!(targets[1].mcp_config_rel_path, "plugins/multi/mcp.json");
+    // Must NOT contain auth-protected, disabled-srv, or inv-ws-only (workspace scope != global)
+    assert_eq!(targets[1].server_names, vec!["from-mcp-json".to_string()]);
+}
+
+#[test]
+fn schema_cache_handles_clock_rollback_and_lowered_ttl_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let srv = McpServerConfig {
+        name: "srv".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "bin".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "workspace".to_string(),
+    };
+    let tool = McpToolDescriptor {
+        id: "mcp:srv:t".to_string(),
+        server_name: "srv".to_string(),
+        name: "t".to_string(),
+        source: "workspace".to_string(),
+        summary: "s".to_string(),
+        description: "d".to_string(),
+        input_schema: json!({ "type": "object" }),
+        tags: vec![],
+        estimated_tokens: 10,
+        ttl_ms: None,
+        cache_scope: None,
+    };
+
+    // Stored with 3600s TTL at t = 100_000ms
+    SchemaCache::new(cache_dir.clone(), 3600)
+        .store_ms(&srv, std::slice::from_ref(&tool), 100_000, None)
+        .unwrap();
+
+    // Lowering schema_cache_ttl_sec to 10s takes effect immediately on lookup
+    let lowered = SchemaCache::new(cache_dir, 10);
+    assert_eq!(
+        lowered.lookup_ms(&srv, 109_999),
+        CacheLookup::Hit(vec![tool.clone()])
+    );
+    assert_eq!(
+        lowered.lookup_ms(&srv, 110_000),
+        CacheLookup::Stale(vec![tool.clone()])
+    );
+    // Clock rollback (now_ms < cached_at_ms) is treated as Stale (expired)
+    assert_eq!(
+        lowered.lookup_ms(&srv, 99_999),
+        CacheLookup::Stale(vec![tool])
+    );
+}
+
+#[test]
+fn server_health_store_redacts_quoted_bearer_and_preserves_file_on_corrupt_read() {
+    use agy_lazy_discovery::ServerHealthStore;
+
+    let tmp = TempDir::new().unwrap();
+    let store = ServerHealthStore::new(tmp.path().join("cache"));
+
+    let entry = store
+        .record_failure(
+            "api",
+            r#"Authorization: "Bearer super_secret_tok_123" and 'Bearer another_tok_456'"#,
+            1_000,
+            1,
+            60,
+        )
+        .unwrap();
+    assert!(!entry.last_error.contains("super_secret_tok_123"));
+    assert!(!entry.last_error.contains("another_tok_456"));
+    assert!(entry.last_error.contains("[REDACTED]"));
+
+    // Corrupt .server-health.json on disk: write paths must return Err and NOT wipe the file.
+    let corrupt_payload = "{ not valid json";
+    fs::write(store.path(), corrupt_payload).unwrap();
+    assert!(store.record_failure("api", "err", 2_000, 1, 60).is_err());
+    assert!(store.record_success("api").is_err());
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), corrupt_payload);
+}
+
+#[test]
+fn manifest_filter_parses_entries_objects() {
+    let manifest = parse_skills_manifest(
+        r#"{
+          "entries": [
+            { "name": "ok-skill", "path": "./extra/ok-skill", "enabled": true },
+            { "name": "off-skill", "path": "./extra/off-skill", "enabled": false },
+            { "path": "./extra/implicit-on" }
+          ]
+        }"#,
+    )
+    .expect("parse entries[] manifest");
+
+    assert!(manifest.allows("ok-skill", None));
+    assert!(!manifest.allows("off-skill", None));
+    assert!(manifest.allows("other-skill", None));
+    assert_eq!(
+        manifest.paths,
+        vec![
+            "./extra/ok-skill".to_string(),
+            "./extra/implicit-on".to_string()
+        ]
+    );
 }

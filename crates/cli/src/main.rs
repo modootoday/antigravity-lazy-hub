@@ -57,7 +57,7 @@ impl From<FindKindArg> for LazyFindKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum ScopeArg {
     #[default]
     Workspace,
@@ -351,17 +351,30 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             index,
             dry_run,
         } => {
+            let global_override = (scope == ScopeArg::Global)
+                .then(|| config_root.clone())
+                .flatten();
             if dry_run {
                 if index {
                     tracing::warn!(
                         "--index is skipped during --dry-run to guarantee zero mutation and zero downstream MCP spawns"
                     );
                 }
-                let app = runtime::AppRuntime::load(workspace, cli.config)?;
+                let app = runtime::AppRuntime::load_with_overrides(
+                    workspace,
+                    cli.config,
+                    None,
+                    global_override,
+                )?;
                 let report = commands::run_sync_dry_run(&app, scope.into(), config_root)?;
                 return commands::write_json_stdout(&report);
             }
-            let mut app = runtime::AppRuntime::load(workspace.clone(), cli.config.clone())?;
+            let mut app = runtime::AppRuntime::load_with_overrides(
+                workspace.clone(),
+                cli.config.clone(),
+                None,
+                global_override.clone(),
+            )?;
             if index {
                 // Pass None so all discovered non-self servers (including active plugin MCPs
                 // like `arks`, `gemini-api-docs`, `developer-knowledge`, `knowledge`, `ledger`)
@@ -378,7 +391,12 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                     failed_servers = summary.failed_servers.len(),
                     "pre-sync live MCP indexing complete"
                 );
-                app = runtime::AppRuntime::load(workspace, cli.config)?;
+                app = runtime::AppRuntime::load_with_overrides(
+                    workspace,
+                    cli.config,
+                    None,
+                    global_override,
+                )?;
             }
             let manifest = commands::run_sync(&app, scope.into(), config_root)?;
             commands::write_json_stdout(&manifest)

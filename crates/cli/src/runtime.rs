@@ -266,15 +266,29 @@ impl AppRuntime {
         explicit_config: Option<PathBuf>,
         list_changed_cb: Option<ListChangedCallback>,
     ) -> Result<Self, AgyLazyError> {
+        Self::load_with_overrides(workspace, explicit_config, list_changed_cb, None)
+    }
+
+    /// Loads [`AppRuntime`] with optional `notifications/tools/list_changed` callback and
+    /// an explicit global Antigravity config root override (used by `sync --scope global --config-root`).
+    pub fn load_with_overrides(
+        workspace: PathBuf,
+        explicit_config: Option<PathBuf>,
+        list_changed_cb: Option<ListChangedCallback>,
+        global_config_root_override: Option<PathBuf>,
+    ) -> Result<Self, AgyLazyError> {
         let loaded = load_and_validate_config(&workspace, explicit_config)?;
         let config = loaded.config;
         let config_path = loaded.path;
 
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
-        let include_global = discovery_cfg.include_global;
+        let include_global = discovery_cfg.include_global || global_config_root_override.is_some();
+        let resolved_global_dir = global_config_root_override.or_else(default_global_config_dir);
         let cache_dir = workspace.join(DEFAULT_CACHE_REL);
         let global_cache_dir = if include_global {
-            default_global_config_dir().map(|dir| dir.join(DEFAULT_CACHE_REL))
+            resolved_global_dir
+                .as_ref()
+                .map(|dir| dir.join(DEFAULT_CACHE_REL))
         } else {
             None
         };
@@ -285,9 +299,12 @@ impl AppRuntime {
             global_cache_dir,
             ..DiscoveryOptions::default()
         };
-        if !include_global {
-            discovery_opts.global_config_dir = None;
-        }
+        discovery_opts.config.include_global = include_global;
+        discovery_opts.global_config_dir = if include_global {
+            resolved_global_dir.clone()
+        } else {
+            None
+        };
 
         let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
         let ws_adapter = AntigravityAdapter::new_with_scope(
@@ -300,7 +317,7 @@ impl AppRuntime {
             hydrate_vaulted_skills(ws, ws_adapter.snapshot_dir(), "workspace");
         }
         let mut global_inventory = if include_global {
-            match default_global_config_dir() {
+            match resolved_global_dir {
                 Some(global_root) if global_root.is_dir() => {
                     let global_adapter = AntigravityAdapter::new_with_scope(
                         global_root,
@@ -600,12 +617,10 @@ pub fn load_raw_and_validate_config(
             ("summary", w.summary),
             ("args", w.args),
         ] {
-            if !val.is_finite() || val < 0.0 {
+            if !val.is_finite() || val <= 0.0 {
                 return Err(AgyLazyError::new(
                     ErrorCode::ConfigInvalid,
-                    format!(
-                        "retrieval.bm25f_weights.{label} must be finite and >= 0.0 (got {val})"
-                    ),
+                    format!("retrieval.bm25f_weights.{label} must be finite and > 0.0 (got {val})"),
                 ));
             }
         }
@@ -716,12 +731,42 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
 
     // Load `snapshot.json` vault_entries map so content-addressed blobs (`vault/blobs/<sha>`)
     // and legacy directory layouts both hydrate seamlessly.
-    let mut blob_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut blob_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let blobs_dir_exists = snapshot_dir.join("vault").join("blobs").is_dir();
     let manifest_path = snapshot_dir.join("snapshot.json");
-    if let Ok(bytes) = fs::read(&manifest_path) {
-        if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&bytes) {
-            for ve in manifest.vault_entries {
-                blob_map.insert(ve.relative_path.replace('\\', "/"), ve.vault_rel_path);
+    match fs::read(&manifest_path) {
+        Ok(bytes) => match serde_json::from_slice::<SnapshotManifest>(&bytes) {
+            Ok(manifest) => {
+                for ve in manifest.vault_entries {
+                    blob_map.insert(
+                        ve.relative_path.replace('\\', "/"),
+                        (ve.vault_rel_path, ve.sha256),
+                    );
+                }
+            }
+            Err(err) => {
+                if blobs_dir_exists {
+                    tracing::warn!(
+                        path = %manifest_path.display(),
+                        error = %err,
+                        "vault/blobs exists but snapshot.json is malformed; vaulted blob skills cannot be hydrated"
+                    );
+                } else {
+                    tracing::warn!(
+                        path = %manifest_path.display(),
+                        error = %err,
+                        "snapshot.json is malformed; falling back to legacy vault directories"
+                    );
+                }
+            }
+        },
+        Err(err) => {
+            if blobs_dir_exists {
+                tracing::warn!(
+                    path = %manifest_path.display(),
+                    error = %err,
+                    "vault/blobs exists but snapshot.json is missing or unreadable; vaulted blob skills cannot be hydrated"
+                );
             }
         }
     }
@@ -741,7 +786,7 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
         // Preferred path: hydrate from `snapshot.json` vault_entries map (works for both
         // content-addressed `vault/blobs/<sha256>` and legacy `vault/<src_rel>`).
         let mut hydrated_from_manifest = false;
-        let matching_skill_mds: Vec<(String, String)> = blob_map
+        let matching_skill_mds: Vec<(String, String, String)> = blob_map
             .iter()
             .filter(|(rel, _)| {
                 if let Some(rest) = rel.strip_prefix(&src_prefix) {
@@ -758,12 +803,12 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
                 }
                 false
             })
-            .map(|(rel, vrel)| (rel.clone(), vrel.clone()))
+            .map(|(rel, (vrel, sha))| (rel.clone(), vrel.clone(), sha.clone()))
             .collect();
 
         if !matching_skill_mds.is_empty() {
             hydrated_from_manifest = true;
-            for (rel_skill_md, vault_rel_file) in matching_skill_mds {
+            for (rel_skill_md, vault_rel_file, expected_sha256) in matching_skill_mds {
                 let Some(blob_path) = resolve_vault_file(snapshot_dir, &vault_rel_file) else {
                     tracing::warn!(
                         dir_name = %vaulted.dir_name,
@@ -772,14 +817,37 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
                     );
                     continue;
                 };
-                let raw = match fs::read_to_string(&blob_path) {
-                    Ok(text) => text,
+                let raw_bytes = match fs::read(&blob_path) {
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         tracing::warn!(
                             dir_name = %vaulted.dir_name,
                             path = %blob_path.display(),
                             error = %err,
                             "failed to read vaulted SKILL.md blob"
+                        );
+                        continue;
+                    }
+                };
+                let actual_sha256 = sha256_hex(&raw_bytes);
+                if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+                    tracing::warn!(
+                        dir_name = %vaulted.dir_name,
+                        path = %blob_path.display(),
+                        expected_sha256 = %expected_sha256,
+                        actual_sha256 = %actual_sha256,
+                        "skipping vaulted SKILL.md blob due to SHA-256 checksum mismatch"
+                    );
+                    continue;
+                }
+                let raw = match String::from_utf8(raw_bytes) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!(
+                            dir_name = %vaulted.dir_name,
+                            path = %blob_path.display(),
+                            error = %err,
+                            "skipping vaulted SKILL.md blob with invalid UTF-8"
                         );
                         continue;
                     }
@@ -1056,6 +1124,18 @@ fn merge_inventories(primary: &mut ManagedInventory, secondary: ManagedInventory
             primary.disabled_plugins.push(plugin);
         }
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn resolve_vault_file(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathBuf> {
@@ -1490,5 +1570,163 @@ mod tests {
         assert!(out.ok, "unexpected error: {:?}", out.error);
         assert_eq!(out.id, "pipeline");
         assert_eq!(out.content, Some(json!({ "msg": "ok" })));
+    }
+
+    #[test]
+    fn bm25f_weights_reject_zero_and_negative_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            "schema_version = 1\n\n[retrieval.bm25f_weights]\nname = 0.0\n",
+        )
+        .unwrap();
+
+        let err = load_raw_and_validate_config(tmp.path(), None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        assert!(err.message.contains("> 0.0"));
+    }
+
+    #[test]
+    fn hydrate_vaulted_skills_verifies_blob_sha256_and_skips_tampered() {
+        use agy_lazy_contracts::{
+            SnapshotManifest, VaultSnapshotEntry, VaultedSkillEntry, SNAPSHOT_MANIFEST_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshot_dir = tmp.path().join("snapshots");
+        let blobs_dir = snapshot_dir.join("vault").join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+
+        let ok_bytes = b"---\nname: good-blob\ndescription: Valid blob.\n---\n\n# Good\n";
+        let ok_sha = sha256_hex(ok_bytes);
+        fs::write(blobs_dir.join(&ok_sha), ok_bytes).unwrap();
+
+        let bad_bytes = b"---\nname: tampered-blob\ndescription: Tampered.\n---\n\n# Bad\n";
+        let expected_bad_sha = sha256_hex(b"original untampered content");
+        fs::write(blobs_dir.join(&expected_bad_sha), bad_bytes).unwrap();
+
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261227T090000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![],
+            vault_entries: vec![
+                VaultSnapshotEntry {
+                    relative_path: "skills/good-blob/SKILL.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{ok_sha}"),
+                    sha256: ok_sha.clone(),
+                    size_bytes: ok_bytes.len() as u64,
+                    backed_up_at: Utc::now(),
+                },
+                VaultSnapshotEntry {
+                    relative_path: "skills/tampered-blob/SKILL.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{expected_bad_sha}"),
+                    sha256: expected_bad_sha.clone(),
+                    size_bytes: bad_bytes.len() as u64,
+                    backed_up_at: Utc::now(),
+                },
+            ],
+            vault_links: vec![],
+        };
+        fs::write(
+            snapshot_dir.join("snapshot.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut inventory = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Global,
+            baseline_static_tokens: 100,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec![],
+            vaulted_skills: vec![
+                VaultedSkillEntry {
+                    dir_name: "good-blob".to_string(),
+                    name: "good-blob".to_string(),
+                    description: "Valid blob.".to_string(),
+                    source_rel_path: "skills/good-blob".to_string(),
+                    vault_rel_path: format!("vault/blobs/{ok_sha}"),
+                    file_count: 1,
+                    sha256: ok_sha,
+                },
+                VaultedSkillEntry {
+                    dir_name: "tampered-blob".to_string(),
+                    name: "tampered-blob".to_string(),
+                    description: "Tampered.".to_string(),
+                    source_rel_path: "skills/tampered-blob".to_string(),
+                    vault_rel_path: format!("vault/blobs/{expected_bad_sha}"),
+                    file_count: 1,
+                    sha256: expected_bad_sha,
+                },
+            ],
+            vaulted_links: vec![],
+        };
+
+        hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global");
+        assert_eq!(inventory.skills.len(), 1);
+        assert_eq!(inventory.skills[0].id, "skill:good-blob");
+    }
+
+    #[test]
+    fn load_with_overrides_uses_custom_global_root_and_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let custom_global = tmp.path().join("custom-global");
+        let custom_cache = custom_global.join(DEFAULT_CACHE_REL);
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&custom_global).unwrap();
+
+        let srv = McpServerConfig {
+            name: "override-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "mock-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        fs::write(
+            custom_global.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "override-srv": {
+                        "command": "mock-bin",
+                        "args": []
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let tool = McpToolDescriptor {
+            id: "mcp:override-srv:ping".to_string(),
+            server_name: "override-srv".to_string(),
+            name: "ping".to_string(),
+            source: "global".to_string(),
+            summary: "Ping".to_string(),
+            description: "Ping".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 15,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        SchemaCache::new(custom_cache, 3600)
+            .store_scoped(&srv, "global", &[tool], current_unix_ms(), None)
+            .unwrap();
+
+        let app = AppRuntime::load_with_overrides(workspace, None, None, Some(custom_global))
+            .expect("load with overrides");
+        assert!(app
+            .catalog_items
+            .iter()
+            .any(|item| item.id == "mcp:override-srv:ping"));
     }
 }

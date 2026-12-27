@@ -211,7 +211,8 @@ fn empty_and_short_history_never_demote_pinned_items() {
     .unwrap();
     assert!(short_plan.recommendations.is_empty());
 
-    // History span = 14d (>= 14d default) -> never-used pinned item is demoted.
+    // History span = 14d (>= 14d default) -> brand-new 0-call pinned item (last_used_at = None)
+    // is NOT demoted; only previously-used idle pinned items are eligible for demotion.
     let full_events = vec![call_event(now - Duration::days(14), "skill:other", true)];
     let full_plan = TelemetryOptimizer::build_plan(&default_input(
         &catalog,
@@ -221,15 +222,8 @@ fn empty_and_short_history_never_demote_pinned_items() {
         1000,
     ))
     .unwrap();
-    assert_eq!(full_plan.recommendations.len(), 1);
-    assert_eq!(full_plan.recommendations[0].id, "skill:core");
-    assert_eq!(
-        full_plan.recommendations[0].action,
-        OptimizationAction::Demote
-    );
-    assert_eq!(full_plan.recommendations[0].last_used_at, None);
-    assert_eq!(full_plan.recommendations[0].idle_days, None);
-    assert_eq!(full_plan.projected_pinned_tokens, 0);
+    assert!(full_plan.recommendations.is_empty());
+    assert_eq!(full_plan.projected_pinned_tokens, 300);
 }
 
 #[test]
@@ -439,4 +433,133 @@ fn rejects_invalid_config_parameters() {
         let err = TelemetryOptimizer::build_plan(&input).unwrap_err();
         assert_eq!(err.code, ErrorCode::ConfigInvalid);
     }
+}
+
+#[test]
+fn zero_call_pinned_item_is_never_demoted_even_with_long_history() {
+    let now = base_time();
+    let catalog = vec![make_item(
+        "skill:brand_new_pinned",
+        CatalogItemKind::Skill,
+        PinTier::Pinned,
+        200,
+    )];
+    let events = vec![
+        call_event(now - Duration::days(30), "skill:other", true),
+        find_event(now - Duration::days(20), &["skill:brand_new_pinned"]),
+    ];
+    let protected = BTreeSet::new();
+
+    let plan =
+        TelemetryOptimizer::build_plan(&default_input(&catalog, &events, &protected, now, 1000))
+            .unwrap();
+    assert!(
+        plan.recommendations.is_empty(),
+        "0-call pinned item must not be demoted: {:?}",
+        plan.recommendations
+    );
+    assert_eq!(plan.projected_pinned_tokens, 200);
+}
+
+#[test]
+fn no_promote_demote_oscillation_across_boundary_states() {
+    let now = base_time();
+    let protected = BTreeSet::new();
+
+    // 1. Stale Lazy item with high score from an old burst (idle_days >= 14) must NOT be promoted.
+    // 2. Pinned item with idle_days >= 14 but decayed_score >= 3.0 must NOT be demoted.
+    let mut burst_events = vec![call_event(now - Duration::days(20), "mcp:srv:anchor", true)];
+    for _ in 0..16 {
+        burst_events.push(call_event(
+            now - Duration::days(14),
+            "mcp:srv:old_burst_lazy",
+            true,
+        ));
+        burst_events.push(call_event(
+            now - Duration::days(14),
+            "mcp:srv:old_burst_pinned",
+            true,
+        ));
+    }
+    let boundary_catalog = vec![
+        make_item(
+            "mcp:srv:old_burst_lazy",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            100,
+        ),
+        make_item(
+            "mcp:srv:old_burst_pinned",
+            CatalogItemKind::McpTool,
+            PinTier::Pinned,
+            100,
+        ),
+    ];
+    let boundary_plan = TelemetryOptimizer::build_plan(&default_input(
+        &boundary_catalog,
+        &burst_events,
+        &protected,
+        now,
+        1000,
+    ))
+    .unwrap();
+    assert!(
+        boundary_plan.recommendations.is_empty(),
+        "expected zero recommendations at boundary, got {:?}",
+        boundary_plan.recommendations
+    );
+
+    // 3. Re-evaluating after applying a promotion or demotion produces zero reverse flip.
+    let events = vec![
+        call_event(now - Duration::days(20), "mcp:srv:stale", true),
+        call_event(now, "mcp:srv:hot", true),
+        call_event(now, "mcp:srv:hot", true),
+        call_event(now, "mcp:srv:hot", true),
+    ];
+    let initial_catalog = vec![
+        make_item(
+            "mcp:srv:stale",
+            CatalogItemKind::McpTool,
+            PinTier::Pinned,
+            100,
+        ),
+        make_item("mcp:srv:hot", CatalogItemKind::McpTool, PinTier::Lazy, 100),
+    ];
+    let first_plan = TelemetryOptimizer::build_plan(&default_input(
+        &initial_catalog,
+        &events,
+        &protected,
+        now,
+        1000,
+    ))
+    .unwrap();
+    assert_eq!(first_plan.recommendations.len(), 2);
+
+    let applied_catalog = vec![
+        make_item(
+            "mcp:srv:stale",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            100,
+        ),
+        make_item(
+            "mcp:srv:hot",
+            CatalogItemKind::McpTool,
+            PinTier::Pinned,
+            100,
+        ),
+    ];
+    let second_plan = TelemetryOptimizer::build_plan(&default_input(
+        &applied_catalog,
+        &events,
+        &protected,
+        now,
+        1000,
+    ))
+    .unwrap();
+    assert!(
+        second_plan.recommendations.is_empty(),
+        "re-evaluation must not oscillate: {:?}",
+        second_plan.recommendations
+    );
 }

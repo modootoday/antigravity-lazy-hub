@@ -2,7 +2,7 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Version: `v0.1.0-rc.10`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+> **Current Version: `v0.1.0-rc.11`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, 3-layer HMR MCP launcher, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
 
 ## Install Directly in Google Antigravity (`agy`)
 
@@ -10,16 +10,16 @@ Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) a
 agy plugin install https://github.com/modootoday/antigravity-lazy-hub
 ```
 
-The root plugin bundle (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `assets/logo.svg`, `scripts/agy-lazy-mcp.mjs`) self-bootstraps the checksum-verified `agy-lazy` binary from GitHub Releases on first launch (`[[sot:agy-lazy/agy-adapter-contract]]`).
+The root plugin bundle (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `assets/logo.svg`, `scripts/agy-lazy-mcp.mjs`, `scripts/agy-lazy-hmr.mjs`) self-bootstraps the checksum-verified `agy-lazy` binary from GitHub Releases on first launch (`[[sot:agy-lazy/agy-adapter-contract]]`).
 
-## RC5 Highlights (Phase 1–3)
+## Architecture & Highlights (`v0.1.0-rc.11`)
 
-Per [[plan:agy-lazy/20261227015812]], [[adr:agy-lazy/20261227015807]], [[adr:agy-lazy/20261227015809]], and [[adr:agy-lazy/20261227015810]]:
+Per [[sot:agy-lazy/agy-adapter-contract]], [[adr:agy-lazy/20261227062117]], [[adr:agy-lazy/20261227074000]], and [[plan:agy-lazy/20261227015812]]:
 
-- **Protection & Safe Vaulting:** `official_marketplace_policy` (`"all" | "capabilities_only" | "none"`, default `"capabilities_only"`), workspace-marker Lua domain profiles (`rust-core`, `cloudflare-worker`, `firebase-app`, `android`, `design`), and dangling-tolerant junction/symlink safe vaulting (`vault_links`).
-- **Hybrid Retrieval & Compact Execution:** `BM25F` + TDWA 256-dim dense vectors + `RRF (k=60)` + KR/EN synonyms, byte-canonical 3 meta-tools (`< 400 tokens`), one-shot `lazy_find` `include_schema`, `OutputGuard` (`select`, `max_result_chars`, offloading), and sandboxed Lua 5.4 `pipeline` batching (mutually exclusive with `id`/`arguments`).
-- **MCP 2025/2026 & Telemetry:** `notifications/tools/list_changed` live updates, `SchemaCache` v2 (`ttlMs`/`cacheScope`), pure-Rust OAuth 2.1 + PKCE (`S256`) broker (`rustls-tls`), and Exponential-Decay LFU session-boundary optimization plans.
-- **CLI Commands:** `agy-lazy optimize`, `agy-lazy profile`, and `agy-lazy auth` alongside `serve`, `index`, `sync`, `restore`, `find`, `inspect`, `call`, `report`, and `doctor`.
+- **3-Layer Zero-Drop HMR MCP Launcher (`scripts/agy-lazy-mcp.mjs`, `scripts/agy-lazy-hmr.mjs`):** Keeps Antigravity's stdio pipe open across binary upgrades, plugin updates, `inventory.json` / `.index-stamp` changes, and self-reloading HMR edits using `stdout` pause/resume hygiene, drain-time `initialize` queuing, duplicate response suppression, and HTTPS-only manual redirect verification.
+- **Surgical Plugin Protection, Vaulting & Rule Demotion:** Supports `official_marketplace_policy`, `vault_plugin_skills` (keeping enabled plugins' auth, hooks, and OAuth MCP intact), `demote_plugin_rules` (reversibly converting `always_on` plugin rules to `trigger: model_decision`), `proxy_plugin_mcp_servers` (proxying verified-indexable sub-plugin MCP servers), and explicit `AGENTS.md`/`GEMINI.md` exemption.
+- **Timestamped Snapshots, Audit & Point-in-Time Restore:** Uses `SNAPSHOT_MANIFEST_VERSION = 2` with immutable content-addressed vault blobs, `agy-lazy restore --list` / `agy-lazy restore --snapshot <id>`, and `agy-lazy audit` for per-turn Antigravity prompt and KV-Cache token accounting.
+- **Hybrid Retrieval, Lua Pipeline & OAuth 2.1 Broker:** Combines `BM25F` + TDWA 256-dim dense vectors + `RRF (k=60)` + KR/EN synonyms, 3 byte-canonical meta-tools (`lazy_find`, `lazy_inspect`, `lazy_call`), `OutputGuard` truncation/offloading, sandboxed Lua 5.4 `pipeline` batching, pure-Rust OAuth 2.1 + PKCE (`S256`), and persistent indexing circuit breaking (`doctor`, `optimize`, `profile`, `auth`).
 
 ## Canonical Documentation Map
 

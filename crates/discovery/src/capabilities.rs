@@ -16,6 +16,24 @@ pub const OFFICIAL_MARKETPLACES: &[&str] = &[
     "antigravity-plugins-partners",
 ];
 
+/// Candidate relative paths for MCP configuration files inside an Antigravity plugin directory.
+pub const PLUGIN_MCP_CONFIG_CANDIDATES: &[&str] = &[
+    "mcp_config.json",
+    ".antigravity-plugin/mcp_config.json",
+    "mcp.json",
+    "com.google.antigravity/mcp_config.json",
+];
+
+/// Returns `true` when `path` has filename `AGENTS.md` or `GEMINI.md` (case-insensitive),
+/// which Antigravity always loads unconditionally regardless of YAML frontmatter.
+pub fn is_always_on_rule_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("AGENTS.md") || name.eq_ignore_ascii_case("GEMINI.md")
+        })
+}
+
 /// Shallow root workspace markers grounded in installed Antigravity plugins and repository layout.
 const WORKSPACE_MARKERS: &[&str] = &[
     "Cargo.toml",
@@ -667,7 +685,14 @@ pub fn measure_plugin_rules_bytes(
         if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name.to_string()) {
             continue;
         }
-        let rules_dir = config_root.join("plugins").join(plugin_name).join("rules");
+        let plugin_dir = config_root.join("plugins").join(plugin_name);
+        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+            continue;
+        }
+        let rules_dir = plugin_dir.join("rules");
         let Ok(meta) = fs::symlink_metadata(&rules_dir) else {
             continue;
         };
@@ -685,10 +710,91 @@ pub fn measure_plugin_rules_bytes(
     results
 }
 
+/// Returns `plugin_name -> (normalized_rel_path_from_config_root -> effective_bytes)` for all
+/// non-symlink `.md` files under `plugins/<P>/rules/` for each enabled plugin.
+pub fn measure_plugin_rules_files(
+    config_root: &Path,
+    enabled_plugins: &[String],
+) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut results = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for raw_name in enabled_plugins {
+        let plugin_name = raw_name.trim();
+        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name.to_string()) {
+            continue;
+        }
+        let plugin_dir = config_root.join("plugins").join(plugin_name);
+        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+            continue;
+        }
+        let rules_dir = plugin_dir.join("rules");
+        let Ok(rules_meta) = fs::symlink_metadata(&rules_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&rules_meta) || !rules_meta.file_type().is_dir() {
+            continue;
+        }
+        let mut files = BTreeMap::new();
+        collect_rule_file_bytes_recursive(&rules_dir, config_root, &mut files);
+        if !files.is_empty() {
+            results.insert(plugin_name.to_string(), files);
+        }
+    }
+    results
+}
+
+fn collect_rule_file_bytes_recursive(
+    dir: &Path,
+    config_root: &Path,
+    out: &mut BTreeMap<String, u64>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_rule_file_bytes_recursive(&path, config_root, out);
+        } else if meta.file_type().is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            let effective = match fs::read_to_string(&path) {
+                Ok(raw) => measure_rule_file_effective_bytes(&path, &raw).1,
+                Err(_) => meta.len(),
+            };
+            if let Ok(rel) = path.strip_prefix(config_root) {
+                let rel_path = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.insert(rel_path, effective);
+            }
+        }
+    }
+}
+
 /// Computes `(is_model_decision, effective_bytes)` for a rule markdown file.
 /// Rules with leading YAML frontmatter `trigger: model_decision` inject only a single
-/// conditional pointer line (`- file:///...: <description>`) per turn.
+/// conditional pointer line (`- file:///...: <description>`) per turn, except `AGENTS.md`
+/// and `GEMINI.md` which Antigravity always loads unconditionally.
 pub fn measure_rule_file_effective_bytes(path: &Path, raw: &str) -> (bool, u64) {
+    if is_always_on_rule_filename(path) {
+        return (false, raw.len() as u64);
+    }
     let (trigger, description) = extract_rule_frontmatter(raw);
     if trigger.as_deref() == Some("model_decision") {
         let desc = description.as_deref().filter(|d| !d.is_empty());
@@ -703,31 +809,105 @@ pub fn measure_rule_file_effective_bytes(path: &Path, raw: &str) -> (bool, u64) 
 }
 
 fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
-    let normalized = raw.replace("\r\n", "\n");
+    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let normalized = stripped_bom.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
         return (None, None);
     };
+    let lines: Vec<&str> = rest.lines().collect();
     let mut trigger = None;
     let mut description = None;
-    for line in rest.lines() {
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
             break;
         }
+        idx += 1;
         if line.starts_with([' ', '\t']) || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-            match key {
-                "trigger" if !val.is_empty() => trigger = Some(val.to_string()),
-                "description" if !val.is_empty() => description = Some(val.to_string()),
-                _ => {}
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val_trimmed = v.trim();
+        if key == "description" && is_yaml_block_scalar_indicator(val_trimmed) {
+            let mut parts = Vec::new();
+            while idx < lines.len() {
+                let next = lines[idx];
+                let next_trimmed = next.trim();
+                if next_trimmed == "---" || next_trimmed == "..." {
+                    break;
+                }
+                if next.starts_with([' ', '\t']) {
+                    if !next_trimmed.is_empty() {
+                        parts.push(next_trimmed);
+                    }
+                    idx += 1;
+                } else {
+                    break;
+                }
             }
+            let joined = parts.join(" ");
+            if !joined.is_empty() {
+                description = Some(joined);
+            }
+            continue;
+        }
+        let parsed = parse_rule_scalar_value(val_trimmed);
+        match key {
+            "trigger" if !parsed.is_empty() => trigger = Some(parsed),
+            "description" if !parsed.is_empty() => description = Some(parsed),
+            _ => {}
         }
     }
     (trigger, description)
+}
+
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    let first = val
+        .split(|c: char| c.is_whitespace() || c == '#')
+        .next()
+        .unwrap_or("");
+    matches!(first, ">" | "|" | ">-" | "|-" | ">+" | "|+")
+}
+
+fn parse_rule_scalar_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(quote) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let mut out = String::new();
+        let mut chars = trimmed[quote.len_utf8()..].chars().peekable();
+        while let Some(ch) = chars.next() {
+            if quote == '"' && ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+                continue;
+            }
+            if quote == '\'' && ch == '\'' && chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            if ch == quote {
+                return out.trim().to_string();
+            }
+            out.push(ch);
+        }
+        return out.trim().to_string();
+    }
+
+    // Unquoted scalar: strip inline `# ...` comment when `#` starts the value or follows whitespace.
+    let mut prev_ws = true;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch == '#' && prev_ws {
+            return trimmed[..byte_idx].trim().to_string();
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    trimmed.to_string()
 }
 
 fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
@@ -744,19 +924,16 @@ fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
         }
         if meta.file_type().is_dir() {
             sum_rule_files_recursive(&path, count, bytes);
-        } else if meta.file_type().is_file() {
-            *count += 1;
-            let effective = if path
+        } else if meta.file_type().is_file()
+            && path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                match fs::read_to_string(&path) {
-                    Ok(raw) => measure_rule_file_effective_bytes(&path, &raw).1,
-                    Err(_) => meta.len(),
-                }
-            } else {
-                meta.len()
+        {
+            *count += 1;
+            let effective = match fs::read_to_string(&path) {
+                Ok(raw) => measure_rule_file_effective_bytes(&path, &raw).1,
+                Err(_) => meta.len(),
             };
             *bytes = bytes.saturating_add(effective);
         }
@@ -830,10 +1007,14 @@ fn collect_demotable_rules_recursive(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && !is_always_on_rule_filename(&path)
         {
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
+            if raw.trim().is_empty() {
+                continue;
+            }
             let (trigger, _) = extract_rule_frontmatter(&raw);
             if trigger.as_deref() == Some("model_decision") {
                 continue;
@@ -856,9 +1037,11 @@ fn collect_demotable_rules_recursive(
 /// Discovers verified-indexable sub-plugin MCP servers eligible for reversible proxying
 /// while keeping their parent plugin enabled. Only servers with `>= 1` verified tool cached
 /// in `SchemaCache` (`verified_cached_servers`) and NOT in `keep_servers`, `exclude_plugins`,
-/// `plugins_with_auth`, or junction plugins are emitted.
+/// `plugins_with_auth`, protected authProviderType/disabled declarations, or junction plugins are emitted.
+#[allow(clippy::too_many_arguments)]
 pub fn discover_plugin_mcp_proxy_targets(
     config_root: &Path,
+    scope_prefix: &str,
     candidate_plugins: &[String],
     exclude_plugins: &[String],
     verified_cached_servers: &BTreeSet<String>,
@@ -866,16 +1049,24 @@ pub fn discover_plugin_mcp_proxy_targets(
     plugins_with_auth: &BTreeSet<String>,
     inventory_servers: &[McpServerConfig],
 ) -> Vec<PluginMcpProxyTarget> {
-    let excluded: BTreeSet<&str> = exclude_plugins.iter().map(|s| s.trim()).collect();
+    let excluded: BTreeSet<String> = exclude_plugins
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let auth_plugins: BTreeSet<String> = plugins_with_auth
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
+        let plugin_lower = plugin_name.to_ascii_lowercase();
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(plugin_name)
-            || plugins_with_auth.contains(plugin_name)
+            || excluded.contains(&plugin_lower)
+            || auth_plugins.contains(&plugin_lower)
             || !seen_plugins.insert(plugin_name.to_string())
         {
             continue;
@@ -887,15 +1078,23 @@ pub fn discover_plugin_mcp_proxy_targets(
         if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
-        // Extra safety check: skip if auth.json exists directly on disk.
+        // Extra safety check: skip if auth.json or remote_auth.json exists directly on disk.
         if plugin_dir.join("auth.json").is_file()
             || plugin_dir.join(".antigravity-plugin/auth.json").is_file()
+            || plugin_dir.join("remote_auth.json").is_file()
+            || plugin_dir
+                .join(".antigravity-plugin/remote_auth.json")
+                .is_file()
         {
             continue;
         }
 
-        let suffix = format!(":plugin:{plugin_name}");
-        for rel in ["mcp_config.json", ".antigravity-plugin/mcp_config.json"] {
+        // First pass across all candidate MCP config files: defensively parse JSON objects
+        // and gather plugin-wide protected servers (`authProviderType` or `"disabled": true`).
+        let mut plugin_protected_servers = BTreeSet::new();
+        let mut candidate_server_maps: Vec<(&str, serde_json::Map<String, Value>)> = Vec::new();
+
+        for &rel in PLUGIN_MCP_CONFIG_CANDIDATES {
             let mcp_file = plugin_dir.join(rel);
             let Ok(meta) = fs::symlink_metadata(&mcp_file) else {
                 continue;
@@ -903,29 +1102,76 @@ pub fn discover_plugin_mcp_proxy_targets(
             if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
                 continue;
             }
-            let mut server_names = BTreeSet::new();
-            if let Ok(raw) = fs::read_to_string(&mcp_file) {
-                if let Ok(parsed) = parse_mcp_config_detailed(
-                    &raw,
-                    &format!("global:plugin:{plugin_name}"),
-                    Some(&plugin_dir),
-                ) {
-                    for srv in parsed {
-                        let name = &srv.config.name;
-                        if name.eq_ignore_ascii_case("agy-lazy")
-                            || name.eq_ignore_ascii_case("agy-lazy_hub")
-                            || keep_servers.contains(name)
-                            || !verified_cached_servers.contains(name)
-                        {
-                            continue;
-                        }
-                        server_names.insert(name.clone());
-                    }
+            let raw = match fs::read_to_string(&mcp_file) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!(
+                        "agy-lazy: warning: failed to read '{}': {err}",
+                        mcp_file.display()
+                    );
+                    continue;
+                }
+            };
+            let root = match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => {
+                    eprintln!(
+                        "agy-lazy: warning: '{}' root must be a JSON object; skipping",
+                        mcp_file.display()
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "agy-lazy: warning: skipping malformed '{}': {err}",
+                        mcp_file.display()
+                    );
+                    continue;
+                }
+            };
+            let Some(servers_obj) = root.get("mcpServers").and_then(Value::as_object) else {
+                continue;
+            };
+            for (srv_name, spec_val) in servers_obj {
+                let Some(spec) = spec_val.as_object() else {
+                    continue;
+                };
+                let is_disabled = spec.get("disabled").and_then(Value::as_bool) == Some(true);
+                let has_auth_provider = spec.get("authProviderType").is_some_and(|v| match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.trim().is_empty(),
+                    _ => true,
+                });
+                if is_disabled || has_auth_provider {
+                    plugin_protected_servers.insert(srv_name.clone());
                 }
             }
+            candidate_server_maps.push((rel, servers_obj.clone()));
+        }
+
+        let expected_source = format!("{scope_prefix}:plugin:{plugin_name}");
+        for (rel, servers_obj) in candidate_server_maps {
+            let mut server_names = BTreeSet::new();
+            for (name, spec_val) in &servers_obj {
+                let Some(spec) = spec_val.as_object() else {
+                    continue;
+                };
+                if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+                    || plugin_protected_servers.contains(name)
+                    || name.eq_ignore_ascii_case("agy-lazy")
+                    || name.eq_ignore_ascii_case("agy-lazy_hub")
+                    || keep_servers.contains(name)
+                    || !verified_cached_servers.contains(name)
+                {
+                    continue;
+                }
+                server_names.insert(name.clone());
+            }
+
             // Also include previously proxied servers recorded in inventory so re-sync stays idempotent.
             for srv in inventory_servers {
-                if srv.source.ends_with(&suffix)
+                if srv.source == expected_source
+                    && !plugin_protected_servers.contains(&srv.name)
                     && !srv.name.eq_ignore_ascii_case("agy-lazy")
                     && !srv.name.eq_ignore_ascii_case("agy-lazy_hub")
                     && !keep_servers.contains(&srv.name)
@@ -934,6 +1180,7 @@ pub fn discover_plugin_mcp_proxy_targets(
                     server_names.insert(srv.name.clone());
                 }
             }
+
             if !server_names.is_empty() {
                 targets.push(PluginMcpProxyTarget {
                     plugin_name: plugin_name.to_string(),

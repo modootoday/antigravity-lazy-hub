@@ -1,5 +1,7 @@
 use crate::cache::{cache_scope_for_source, current_unix_ms, CacheLookup, SchemaCache};
-use crate::capabilities::{is_plugin_manifest_disabled, read_disabled_plugins_from_config};
+use crate::capabilities::{
+    is_plugin_manifest_disabled, read_disabled_plugins_from_config, PLUGIN_MCP_CONFIG_CANDIDATES,
+};
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
     parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
@@ -9,7 +11,8 @@ use agy_lazy_contracts::{
     McpServerConfig, McpToolDescriptor, McpTransportKind, SkillDescriptor, MAX_SUMMARY_CHARS,
 };
 use async_trait::async_trait;
-use std::collections::BTreeSet;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -254,35 +257,88 @@ impl AntigravityDiscovery {
                 }
             }
 
-            let plugin_mcp_path = plugin_dir.join("mcp_config.json");
-            if plugin_mcp_path.is_file() {
-                match fs::read_to_string(&plugin_mcp_path) {
-                    Ok(raw) => {
-                        match parse_mcp_config_detailed(&raw, &plugin_source, Some(&plugin_dir)) {
-                            Ok(entries) => {
-                                for entry in entries {
-                                    let server = entry.config;
-                                    if is_self_server(&server) {
-                                        continue;
-                                    }
-                                    if seen_servers.insert(server.name.clone()) {
-                                        bundle.servers.push(server);
+            for rel in PLUGIN_MCP_CONFIG_CANDIDATES {
+                let plugin_mcp_path = plugin_dir.join(rel);
+                if plugin_mcp_path.is_file() {
+                    match fs::read_to_string(&plugin_mcp_path) {
+                        Ok(raw) => {
+                            let effective_raw = if *rel == "com.google.antigravity/mcp_config.json"
+                            {
+                                strip_partial_auth_overlay_entries(&raw)
+                            } else {
+                                raw
+                            };
+                            match parse_mcp_config_detailed(
+                                &effective_raw,
+                                &plugin_source,
+                                Some(&plugin_dir),
+                            ) {
+                                Ok(entries) => {
+                                    for entry in entries {
+                                        let server = entry.config;
+                                        if is_self_server(&server) {
+                                            continue;
+                                        }
+                                        if seen_servers.insert(server.name.clone()) {
+                                            bundle.servers.push(server);
+                                        }
                                     }
                                 }
+                                Err(err) => {
+                                    eprintln!(
+                                        "agy-lazy: warning: skipping malformed plugin MCP config '{}': {}",
+                                        plugin_mcp_path.display(),
+                                        err.message
+                                    );
+                                }
                             }
-                            Err(err) => {
-                                eprintln!(
-                                    "agy-lazy: warning: skipping malformed plugin MCP config '{}': {}",
-                                    plugin_mcp_path.display(),
-                                    err.message
-                                );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "agy-lazy: warning: failed to read plugin MCP config '{}': {err}",
+                                plugin_mcp_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Read-only check for inline `mcpServers` inside `plugin.json` / `.antigravity-plugin/plugin.json`.
+            for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
+                let manifest_path = plugin_dir.join(manifest_rel);
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                    continue;
+                };
+                let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(inline_servers) = root.get("mcpServers") else {
+                    continue;
+                };
+                if inline_servers.is_null() {
+                    continue;
+                }
+                let wrapped = serde_json::json!({ "mcpServers": inline_servers }).to_string();
+                match parse_mcp_config_detailed(&wrapped, &plugin_source, Some(&plugin_dir)) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let server = entry.config;
+                            if is_self_server(&server) {
+                                continue;
+                            }
+                            if seen_servers.insert(server.name.clone()) {
+                                bundle.servers.push(server);
                             }
                         }
                     }
                     Err(err) => {
                         eprintln!(
-                            "agy-lazy: warning: failed to read plugin MCP config '{}': {err}",
-                            plugin_mcp_path.display()
+                            "agy-lazy: warning: skipping malformed inline mcpServers in '{}': {}",
+                            manifest_path.display(),
+                            err.message
                         );
                     }
                 }
@@ -514,7 +570,8 @@ fn list_references(skill_dir: &Path) -> Result<Vec<String>, AgyLazyError> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    collect_files_recursive(&refs_dir, skill_dir, &mut out)?;
+    let mut visited = HashSet::new();
+    collect_files_recursive(&refs_dir, skill_dir, &mut visited, &mut out)?;
     out.sort();
     Ok(out)
 }
@@ -522,8 +579,13 @@ fn list_references(skill_dir: &Path) -> Result<Vec<String>, AgyLazyError> {
 fn collect_files_recursive(
     current: &Path,
     skill_root: &Path,
+    visited: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) -> Result<(), AgyLazyError> {
+    let canonical = fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
     let entries = fs::read_dir(current)
         .map_err(|err| parse_err(format!("failed to read '{}': {err}", current.display())))?;
     for entry_res in entries {
@@ -532,7 +594,7 @@ fn collect_files_recursive(
         })?;
         let path = entry.path();
         if path.is_dir() {
-            collect_files_recursive(&path, skill_root, out)?;
+            collect_files_recursive(&path, skill_root, visited, out)?;
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(skill_root) {
                 let normalized = rel
@@ -549,6 +611,7 @@ fn collect_files_recursive(
 
 fn sorted_subdirectories(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
     let mut dirs = Vec::new();
+    let mut visited = HashSet::new();
     let entries = fs::read_dir(parent)
         .map_err(|err| parse_err(format!("failed to read '{}': {err}", parent.display())))?;
     for entry_res in entries {
@@ -556,7 +619,10 @@ fn sorted_subdirectories(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
             .map_err(|err| parse_err(format!("failed to iterate '{}': {err}", parent.display())))?;
         let path = entry.path();
         if path.is_dir() {
-            dirs.push(path);
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if visited.insert(canonical) {
+                dirs.push(path);
+            }
         }
     }
     dirs.sort();
@@ -616,4 +682,30 @@ fn compact_summary(raw: &str, max_chars: usize) -> String {
 fn default_global_config_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".gemini").join("config"))
+}
+
+fn strip_partial_auth_overlay_entries(raw: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(servers) = val
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return raw.to_string();
+    };
+    servers.retain(|_, spec| {
+        let Some(obj) = spec.as_object() else {
+            return true;
+        };
+        let has_endpoint =
+            obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl");
+        let has_auth_provider = obj.get("authProviderType").is_some_and(|v| match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
+        has_endpoint || !has_auth_provider
+    });
+    serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
 }

@@ -771,49 +771,87 @@ pub(crate) fn remove_vaulted_originals(
     let mut removed: Vec<&PreparedVaultSkill> = Vec::new();
     for plan in plans {
         let src_rel = &plan.skill_entry.source_rel_path;
-        if let Err(err) = verify_no_symlink_ancestors(config_root, src_rel) {
-            rollback_removed_originals(config_root, &removed);
+        if let Err(mut err) = verify_no_symlink_ancestors(config_root, src_rel) {
+            let rb_errors = rollback_removed_originals(config_root, &removed);
+            err.message = format_rollback_failure(err.message, &rb_errors);
             return Err(err);
         }
         let meta = match fs::symlink_metadata(&plan.source_dir) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                rollback_removed_originals(config_root, &removed);
-                return Err(AgyLazyError::new(
-                    ErrorCode::AdapterIoError,
+                let rb_errors = rollback_removed_originals(config_root, &removed);
+                let msg = format_rollback_failure(
                     format!("failed to re-stat vaulted skill directory '{src_rel}': {err}"),
-                ));
+                    &rb_errors,
+                );
+                return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
             }
         };
         if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
-            rollback_removed_originals(config_root, &removed);
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
+            let rb_errors = rollback_removed_originals(config_root, &removed);
+            let msg = format_rollback_failure(
                 format!(
                     "refusing to remove '{src_rel}': path changed to symlink, reparse point, or non-directory"
                 ),
-            ));
+                &rb_errors,
+            );
+            return Err(AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg));
         }
         if let Err(err) = fs::remove_dir_all(&plan.source_dir) {
-            rollback_removed_originals(config_root, &removed);
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterIoError,
+            // `remove_dir_all` may have partially deleted `plan.source_dir`, so include `plan`
+            // in the rollback set to restore its already-verified vaulted copies as well.
+            removed.push(plan);
+            let rb_errors = rollback_removed_originals(config_root, &removed);
+            let msg = format_rollback_failure(
                 format!("failed to remove vaulted skill directory '{src_rel}': {err}"),
-            ));
+                &rb_errors,
+            );
+            return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
         }
         removed.push(plan);
     }
     Ok(())
 }
 
-fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill]) {
+fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill]) -> Vec<String> {
+    let mut errors = Vec::new();
     for plan in removed {
         for (entry, file) in plan.snapshot_entries.iter().zip(plan.files.iter()) {
-            if let Ok(target_path) = resolve_contained_path(config_root, &entry.relative_path) {
-                let _ = atomic_write_bytes(&target_path, &file.bytes);
+            match resolve_contained_path(config_root, &entry.relative_path) {
+                Ok(target_path) => {
+                    if let Err(err) = atomic_write_bytes(&target_path, &file.bytes) {
+                        tracing::error!(
+                            path = %entry.relative_path,
+                            error = %err,
+                            "failed to roll back vaulted skill file"
+                        );
+                        errors.push(format!("{}: {err}", entry.relative_path));
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        path = %entry.relative_path,
+                        error = %err,
+                        "failed to resolve rollback path for vaulted skill file"
+                    );
+                    errors.push(format!("{}: {err}", entry.relative_path));
+                }
             }
         }
+    }
+    errors
+}
+
+fn format_rollback_failure(base_msg: String, rollback_errors: &[String]) -> String {
+    if rollback_errors.is_empty() {
+        base_msg
+    } else {
+        format!(
+            "{base_msg}; rollback encountered {} error(s): {}",
+            rollback_errors.len(),
+            rollback_errors.join("; ")
+        )
     }
 }
 

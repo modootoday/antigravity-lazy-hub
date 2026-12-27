@@ -274,7 +274,7 @@ function createNdjsonSplitter(onLine, onOverflow = null) {
   let discardingOversizeLine = false;
 
   const reportOverflow = (len) => {
-    const msg = `[agy-lazy] NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} chars (${len}); discarding oversized line`;
+    const msg = `[agy-lazy] NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} bytes (${len}); discarding oversized line`;
     if (typeof onOverflow === "function") {
       onOverflow(msg);
     } else {
@@ -294,8 +294,9 @@ function createNdjsonSplitter(onLine, onOverflow = null) {
       if (line.endsWith("\r")) {
         line = line.slice(0, -1);
       }
-      if (line.length > MAX_NDJSON_LINE_BYTES) {
-        reportOverflow(line.length);
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (lineBytes > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(lineBytes);
       } else if (line.trim().length > 0) {
         onLine(line);
       }
@@ -324,8 +325,9 @@ function createNdjsonSplitter(onLine, onOverflow = null) {
         remainder += text;
         emitLines();
       }
-      if (remainder.length > MAX_NDJSON_LINE_BYTES) {
-        reportOverflow(remainder.length);
+      const remBytes = Buffer.byteLength(remainder, "utf8");
+      if (remBytes > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(remBytes);
         remainder = "";
         discardingOversizeLine = true;
       }
@@ -344,8 +346,9 @@ function createNdjsonSplitter(onLine, onOverflow = null) {
         remainder += tail;
       }
       emitLines();
-      if (remainder.length > MAX_NDJSON_LINE_BYTES) {
-        reportOverflow(remainder.length);
+      const remBytes = Buffer.byteLength(remainder, "utf8");
+      if (remBytes > MAX_NDJSON_LINE_BYTES) {
+        reportOverflow(remBytes);
         remainder = "";
         return;
       }
@@ -375,7 +378,15 @@ function writeLineSafe(stream, line) {
   }
 }
 
-export function stopChildGracefully(child, graceMs = 500) {
+export function stopChildGracefully(
+  child,
+  graceMs = 500,
+  platform = process.platform,
+) {
+  const effectivePlatform =
+    typeof platform === "string"
+      ? platform
+      : (platform?.platform ?? process.platform);
   return new Promise((resolve) => {
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       resolve();
@@ -384,6 +395,7 @@ export function stopChildGracefully(child, graceMs = 500) {
 
     let settled = false;
     let fallbackTimer = null;
+    let killerTimer = null;
     const finish = () => {
       if (settled) {
         return;
@@ -392,6 +404,9 @@ export function stopChildGracefully(child, graceMs = 500) {
       clearTimeout(graceTimer);
       if (fallbackTimer) {
         clearTimeout(fallbackTimer);
+      }
+      if (killerTimer) {
+        clearTimeout(killerTimer);
       }
       child.removeListener("exit", finish);
       child.removeListener("close", finish);
@@ -422,15 +437,36 @@ export function stopChildGracefully(child, graceMs = 500) {
           // Ignore already-exited errors.
         }
       };
-      if (process.platform === "win32" && child.pid) {
+      if (effectivePlatform === "win32" && child.pid) {
         try {
           const killer = spawn(
             "taskkill",
             ["/PID", String(child.pid), "/T", "/F"],
             { stdio: "ignore", windowsHide: true },
           );
-          killer.on("error", trySigkill);
-          killer.on("exit", (code) => {
+          killerTimer = setTimeout(() => {
+            try {
+              killer.kill();
+            } catch {
+              // Ignore already-exited killer errors.
+            }
+            trySigkill();
+          }, 1500);
+          if (typeof killerTimer.unref === "function") {
+            killerTimer.unref();
+          }
+          killer.once("error", () => {
+            if (killerTimer) {
+              clearTimeout(killerTimer);
+              killerTimer = null;
+            }
+            trySigkill();
+          });
+          killer.once("exit", (code) => {
+            if (killerTimer) {
+              clearTimeout(killerTimer);
+              killerTimer = null;
+            }
             if (code !== 0) {
               trySigkill();
             }
@@ -457,7 +493,7 @@ export function stopChildGracefully(child, graceMs = 500) {
           }
         }
         finish();
-      }, 200);
+      }, 1500);
       if (typeof fallbackTimer.unref === "function") {
         fallbackTimer.unref();
       }
@@ -532,8 +568,25 @@ export async function runHmrSession({
   let sessionEnded = false;
   let pollTimer = null;
   let unsubscribeLineBus = null;
+  const MAX_SUPPRESSED_FAILED_IDS = 4096;
+  const suppressedFailedIds = new Set(
+    Array.isArray(state.suppressedFailedIds)
+      ? state.suppressedFailedIds.slice(-MAX_SUPPRESSED_FAILED_IDS)
+      : [],
+  );
   const inFlightIds = new Map();
   const drainWaiters = [];
+
+  const rememberSuppressedFailedId = (key) => {
+    if (suppressedFailedIds.has(key)) {
+      suppressedFailedIds.delete(key);
+    }
+    suppressedFailedIds.add(key);
+    while (suppressedFailedIds.size > MAX_SUPPRESSED_FAILED_IDS) {
+      const oldest = suppressedFailedIds.values().next().value;
+      suppressedFailedIds.delete(oldest);
+    }
+  };
 
   let resolveDone;
   const donePromise = new Promise((resolve) => {
@@ -550,6 +603,7 @@ export async function runHmrSession({
     cachedInitializeId,
     cachedInitializedFrame,
     pendingQueue: [...pendingQueue],
+    suppressedFailedIds: [...suppressedFailedIds],
     currentFingerprint,
     lastKnownVersion,
     crashTimestamps: [...crashTimestamps],
@@ -606,7 +660,9 @@ export async function runHmrSession({
       msg.id !== null &&
       typeof msg.method === "string"
     ) {
-      inFlightIds.set(JSON.stringify(msg.id), msg.id);
+      const key = JSON.stringify(msg.id);
+      suppressedFailedIds.delete(key);
+      inFlightIds.set(key, msg.id);
     }
   };
 
@@ -614,7 +670,8 @@ export async function runHmrSession({
     if (inFlightIds.size === 0) {
       return;
     }
-    for (const origId of inFlightIds.values()) {
+    for (const [key, origId] of inFlightIds.entries()) {
+      rememberSuppressedFailedId(key);
       writeLineSafe(
         stdout,
         JSON.stringify({
@@ -644,9 +701,14 @@ export async function runHmrSession({
       msg &&
       msg.id !== undefined &&
       msg.id !== null &&
-      typeof msg.method !== "string"
+      !msg.method
     ) {
-      inFlightIds.delete(JSON.stringify(msg.id));
+      const key = JSON.stringify(msg.id);
+      if (suppressedFailedIds.has(key)) {
+        suppressedFailedIds.delete(key);
+        return;
+      }
+      inFlightIds.delete(key);
       if (inFlightIds.size === 0) {
         notifyDrainWaiters();
       }
@@ -732,6 +794,7 @@ export async function runHmrSession({
         !sessionEnded &&
         workerState === activeState
       ) {
+        workerState.retired = true;
         failInFlightRequests("worker exited during reload");
         return;
       }
@@ -751,6 +814,16 @@ export async function runHmrSession({
         return;
       }
       workerState.exitHandled = true;
+      if (
+        (swapping || reloadingHmr) &&
+        !shuttingDown &&
+        !sessionEnded &&
+        workerState === activeState
+      ) {
+        workerState.retired = true;
+        failInFlightRequests("worker errored during reload");
+        return;
+      }
       if (
         workerState.retired ||
         shuttingDown ||
@@ -790,6 +863,15 @@ export async function runHmrSession({
         break;
       }
       const line = pendingQueue.shift();
+      const msg = parseJsonObjectSafe(line);
+      if (msg && msg.method === "initialize") {
+        if (msg.id !== undefined && msg.id !== null) {
+          cachedInitializeFrame = line;
+          cachedInitializeId = msg.id;
+        }
+      } else if (msg && msg.method === "notifications/initialized") {
+        cachedInitializedFrame = line;
+      }
       trackOutgoingRequest(line);
       writeLineSafe(workerState.child.stdin, line);
     }
@@ -809,6 +891,9 @@ export async function runHmrSession({
           timer = null;
         }
         if (child && child.stdout && stdoutDataHandler) {
+          if (typeof child.stdout.pause === "function") {
+            child.stdout.pause();
+          }
           child.stdout.removeListener("data", stdoutDataHandler);
           stdoutDataHandler = null;
         }
@@ -989,14 +1074,14 @@ export async function runHmrSession({
 
     const stops = [];
     if (candidateChild) {
-      stops.push(stopChildGracefully(candidateChild, 500));
+      stops.push(stopChildGracefully(candidateChild, 500, platform));
       candidateChild = null;
     }
     if (activeState && activeState.child) {
       activeState.retired = true;
       detachChildStdout(activeState);
       detachLifecycleHandlers(activeState);
-      stops.push(stopChildGracefully(activeState.child, 500));
+      stops.push(stopChildGracefully(activeState.child, 500, platform));
     }
     await Promise.all(stops);
     sessionEnded = true;
@@ -1053,13 +1138,13 @@ export async function runHmrSession({
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logStderr(`[agy-lazy] HMR rollback (${reason}): ${msg}`);
-        await stopChildGracefully(newChild, 500);
+        await stopChildGracefully(newChild, 500, platform);
         candidateChild = null;
         return;
       }
 
       if (shuttingDown || sessionEnded || reloadingHmr) {
-        await stopChildGracefully(newChild, 500);
+        await stopChildGracefully(newChild, 500, platform);
         candidateChild = null;
         return;
       }
@@ -1074,13 +1159,13 @@ export async function runHmrSession({
       candidateChild = null;
       activeState = newState;
       activeBinaryPath = newBinaryPath;
-      attachActiveStdout(newState, handshakeResult.splitter);
       for (const line of handshakeResult.bufferedLines) {
         forwardStdoutLine(newState, line);
       }
+      attachActiveStdout(newState, handshakeResult.splitter);
 
       if (oldState && oldState.child) {
-        await stopChildGracefully(oldState.child, 500);
+        await stopChildGracefully(oldState.child, 500, platform);
       }
 
       currentFingerprint = await collectWatchFingerprint({
@@ -1113,7 +1198,15 @@ export async function runHmrSession({
       draining = false;
       swapping = false;
       if (!shuttingDown && !sessionEnded && !reloadingHmr) {
-        flushPendingQueue(activeState);
+        if (
+          activeState &&
+          activeState === oldState &&
+          (oldState.retired || oldState.exitHandled)
+        ) {
+          void handleUnexpectedExit(oldState, null, null);
+        } else {
+          flushPendingQueue(activeState);
+        }
       }
     }
   }
@@ -1160,7 +1253,7 @@ export async function runHmrSession({
       }
       const handshakeResult = await replayHandshake(newChild);
       if (shuttingDown || sessionEnded || reloadingHmr) {
-        await stopChildGracefully(newChild, 500);
+        await stopChildGracefully(newChild, 500, platform);
         candidateChild = null;
         return;
       }
@@ -1169,10 +1262,10 @@ export async function runHmrSession({
       candidateChild = null;
       activeState = newState;
       activeBinaryPath = newBinaryPath;
-      attachActiveStdout(newState, handshakeResult.splitter);
       for (const line of handshakeResult.bufferedLines) {
         forwardStdoutLine(newState, line);
       }
+      attachActiveStdout(newState, handshakeResult.splitter);
       currentFingerprint = await collectWatchFingerprint({
         binaryPath: newBinaryPath,
         hmrModulePath,
@@ -1186,7 +1279,7 @@ export async function runHmrSession({
       updateLastKnownVersion(currentFingerprint);
     } catch (err) {
       if (newChild) {
-        await stopChildGracefully(newChild, 500);
+        await stopChildGracefully(newChild, 500, platform);
       }
       candidateChild = null;
       const msg = err instanceof Error ? err.message : String(err);
@@ -1258,17 +1351,14 @@ export async function runHmrSession({
     }
     const msg = parseJsonObjectSafe(line);
     if (msg && msg.method === "initialize") {
-      if (msg.id !== undefined && msg.id !== null) {
+      if (!draining && msg.id !== undefined && msg.id !== null) {
         cachedInitializeFrame = line;
         cachedInitializeId = msg.id;
-      } else if (draining) {
-        cachedInitializeFrame = line;
-      }
-      if (draining) {
-        return;
       }
     } else if (msg && msg.method === "notifications/initialized") {
-      cachedInitializedFrame = line;
+      if (!draining) {
+        cachedInitializedFrame = line;
+      }
     }
 
     if (

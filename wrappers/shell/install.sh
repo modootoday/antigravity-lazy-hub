@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.10"
+DEFAULT_VERSION="0.1.0-rc.11"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -58,7 +58,7 @@ download() {
     if wget --help 2>&1 | grep -q -- '--https-only'; then
       wget -qO "$out" --https-only --timeout=120 "$url"
     else
-      wget -qO "$out" --timeout=120 "$url"
+      fail "wget does not support --https-only; install curl or GNU wget"
     fi
   else
     fail "neither curl nor wget is available"
@@ -94,8 +94,9 @@ cleanup() {
   rm -rf "$tmp_dir"
 }
 trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 129' HUP
 trap 'cleanup; trap - EXIT; exit 130' INT
-trap 'cleanup; trap - EXIT; exit 143' TERM HUP
+trap 'cleanup; trap - EXIT; exit 143' TERM
 
 archive_path="${tmp_dir}/${archive}"
 sums_path="${tmp_dir}/SHA256SUMS"
@@ -108,7 +109,7 @@ if ! expected="$(awk -v name="$archive" '
   { sub(/\r$/, "") }
   /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
   {
-    if (NF != 2 || $1 !~ /^[0-9a-f]{64}$/) {
+    if (NF != 2 || length($1) != 64 || tolower($1) !~ /^[0-9a-f]+$/) {
       exit 2
     }
     file = $2
@@ -117,7 +118,7 @@ if ! expected="$(awk -v name="$archive" '
       exit 2
     }
     if (file == name) {
-      print $1
+      print tolower($1)
     }
   }
 ' "$sums_path")"; then
@@ -190,7 +191,7 @@ while :; do
   esac
 done
 in_path=0
-remaining_path="${PATH}:"
+remaining_path="${PATH:-}:"
 while [ -n "$remaining_path" ]; do
   path_entry="${remaining_path%%:*}"
   remaining_path="${remaining_path#*:}"

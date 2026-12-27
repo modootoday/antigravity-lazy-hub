@@ -261,7 +261,9 @@ fn extract_path(value: &Value, segments: &[PathSegment]) -> Option<Value> {
         (PathSegment::Index(idx), Value::Array(items)) => {
             let child = items.get(*idx)?;
             let extracted = extract_path(child, rest)?;
-            Some(Value::Array(vec![extracted]))
+            let mut out = vec![Value::Null; *idx];
+            out.push(extracted);
+            Some(Value::Array(out))
         }
         (PathSegment::Wildcard, Value::Array(items)) => {
             let mut out = Vec::new();
@@ -306,6 +308,8 @@ fn merge_values(base: Value, overlay: Value) -> Value {
             }
             Value::Array(out)
         }
+        (Value::Null, other) => other,
+        (existing, Value::Null) => existing,
         (_, other) => other,
     }
 }
@@ -629,9 +633,34 @@ mod tests {
         assert_eq!(out.content["meta"]["request_id"], "req-1");
         assert!(out.content["meta"].get("extra").is_none());
         assert_eq!(out.content["items"][0]["id"], "a");
+        assert!(out.content["items"][0].get("name").is_none());
         assert_eq!(out.content["items"][1]["id"], "b");
-        assert_eq!(out.content["items"][0]["name"], "beta");
+        assert_eq!(out.content["items"][1]["name"], "beta");
         assert!(out.content.get("noise").is_none());
+    }
+
+    #[test]
+    fn select_index_alignment_merges_onto_target_index_regardless_of_order() {
+        let guard = OutputGuard::default();
+        let payload = json!({
+            "items": [
+                {"id": "a", "name": "alpha"},
+                {"id": "b", "name": "beta"}
+            ]
+        });
+
+        for selectors in [
+            vec!["items[].id".to_string(), "items.1.name".to_string()],
+            vec!["items.1.name".to_string(), "items[].id".to_string()],
+        ] {
+            let out = guard
+                .apply("mcp:demo:list", payload.clone(), Some(&selectors), None)
+                .expect("select ok");
+            assert_eq!(out.content["items"][0]["id"], "a");
+            assert!(out.content["items"][0].get("name").is_none());
+            assert_eq!(out.content["items"][1]["id"], "b");
+            assert_eq!(out.content["items"][1]["name"], "beta");
+        }
     }
 
     #[test]
