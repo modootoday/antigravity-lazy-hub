@@ -1,24 +1,101 @@
 use crate::cursor::{decode_cursor, encode_cursor, query_fingerprint};
-use crate::search::rank_items;
+use crate::search::{rank_items, IndexStats, IndexedDoc, RankInput};
+use crate::semantic::{DenseMatrix, EmbeddingsPack};
 use crate::text::{compact_summary, truncate_utf8_chars};
 use agy_lazy_contracts::{
     CatalogIndexPort, CatalogItem, LazyFindInput, LazyFindOutput, LazyFindResultItem,
-    LazyInspectInput, LazyInspectOutput, MAX_FIND_LIMIT, MAX_INSPECT_MAX_CHARS, MAX_SUMMARY_CHARS,
-    MIN_INSPECT_MAX_CHARS,
+    LazyInspectInput, LazyInspectOutput, RetrievalConfig, MAX_FIND_LIMIT, MAX_INSPECT_MAX_CHARS,
+    MAX_SUMMARY_CHARS, MIN_INSPECT_MAX_CHARS,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Unified in-memory skill and MCP tool catalog supporting precedence-aware deduplication,
-/// BM25 ranked search, deterministic cursor pagination, and bounded `inspect` lookups.
-#[derive(Debug, Clone, Default)]
+/// pre-indexed `BM25F` + TDWA dense vector + `RRF` hybrid search, deterministic cursor
+/// pagination (`CURSOR_VERSION = 2`), and bounded `inspect` lookups.
+#[derive(Debug, Clone)]
 pub struct CatalogRegistry {
-    items: BTreeMap<String, CatalogItem>,
+    items: BTreeMap<String, IndexedDoc>,
+    stats: IndexStats,
+    matrix: DenseMatrix,
+    retrieval: RetrievalConfig,
+    embeddings_pack: Option<EmbeddingsPack>,
+    last_embeddings_warning: Option<String>,
+}
+
+impl Default for CatalogRegistry {
+    fn default() -> Self {
+        Self::with_retrieval_config(RetrievalConfig::default())
+    }
 }
 
 impl CatalogRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a registry configured with custom [`RetrievalConfig`].
+    ///
+    /// If `retrieval.embeddings_path` is set, attempts to load and validate the external
+    /// `embeddings.json` pack; on missing/invalid pack, falls back gracefully to built-in
+    /// TDWA feature-hashed vectors and records the reason in [`Self::last_embeddings_warning`].
+    pub fn with_retrieval_config(retrieval: RetrievalConfig) -> Self {
+        let mut reg = Self {
+            items: BTreeMap::new(),
+            stats: IndexStats::default(),
+            matrix: DenseMatrix::default(),
+            retrieval,
+            embeddings_pack: None,
+            last_embeddings_warning: None,
+        };
+        if let Some(path) = reg.retrieval.embeddings_path.clone() {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                if let Err(err) = reg.load_embeddings_pack(Path::new(trimmed)) {
+                    reg.last_embeddings_warning = Some(err);
+                }
+            }
+        }
+        reg
+    }
+
+    /// Active retrieval configuration.
+    pub fn retrieval_config(&self) -> &RetrievalConfig {
+        &self.retrieval
+    }
+
+    /// Load and activate an external `embeddings.json` plug-in pack from `path`.
+    ///
+    /// On error, keeps the current/built-in TDWA vectors active and records the warning.
+    pub fn load_embeddings_pack(&mut self, path: &Path) -> Result<(), String> {
+        match EmbeddingsPack::from_file(path) {
+            Ok(pack) => {
+                self.embeddings_pack = Some(pack);
+                self.last_embeddings_warning = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_embeddings_warning = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Install an already-validated external [`EmbeddingsPack`].
+    pub fn set_embeddings_pack(&mut self, pack: EmbeddingsPack) {
+        self.embeddings_pack = Some(pack);
+        self.last_embeddings_warning = None;
+    }
+
+    /// Clear any external [`EmbeddingsPack`], reverting strictly to built-in TDWA vectors.
+    pub fn clear_embeddings_pack(&mut self) {
+        self.embeddings_pack = None;
+    }
+
+    /// Last warning produced when loading an external `embeddings.json` pack, if any.
+    pub fn last_embeddings_warning(&self) -> Option<&str> {
+        self.last_embeddings_warning.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -31,7 +108,7 @@ impl CatalogRegistry {
 
     /// Inspect an item by canonical `id`, enforcing `max_chars` and optional `include_examples`.
     pub fn inspect(&self, input: &LazyInspectInput) -> Option<LazyInspectOutput> {
-        let item = self.items.get(&input.id)?;
+        let item = &self.items.get(&input.id)?.item;
         let budget = input
             .max_chars
             .clamp(MIN_INSPECT_MAX_CHARS, MAX_INSPECT_MAX_CHARS);
@@ -81,32 +158,60 @@ impl CatalogRegistry {
 }
 
 impl CatalogIndexPort for CatalogRegistry {
-    /// Insert or deduplicate an item by `id`.
+    /// Insert or deduplicate an item by `id`, maintaining pre-indexed TF lists,
+    /// incremental `IndexStats`, trigrams, and the contiguous TDWA dense matrix.
     ///
     /// When an entry with the same `id` already exists, the higher-precedence source wins:
     /// `workspace` > `workspace:*` > `global` > `global:*` > `extra` > custom.
     /// Equal-precedence updates replace the previous item.
     fn upsert(&mut self, item: CatalogItem) {
-        if let Some(existing) = self.items.get(&item.id) {
-            if source_precedence(&existing.source) > source_precedence(&item.source) {
+        let existing_row = if let Some(existing) = self.items.get(&item.id) {
+            if source_precedence(&existing.item.source) > source_precedence(&item.source) {
                 return;
             }
+            Some(existing.tdwa_row)
+        } else {
+            None
+        };
+
+        let id = item.id.clone();
+        let doc = match existing_row {
+            Some(row) => {
+                let (new_doc, vec) = IndexedDoc::build(item, &self.retrieval, row);
+                self.matrix.set_row(row, &vec);
+                new_doc
+            }
+            None => {
+                let row = self.items.len();
+                let (new_doc, vec) = IndexedDoc::build(item, &self.retrieval, row);
+                let actual_row = self.matrix.push_row(&vec);
+                debug_assert_eq!(actual_row, row);
+                new_doc
+            }
+        };
+
+        self.stats.add_doc(&doc);
+        if let Some(old_doc) = self.items.insert(id, doc) {
+            self.stats.remove_doc(&old_doc);
         }
-        self.items.insert(item.id.clone(), item);
     }
 
     fn get(&self, id: &str) -> Option<CatalogItem> {
-        self.items.get(id).cloned()
+        self.items.get(id).map(|doc| doc.item.clone())
     }
 
     fn search(&self, input: &LazyFindInput) -> LazyFindOutput {
         let limit = input.limit.clamp(1, MAX_FIND_LIMIT) as usize;
-        let ranked = rank_items(
-            &self.items,
-            &input.query,
-            input.kind,
-            input.source.as_deref(),
-        );
+        let ranked = rank_items(RankInput {
+            catalog: &self.items,
+            stats: &self.stats,
+            matrix: &self.matrix,
+            external_pack: self.embeddings_pack.as_ref(),
+            config: &self.retrieval,
+            query: &input.query,
+            kind: input.kind,
+            source_filter: input.source.as_deref(),
+        });
         let total = ranked.len();
         let fp = query_fingerprint(input);
 
@@ -172,7 +277,7 @@ impl CatalogIndexPort for CatalogRegistry {
     }
 
     fn all(&self) -> Vec<CatalogItem> {
-        self.items.values().cloned().collect()
+        self.items.values().map(|doc| doc.item.clone()).collect()
     }
 }
 

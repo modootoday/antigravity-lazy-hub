@@ -1,6 +1,6 @@
 use agy_lazy_contracts::{LazyFindInput, LazyFindKind};
 
-const CURSOR_VERSION: u8 = 1;
+pub(crate) const CURSOR_VERSION: u8 = 2;
 
 /// Compute a deterministic 64-bit FNV-1a fingerprint binding a cursor to `(query, kind, source)`.
 pub(crate) fn query_fingerprint(input: &LazyFindInput) -> u64 {

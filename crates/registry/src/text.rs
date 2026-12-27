@@ -27,26 +27,35 @@ pub fn compact_summary(raw: &str, max_chars: usize) -> String {
 }
 
 /// Tokenize text into lowercase alphanumeric terms, splitting on punctuation, whitespace,
-/// underscores, hyphens, and ASCII `camelCase` boundaries.
+/// underscores, hyphens, ASCII `camelCase` boundaries, and acronym-to-word boundaries
+/// (e.g. `parseJSONFile` -> `["parse", "json", "file"]`, `getHTTPUrl` -> `["get", "http", "url"]`).
+/// Hangul, CJK, and other Unicode alphanumeric runs stay intact.
 pub fn tokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut prev_is_lower_or_digit = false;
 
-    for ch in text.chars() {
+    for i in 0..chars.len() {
+        let ch = chars[i];
         if !ch.is_alphanumeric() {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
-            prev_is_lower_or_digit = false;
             continue;
         }
 
-        if ch.is_ascii_uppercase() && prev_is_lower_or_digit && !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
+        if ch.is_ascii_uppercase() && !current.is_empty() && i > 0 {
+            let prev = chars[i - 1];
+            let prev_is_lower_or_digit = prev.is_ascii_lowercase() || prev.is_ascii_digit();
+            let prev_is_upper_before_lower = prev.is_ascii_uppercase()
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|next| next.is_ascii_lowercase());
+            if prev_is_lower_or_digit || prev_is_upper_before_lower {
+                tokens.push(std::mem::take(&mut current));
+            }
         }
 
-        prev_is_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
         for lower in ch.to_lowercase() {
             current.push(lower);
         }
@@ -62,4 +71,54 @@ pub fn tokenize(text: &str) -> Vec<String> {
 /// Normalize a name/alias into lowercase space-separated segments for exact alias matching.
 pub fn normalize_alias(text: &str) -> String {
     tokenize(text).join(" ")
+}
+
+/// Pack each sliding 3-Unicode-scalar trigram of `token` into a `u64`
+/// (`(c0 << 42) | (c1 << 21) | c2`), sorted and deduplicated.
+///
+/// Unicode scalar values are at most `0x10_FFFF` (21 bits), so three fit losslessly in 63 bits.
+pub fn trigrams_u64(token: &str) -> Vec<u64> {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(chars.len() - 2);
+    for w in chars.windows(3) {
+        let packed = ((w[0] as u64) << 42) | ((w[1] as u64) << 21) | (w[2] as u64);
+        out.push(packed);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Count elements shared between two sorted, deduplicated `u64` slices.
+pub(crate) fn intersect_sorted_u64(a: &[u64], b: &[u64]) -> usize {
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
+}
+
+/// Return `true` when `ch` belongs to a Hangul, CJK Unified, Kana, or CJK Compatibility block.
+pub(crate) const fn is_cjk_or_hangul(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x3040..=0x30FF
+            | 0x3130..=0x318F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
 }
