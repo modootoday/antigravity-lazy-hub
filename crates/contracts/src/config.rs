@@ -267,6 +267,14 @@ pub struct AdapterProtectionConfig {
     pub vault_plugin_skills: bool,
     #[serde(default)]
     pub vault_plugin_skills_exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    pub demote_plugin_rules: bool,
+    #[serde(default)]
+    pub demote_plugin_rules_exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    pub proxy_plugin_mcp_servers: bool,
+    #[serde(default)]
+    pub proxy_plugin_mcp_exclude: Vec<String>,
     #[serde(default)]
     pub protected_plugins: Vec<String>,
     #[serde(default)]
@@ -282,6 +290,10 @@ impl Default for AdapterProtectionConfig {
             vault_links: true,
             vault_plugin_skills: true,
             vault_plugin_skills_exclude: Vec::new(),
+            demote_plugin_rules: true,
+            demote_plugin_rules_exclude: Vec::new(),
+            proxy_plugin_mcp_servers: true,
+            proxy_plugin_mcp_exclude: Vec::new(),
             protected_plugins: Vec::new(),
             protected_servers: Vec::new(),
         }

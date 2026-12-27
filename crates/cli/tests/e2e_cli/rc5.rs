@@ -35,6 +35,7 @@ pub fn run_all() {
     e2e_rc7_global_index_visible_from_different_workspace();
     e2e_rc8_subplugin_skill_vault_audit_and_restore();
     e2e_rc8_index_circuit_breaker_opens_and_force_resets();
+    e2e_rc10_rule_demotion_subplugin_mcp_proxy_audit_and_restore();
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,4 +1714,133 @@ fn e2e_rc8_index_circuit_breaker_opens_and_force_resets() {
     let s4: Value = serde_json::from_slice(&out4.stdout).unwrap();
     assert_eq!(s4["skipped_circuit_open"], json!(0));
     assert_eq!(s4["failed_servers"], json!(["missing-bin"]));
+}
+
+fn e2e_rc10_rule_demotion_subplugin_mcp_proxy_audit_and_restore() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    let global_root = fake_home.join(".gemini").join("config");
+    let plugin_dir = global_root.join("plugins").join("docs-plug");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(plugin_dir.join("rules")).unwrap();
+
+    fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+    fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+    let orig_rule = format!(
+        "---\ntrigger: always_on\ndescription: Docs plugin guidelines\n---\n\n# Docs Rules\n{}",
+        "Always check upstream API docs before coding.\n".repeat(40)
+    );
+    fs::write(
+        plugin_dir.join("rules").join("docs.md"),
+        orig_rule.as_bytes(),
+    )
+    .unwrap();
+
+    let self_bin = std::env::current_exe().expect("test runner exe");
+    let orig_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": {
+            "docs-srv": {
+                "command": self_bin,
+                "args": [],
+                "env": {
+                    (MOCK_ENV_FLAG): "1"
+                }
+            },
+            "unindexed-oauth": {
+                "serverUrl": "https://oauth.invalid.local/mcp"
+            }
+        }
+    }))
+    .unwrap();
+    fs::write(plugin_dir.join("mcp_config.json"), &orig_mcp).unwrap();
+
+    let root_str = global_root.to_string_lossy().into_owned();
+
+    // 1. Sync + index: demotes `docs.md` to `model_decision` and proxies `docs-srv` (leaving `unindexed-oauth` native!).
+    let sync_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args([
+            "sync",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+            "--index",
+        ])
+        .output()
+        .expect("rc10 sync1");
+    assert!(
+        sync_out.status.success(),
+        "rc10 sync1 failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    // 2. Re-sync is idempotent and picks up newly indexed `docs-srv` to proxy it!
+    let sync_out2 = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args([
+            "sync",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+            "--index",
+        ])
+        .output()
+        .expect("rc10 sync2");
+    assert!(
+        sync_out2.status.success(),
+        "rc10 sync2 failed: {}",
+        String::from_utf8_lossy(&sync_out2.stderr)
+    );
+
+    let demoted = fs::read_to_string(plugin_dir.join("rules").join("docs.md")).unwrap();
+    assert!(demoted.contains("trigger: model_decision"));
+    assert_eq!(demoted.matches("trigger: model_decision").count(), 1);
+    assert!(demoted.contains("Always check upstream API docs before coding."));
+
+    let live_mcp: Value =
+        serde_json::from_slice(&fs::read(plugin_dir.join("mcp_config.json")).unwrap()).unwrap();
+    assert!(live_mcp["mcpServers"].get("docs-srv").is_none());
+    assert!(live_mcp["mcpServers"].get("unindexed-oauth").is_some());
+
+    // 3. Audit shows dramatic rules_tokens drop and 0 after_mcp_tokens for proxied `docs-srv`.
+    let audit_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["audit", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("rc10 audit");
+    assert!(audit_out.status.success());
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert!(
+        audit["after_per_turn"]["rules_tokens"].as_u64().unwrap()
+            < audit["before_per_turn"]["rules_tokens"].as_u64().unwrap(),
+        "expected rules token drop in {audit}"
+    );
+    assert_eq!(audit["after_per_turn"]["mcp_schema_tokens"], json!(0));
+
+    // 4. Doctor confirms SHA-256 snapshot integrity.
+    let doc_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["doctor", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("rc10 doctor");
+    assert!(
+        doc_out.status.success(),
+        "rc10 doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+
+    // 5. Restore restores both rule markdown and plugin mcp_config.json bit-for-bit.
+    let restore_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["restore", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("rc10 restore");
+    assert!(restore_out.status.success());
+    assert_eq!(
+        fs::read(plugin_dir.join("rules").join("docs.md")).unwrap(),
+        orig_rule.as_bytes()
+    );
+    assert_eq!(
+        fs::read(plugin_dir.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
 }

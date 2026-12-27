@@ -6,6 +6,136 @@ use agy_lazy_contracts::{
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Renders a reversible `trigger: model_decision` rule markdown projection while preserving
+/// the full rule body verbatim. Idempotent when the file already declares `model_decision`.
+pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &str) -> Vec<u8> {
+    let raw = String::from_utf8_lossy(original_bytes);
+    let use_crlf = raw.contains("\r\n");
+    let nl = if use_crlf { "\r\n" } else { "\n" };
+    let normalized = raw.replace("\r\n", "\n");
+
+    if let Some(after_open) = normalized.strip_prefix("---\n") {
+        let mut lines: Vec<&str> = Vec::new();
+        let mut found_end = false;
+        let mut rest_offset = 0usize;
+        for line in after_open.split_inclusive('\n') {
+            rest_offset += line.len();
+            let trimmed = line.trim();
+            if trimmed == "---" || trimmed == "..." {
+                found_end = true;
+                break;
+            }
+            lines.push(line.trim_end_matches('\n'));
+        }
+        if found_end {
+            let mut has_trigger = false;
+            let mut has_desc = false;
+            let mut new_fm: Vec<String> = Vec::with_capacity(lines.len() + 2);
+            for line in &lines {
+                if !line.starts_with([' ', '\t']) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        match k.trim() {
+                            "trigger" => {
+                                has_trigger = true;
+                                let val = v.trim().trim_matches('"').trim_matches('\'');
+                                if val == "model_decision" {
+                                    return original_bytes.to_vec();
+                                }
+                                new_fm.push("trigger: model_decision".to_string());
+                                continue;
+                            }
+                            "description" => has_desc = true,
+                            _ => {}
+                        }
+                    }
+                }
+                new_fm.push((*line).to_string());
+            }
+            if !has_trigger {
+                new_fm.insert(0, "trigger: model_decision".to_string());
+            }
+            let body = &after_open[rest_offset..];
+            if !has_desc {
+                let desc = synthesize_rule_description(body, plugin_name);
+                new_fm.push(format!("description: \"{desc}\""));
+            }
+            let mut out = format!(
+                "---{nl}{}{nl}---{nl}{}",
+                new_fm.join(nl),
+                body.replace('\n', nl)
+            );
+            if !normalized.ends_with('\n') && out.ends_with(nl) {
+                out.truncate(out.len() - nl.len());
+            }
+            return out.into_bytes();
+        }
+    }
+
+    let desc = synthesize_rule_description(&normalized, plugin_name);
+    let header =
+        format!("---{nl}trigger: model_decision{nl}description: \"{desc}\"{nl}---{nl}{nl}");
+    let mut out = Vec::with_capacity(header.len() + original_bytes.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(original_bytes);
+    out
+}
+
+fn synthesize_rule_description(body: &str, plugin_name: &str) -> String {
+    let heading = body
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("# ").map(str::trim))
+        .filter(|h| !h.is_empty());
+    let base = match heading {
+        Some(h) => format!("{h} (read when working with {plugin_name})"),
+        None => format!("Guidelines for plugin {plugin_name} (read when relevant)"),
+    };
+    base.chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
+        .take(180)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Removes ONLY the verified-indexable `proxy_server_names` from a plugin's `mcp_config.json`
+/// while preserving all remaining servers (e.g., OAuth/unindexed) and unrelated top-level keys.
+pub(crate) fn render_proxied_plugin_mcp_config(
+    original_bytes: &[u8],
+    proxy_server_names: &[String],
+) -> Result<Vec<u8>, AgyLazyError> {
+    let mut root: Map<String, Value> = match serde_json::from_slice::<Value>(original_bytes) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "plugin mcp_config.json root must be a JSON object",
+            ));
+        }
+        Err(err) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("plugin mcp_config.json is not valid JSON: {err}"),
+            ));
+        }
+    };
+
+    let remove_set: BTreeSet<&str> = proxy_server_names.iter().map(String::as_str).collect();
+    if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
+        servers.retain(|name, _| !remove_set.contains(name.as_str()));
+    }
+
+    let mut out = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to serialize projected plugin mcp_config.json: {err}"),
+        )
+    })?;
+    out.push(b'\n');
+    Ok(out)
+}
+
 /// Renders the slimmed JSON payload for a single projected target file using official
 /// Google Antigravity schemas.
 pub(crate) fn render_projected_file(
