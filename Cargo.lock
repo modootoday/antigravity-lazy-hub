@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agy-lazy-adapter"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "chrono",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-cli"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-adapter",
  "agy-lazy-contracts",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-contracts"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-discovery"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "async-trait",
@@ -68,14 +68,14 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-pinning"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
 ]
 
 [[package]]
 name = "agy-lazy-policy-lua"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "mlua",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-registry"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "serde_json",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-router"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "async-trait",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "agy-lazy-telemetry"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "agy-lazy-contracts",
  "chrono",

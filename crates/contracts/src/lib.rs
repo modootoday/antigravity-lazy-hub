@@ -41,10 +41,11 @@ pub use ports::{
     McpCallOutcome, McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
 };
 pub use snapshot::{
-    ManagedInventory, PluginCapabilitySummary, ProjectionPlan, ProjectionScope,
-    ProtectedPluginRecord, ProtectionReason, SnapshotEntry, SnapshotManifest, SyncDryRunReport,
-    VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry, WhitelistedServerRecord,
-    INVENTORY_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
+    validate_snapshot_id, ManagedInventory, PluginCapabilitySummary, ProjectionPlan,
+    ProjectionScope, ProtectedPluginRecord, ProtectionReason, SnapshotEntry, SnapshotManifest,
+    SnapshotSummary, SyncDryRunReport, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
+    VaultedSkillEntry, WhitelistedServerRecord, INVENTORY_SCHEMA_VERSION,
+    SNAPSHOT_MANIFEST_VERSION,
 };
 pub use telemetry::{
     ApplyTiming, OptimizationAction, OptimizationPlan, OptimizationRecommendation, PinCandidate,

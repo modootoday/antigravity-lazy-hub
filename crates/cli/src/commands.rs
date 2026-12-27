@@ -7,8 +7,8 @@ use agy_lazy_contracts::{
     CatalogItemKind, ErrorCode, IndexSummary, LazyCallInput, LazyCallOutput, LazyFindInput,
     LazyFindKind, LazyFindOutput, LazyInspectInput, LazyInspectOutput, ManagedInventory,
     McpServerConfig, McpTransportKind, McpTransportPort, OptimizationAction, OptimizationPlan,
-    PinTier, ProjectionPlan, ProjectionScope, SnapshotManifest, SyncDryRunReport, TelemetryReport,
-    TelemetrySinkPort, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
+    PinTier, ProjectionPlan, ProjectionScope, SnapshotManifest, SnapshotSummary, SyncDryRunReport,
+    TelemetryReport, TelemetrySinkPort, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, detect_workspace_markers, discover_direct_skill_dirs,
@@ -290,6 +290,27 @@ pub fn run_restore(
     let config_root = app.resolve_config_root(scope, config_root_override)?;
     let adapter = app.adapter(config_root, scope);
     adapter.restore()
+}
+
+pub fn run_list_snapshots(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+) -> Result<Vec<SnapshotSummary>, AgyLazyError> {
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root, scope);
+    adapter.list_snapshots()
+}
+
+pub fn run_restore_snapshot(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+    snapshot_id: &str,
+) -> Result<SnapshotManifest, AgyLazyError> {
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root, scope);
+    adapter.restore_snapshot(snapshot_id)
 }
 
 fn collect_disabled_plugins(

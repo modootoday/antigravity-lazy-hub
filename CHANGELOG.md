@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.6] - 2026-12-27
+
+Sixth prerelease candidate introducing `SNAPSHOT_MANIFEST_VERSION = 2` with UTC backup timestamps (`snapshot_id`, `created_at`, `updated_at`, per-entry `backed_up_at`), immutable `<snapshot_dir>/history/` archives with point-in-time `restore --list` / `restore --snapshot <id>`, idempotent re-sync (preserving original pre-first-sync `.bak` files and unioning vaulted skills/links), and release-bundled in-place live plugin updates for zero-restart HMR ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]], [[change:agy-lazy/20261227043001]]).
+
+### Added
+- **Timestamped Immutable Backup History & Point-in-Time Restore (`schemas/snapshot.schema.json`, `crates/contracts`, `crates/agy-adapter`, `crates/cli`):** bumped `SNAPSHOT_MANIFEST_VERSION` `1 -> 2` with `snapshot_id` (`YYYYMMDDTHHMMSSmmmZ[-NN]`), `created_at`, `updated_at`, and per-entry `backed_up_at` across `entries[]`, `vault_entries[]`, and `vault_links[]` (optional on `inventory.json` `vaulted_links[]`). Writes immutable timestamped backups (`<snapshot_id>__<idx>_<sanitized>.bak`) and `<snapshot_dir>/history/<checkpoint_id>.snapshot.json` archives before updating active `snapshot.json`. Added `agy-lazy restore --list` and `agy-lazy restore --snapshot <snapshot_id>`.
+- **In-Place Live Plugin Update (`.github/workflows/release.yml`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`):** release archives now bundle the 6 plugin runtime files under `plugin/` covered by `SHA256SUMS`. `install.ps1` (opt-out `-NoPluginUpdate`) and `install.sh` (opt-out `AGY_LAZY_NO_PLUGIN_UPDATE=1`) update an already-installed `plugins/agy-lazy` in-place without renaming the directory (avoiding Windows Antigravity directory-watcher `Access is denied` errors), writing `.antigravity-plugin/plugin.json` last so Layer 2/3 HMR hot-reloads cleanly.
+- **Regression Coverage:** added `double_sync_preserves_original_backups_timestamps_vault_entries_and_links`, `double_sync_fails_closed_if_existing_backup_or_vault_is_tampered`, `sync_after_restore_captures_fresh_timestamped_baseline_and_preserves_history`, `e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore` (`17/17` E2E suites), and `install.ps1` in-place plugin update order/skip tests (`30/30` Node.js tests).
+
+### Fixed
+- **Double-Sync Snapshot Clobber (`crates/agy-adapter/src/adapter.rs`, `crates/agy-adapter/src/projection.rs`):** when both `inventory.json` and `snapshot.json` exist, `sync()` now verifies baseline backups and previously vaulted files fail-closed, preserves original pre-first-sync backups and `backed_up_at` timestamps verbatim, reconciles `config.json` baseline for previously disabled plugins while keeping unrelated live edits, preserves pre-existing `disabled: true` `mcp_config.json` entries, and unions `vault_entries`, `vault_links`, `inventory.vaulted_skills`, and `inventory.vaulted_links`.
+
+### Changed
+- **Zero-Legacy `SNAPSHOT_MANIFEST_VERSION` `1 -> 2` Cutover:** v1 snapshot manifests are rejected by both Draft 2020-12 `schemas/snapshot.schema.json` and Rust `SnapshotManifest::validate()` with no compatibility shims.
+- **Version SSOT:** bumped `Cargo.toml`, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `README.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.6`.
+
 ## [0.1.0-rc.5] - 2026-12-27
 
 Fifth prerelease candidate completing the Phase 1–3 optimization suite across 13 merged PRs (`#27`–`#39`, ending at `73e490f`): component-level protection (`official_marketplace_policy`, `AuthProvider`), safe NTFS junction/symlink vaulting with Windows reparse-tag preservation, pre-indexed BM25F + TDWA + RRF hybrid retrieval, byte-canonical meta-tools with `OutputGuard` and MCP 2025/2026 `listChanged` hints, pure-Rust OAuth 2.1 broker, workspace-marker domain profiles, sandboxed `LuaPipelineExecutor`, and exponential-decay LFU `TelemetryOptimizer` ([[plan:agy-lazy/20261227015812]], [[adr:agy-lazy/20261227015807]], [[adr:agy-lazy/20261227015809]], [[adr:agy-lazy/20261227015810]], [[sot:agy-lazy/versioning-and-release]], [[change:agy-lazy/20261227032358]], [[evidence:agy-lazy/20261227032357]]).

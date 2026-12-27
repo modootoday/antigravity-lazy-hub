@@ -112,6 +112,12 @@ enum Command {
         /// Target Antigravity config directory (defaults to `<workspace>/.agents` or `~/.gemini/config`).
         #[arg(long)]
         config_root: Option<PathBuf>,
+        /// List immutable timestamped snapshots recorded in `<snapshot_dir>/history/`.
+        #[arg(long, conflicts_with = "snapshot")]
+        list: bool,
+        /// Restore a specific archived snapshot ID (`YYYYMMDDTHHMMSSmmmZ[-NN]`).
+        #[arg(long, conflicts_with = "list")]
+        snapshot: Option<String>,
     },
 
     /// Search skills and MCP tools via `lazy_find`.
@@ -356,10 +362,24 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             let manifest = commands::run_sync(&app, scope.into(), config_root)?;
             commands::write_json_stdout(&manifest)
         }
-        Command::Restore { scope, config_root } => {
+        Command::Restore {
+            scope,
+            config_root,
+            list,
+            snapshot,
+        } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let manifest = commands::run_restore(&app, scope.into(), config_root)?;
-            commands::write_json_stdout(&manifest)
+            if list {
+                let summaries = commands::run_list_snapshots(&app, scope.into(), config_root)?;
+                commands::write_json_stdout(&summaries)
+            } else if let Some(snapshot_id) = snapshot {
+                let manifest =
+                    commands::run_restore_snapshot(&app, scope.into(), config_root, &snapshot_id)?;
+                commands::write_json_stdout(&manifest)
+            } else {
+                let manifest = commands::run_restore(&app, scope.into(), config_root)?;
+                commands::write_json_stdout(&manifest)
+            }
         }
         Command::Find {
             query,

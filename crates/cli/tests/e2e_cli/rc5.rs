@@ -31,6 +31,7 @@ pub fn run_all() {
     test_optimize_dry_run_and_apply_session_boundary();
     test_meta_tool_budget_canonical_and_list_changed_capability();
     test_auth_status_secret_free_and_logout();
+    e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore();
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,5 +1316,144 @@ fn test_auth_status_secret_free_and_logout() {
     assert_eq!(
         serde_json::from_slice::<Value>(&logout_again.stdout).unwrap()["removed"],
         json!(false)
+    );
+}
+
+fn e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    let fake_home = tmp.path().join("home");
+    let global_root = fake_home.join(".gemini").join("config");
+    let skills_dir = global_root.join("skills");
+    let config_dir = workspace.join(".agy-lazy");
+    fs::create_dir_all(skills_dir.join("alpha")).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let orig_mcp = b"{\"mcpServers\":{\"orig-srv\":{\"command\":\"node\",\"args\":[\"a.js\"]}}}\n";
+    let orig_cfg = b"{\"plugins\":{\"demo-a\":{\"enabled\":true}}}\n";
+    let orig_alpha = b"---\nname: alpha\ndescription: First vaulted skill.\n---\n# Alpha\n";
+    fs::write(global_root.join("mcp_config.json"), orig_mcp).unwrap();
+    fs::write(global_root.join("config.json"), orig_cfg).unwrap();
+    fs::write(skills_dir.join("alpha").join("SKILL.md"), orig_alpha).unwrap();
+
+    let cfg_path = config_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+schema_version = 1
+
+[adapter]
+mode = "projection"
+snapshot_dir = ".agy-lazy/snapshots"
+verify_checksums_on_restore = true
+
+[adapter.protection]
+vault_direct_skills = true
+vault_links = true
+"#,
+    )
+    .unwrap();
+
+    let root_str = global_root.to_string_lossy().into_owned();
+
+    // Sync #1 vaults alpha.
+    let sync1 = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args(["sync", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run sync #1");
+    assert!(
+        sync1.status.success(),
+        "sync #1 failed: {}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let m1: Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    assert_eq!(m1["version"], json!(2));
+    let snap_id_1 = m1["snapshot_id"].as_str().unwrap().to_string();
+
+    std::thread::sleep(std::time::Duration::from_millis(15));
+
+    // Add beta between syncs.
+    fs::create_dir_all(skills_dir.join("beta")).unwrap();
+    let orig_beta = b"---\nname: beta\ndescription: Second vaulted skill.\n---\n# Beta\n";
+    fs::write(skills_dir.join("beta").join("SKILL.md"), orig_beta).unwrap();
+
+    // Sync #2 preserves baseline & merges beta into snapshot + inventory.
+    let sync2 = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args(["sync", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run sync #2");
+    assert!(
+        sync2.status.success(),
+        "sync #2 failed: {}",
+        String::from_utf8_lossy(&sync2.stderr)
+    );
+    let m2: Value = serde_json::from_slice(&sync2.stdout).unwrap();
+    assert_eq!(m2["snapshot_id"], json!(snap_id_1));
+    assert_eq!(m2["created_at"], m1["created_at"]);
+    assert_eq!(m2["vault_entries"].as_array().unwrap().len(), 2);
+
+    // Validate snapshot.json against Draft 2020-12 schema v2.
+    let snap_schema = load_schema("snapshot.schema.json");
+    let snap_validator =
+        jsonschema::draft202012::new(&snap_schema).expect("compile snapshot schema");
+    assert!(
+        snap_validator.is_valid(&m2),
+        "snapshot.json v2 failed Draft 2020-12 validation: {m2}"
+    );
+
+    // `restore --list` exposes 2 immutable timestamped checkpoints.
+    let list_out = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args([
+            "restore",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+            "--list",
+        ])
+        .output()
+        .expect("run restore --list");
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 2);
+
+    // Both vaulted skills remain searchable.
+    let find_alpha = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args(["find", "alpha", "--kind", "skill"])
+        .output()
+        .expect("find alpha");
+    assert!(find_alpha.status.success());
+    assert!(String::from_utf8_lossy(&find_alpha.stdout).contains("skill:alpha"));
+
+    let find_beta = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args(["find", "beta", "--kind", "skill"])
+        .output()
+        .expect("find beta");
+    assert!(find_beta.status.success());
+    assert!(String::from_utf8_lossy(&find_beta.stdout).contains("skill:beta"));
+
+    // Restore restores pre-first-sync originals and both vaulted skills bit-for-bit.
+    let restore_out = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
+        .args(["restore", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run restore");
+    assert!(
+        restore_out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    assert_eq!(
+        fs::read(global_root.join("mcp_config.json")).unwrap(),
+        orig_mcp
+    );
+    assert_eq!(fs::read(global_root.join("config.json")).unwrap(), orig_cfg);
+    assert!(!global_root.join("skills.json").exists());
+    assert_eq!(
+        fs::read(skills_dir.join("alpha").join("SKILL.md")).unwrap(),
+        orig_alpha
+    );
+    assert_eq!(
+        fs::read(skills_dir.join("beta").join("SKILL.md")).unwrap(),
+        orig_beta
     );
 }

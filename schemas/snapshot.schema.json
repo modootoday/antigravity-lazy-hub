@@ -4,14 +4,22 @@
   "title": "agy-lazy Snapshot Manifest Schema",
   "description": "Canonical Draft 2020-12 contract for snapshot.json created by agy-lazy sync and verified by agy-lazy restore.",
   "type": "object",
-  "required": ["version", "created_at", "entries"],
+  "required": ["version", "snapshot_id", "created_at", "updated_at", "entries"],
   "additionalProperties": false,
   "properties": {
     "version": {
       "type": "integer",
-      "const": 1
+      "const": 2
+    },
+    "snapshot_id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}[0-9]{3}Z(-[0-9]{2,4})?$"
     },
     "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
       "type": "string",
       "format": "date-time"
     },
@@ -19,7 +27,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["relative_path", "original_exists", "sha256", "backup_file"],
+        "required": ["relative_path", "original_exists", "sha256", "backup_file", "backed_up_at"],
         "additionalProperties": false,
         "properties": {
           "relative_path": {
@@ -36,6 +44,10 @@
           "backup_file": {
             "type": ["string", "null"],
             "minLength": 1
+          },
+          "backed_up_at": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "allOf": [
@@ -70,7 +82,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["relative_path", "vault_rel_path", "sha256", "size_bytes"],
+        "required": ["relative_path", "vault_rel_path", "sha256", "size_bytes", "backed_up_at"],
         "additionalProperties": false,
         "properties": {
           "relative_path": {
@@ -88,6 +100,10 @@
           "size_bytes": {
             "type": "integer",
             "minimum": 0
+          },
+          "backed_up_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -97,7 +113,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["link_type", "relative_path", "target_path"],
+        "required": ["link_type", "relative_path", "target_path", "backed_up_at"],
         "additionalProperties": false,
         "properties": {
           "link_type": {
@@ -111,6 +127,10 @@
           "target_path": {
             "type": "string",
             "minLength": 1
+          },
+          "backed_up_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

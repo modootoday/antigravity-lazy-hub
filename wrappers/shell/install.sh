@@ -2,10 +2,12 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.0-rc.5"
+DEFAULT_VERSION="0.1.0-rc.6"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
+PLUGIN_DIR="${AGY_LAZY_PLUGIN_DIR:-${HOME}/.gemini/config/plugins/agy-lazy}"
+NO_PLUGIN_UPDATE="${AGY_LAZY_NO_PLUGIN_UPDATE:-0}"
 LIBC="${AGY_LAZY_LIBC:-musl}"
 
 fail() {
@@ -134,6 +136,30 @@ mv -f "$staged_path" "${INSTALL_DIR}/agy-lazy"
 staged_path=""
 
 printf 'Installed agy-lazy %s to %s/agy-lazy\n' "$VERSION" "$INSTALL_DIR"
+
+# In-place live plugin update (never renames $PLUGIN_DIR; writes plugin.json LAST for HMR).
+if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plugin.json" ] && [ -d "${tmp_dir}/${dir_name}/plugin" ]; then
+  plugin_src="${tmp_dir}/${dir_name}/plugin"
+  for rel_file in \
+    "assets/logo.svg" \
+    "rules/AGENTS.md" \
+    "mcp_config.json" \
+    "scripts/agy-lazy-mcp.mjs" \
+    "scripts/agy-lazy-hmr.mjs" \
+    ".antigravity-plugin/plugin.json"; do
+    src_file="${plugin_src}/${rel_file}"
+    if [ -f "$src_file" ]; then
+      dst_file="${PLUGIN_DIR}/${rel_file}"
+      dst_parent="$(dirname "$dst_file")"
+      mkdir -p "$dst_parent"
+      tmp_plugin="${dst_parent}/.agy-lazy-upd.$$"
+      cp "$src_file" "$tmp_plugin"
+      chmod 0644 "$tmp_plugin"
+      mv -f "$tmp_plugin" "$dst_file"
+    fi
+  done
+  printf 'Updated Antigravity plugin in-place at %s (%s); running HMR will hot-reload automatically.\n' "$PLUGIN_DIR" "$VERSION"
+fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) printf 'Note: add %s to your PATH to invoke agy-lazy directly.\n' "$INSTALL_DIR" >&2 ;;

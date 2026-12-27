@@ -174,6 +174,13 @@ jobs:
           case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
           cp "target/${{ matrix.target }}/release/agy-lazy${ext}" "dist/${name}/"
           cp README.md CHANGELOG.md "dist/${name}/"
+          mkdir -p "dist/${name}/plugin/.antigravity-plugin" "dist/${name}/plugin/rules" "dist/${name}/plugin/scripts" "dist/${name}/plugin/assets"
+          cp .antigravity-plugin/plugin.json "dist/${name}/plugin/.antigravity-plugin/plugin.json"
+          cp mcp_config.json "dist/${name}/plugin/mcp_config.json"
+          cp rules/AGENTS.md "dist/${name}/plugin/rules/AGENTS.md"
+          cp scripts/agy-lazy-mcp.mjs "dist/${name}/plugin/scripts/agy-lazy-mcp.mjs"
+          cp scripts/agy-lazy-hmr.mjs "dist/${name}/plugin/scripts/agy-lazy-hmr.mjs"
+          cp assets/logo.svg "dist/${name}/plugin/assets/logo.svg"
           cd dist
           case "${{ matrix.target }}" in
             *windows*)

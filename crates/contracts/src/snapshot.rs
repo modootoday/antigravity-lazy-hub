@@ -5,8 +5,37 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const SNAPSHOT_MANIFEST_VERSION: u32 = 1;
+pub const SNAPSHOT_MANIFEST_VERSION: u32 = 2;
 pub const INVENTORY_SCHEMA_VERSION: u32 = 1;
+
+/// Validates a UTC timestamp snapshot identifier (`YYYYMMDDTHHMMSSmmmZ` with optional `-NN`..`-NNNN` suffix).
+pub fn validate_snapshot_id(id: &str) -> Result<(), AgyLazyError> {
+    let bytes = id.as_bytes();
+    let base_ok = bytes.len() >= 18
+        && bytes[..8].iter().all(|b| b.is_ascii_digit())
+        && bytes[8] == b'T'
+        && bytes[9..18].iter().all(|b| b.is_ascii_digit())
+        && bytes[18] == b'Z';
+    if bytes.len() < 19 || !base_ok {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("invalid snapshot_id '{id}': expected YYYYMMDDTHHMMSSmmmZ[-NN]"),
+        ));
+    }
+    let tail = &bytes[19..];
+    if !tail.is_empty() {
+        let suffix_ok = tail[0] == b'-'
+            && (2..=4).contains(&(tail.len() - 1))
+            && tail[1..].iter().all(|b| b.is_ascii_digit());
+        if !suffix_ok {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("invalid snapshot_id suffix in '{id}': expected -NN..-NNNN"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Target projection scope for `sync`, `restore`, and `ManagedInventory`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,6 +160,8 @@ pub struct VaultLinkEntry {
     pub link_type: VaultLinkKind,
     pub relative_path: String,
     pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_up_at: Option<DateTime<Utc>>,
 }
 
 impl VaultLinkEntry {
@@ -162,6 +193,7 @@ pub struct VaultSnapshotEntry {
     pub vault_rel_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    pub backed_up_at: DateTime<Utc>,
 }
 
 /// Zero-mutation preview report returned by `AdapterProjectionPort::dry_run_sync`.
@@ -346,6 +378,20 @@ pub struct SnapshotEntry {
     pub original_exists: bool,
     pub sha256: Option<String>,
     pub backup_file: Option<String>,
+    pub backed_up_at: DateTime<Utc>,
+}
+
+/// Summary metadata returned by `AdapterProjectionPort::list_snapshots` (`restore --list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSummary {
+    pub snapshot_id: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub entry_count: usize,
+    pub vault_entry_count: usize,
+    pub vault_link_count: usize,
+    pub history_file: String,
 }
 
 /// Manifest written by `agy-lazy sync` and verified by `agy-lazy restore`.
@@ -353,7 +399,9 @@ pub struct SnapshotEntry {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotManifest {
     pub version: u32,
+    pub snapshot_id: String,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub entries: Vec<SnapshotEntry>,
     #[serde(default)]
     pub vault_entries: Vec<VaultSnapshotEntry>,
@@ -362,7 +410,7 @@ pub struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
-    /// Enforce structural, nullability, SHA-256 format, and path-traversal invariants.
+    /// Enforce structural, nullability, timestamp, SHA-256 format, and path-traversal invariants.
     pub fn validate(&self) -> Result<(), AgyLazyError> {
         if self.version != SNAPSHOT_MANIFEST_VERSION {
             return Err(AgyLazyError::new(
@@ -370,6 +418,18 @@ impl SnapshotManifest {
                 format!(
                     "unsupported snapshot version {}; expected {}",
                     self.version, SNAPSHOT_MANIFEST_VERSION
+                ),
+            ));
+        }
+
+        validate_snapshot_id(&self.snapshot_id)?;
+
+        if self.updated_at < self.created_at {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "snapshot updated_at ({}) precedes created_at ({})",
+                    self.updated_at, self.created_at
                 ),
             ));
         }
@@ -446,6 +506,15 @@ impl SnapshotManifest {
         let mut seen_vault_links = HashSet::new();
         for link in &self.vault_links {
             link.validate()?;
+            if link.backed_up_at.is_none() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "snapshot vault_links entry '{}' is missing backed_up_at timestamp",
+                        link.relative_path
+                    ),
+                ));
+            }
             if !seen_vault_links.insert(link.relative_path.clone()) {
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
