@@ -2025,6 +2025,13 @@ mod tests {
             "missing-link".to_string(),
         ];
 
+        let expected_kind = if cfg!(windows) {
+            agy_lazy_contracts::VaultLinkKind::Junction
+        } else {
+            agy_lazy_contracts::VaultLinkKind::Symlink
+        };
+        let expected_kind_json = if cfg!(windows) { "junction" } else { "symlink" };
+
         // 1. dry_run_sync previews links with zero mutation.
         let dry = adapter.dry_run_sync(&plan).expect("dry_run_sync ok");
         assert_eq!(dry.would_vault_links.len(), 2);
@@ -2032,7 +2039,9 @@ mod tests {
             dry.would_vault_links[0].relative_path,
             "skills/dangling-skill"
         );
+        assert_eq!(dry.would_vault_links[0].link_type, expected_kind);
         assert_eq!(dry.would_vault_links[1].relative_path, "skills/live-skill");
+        assert_eq!(dry.would_vault_links[1].link_type, expected_kind);
         assert!(!snapshot_dir.exists());
         assert!(fs::symlink_metadata(&live_link).is_ok());
         assert!(fs::symlink_metadata(&dangling_link).is_ok());
@@ -2040,6 +2049,11 @@ mod tests {
         // 2. sync commits manifest + inventory before unlinking; target contents untouched!
         let manifest = adapter.sync(&plan).expect("sync with links ok");
         assert_eq!(manifest.vault_links.len(), 2);
+        for entry in &manifest.vault_links {
+            assert_eq!(entry.link_type, expected_kind);
+            let encoded = serde_json::to_value(entry).unwrap();
+            assert_eq!(encoded["link_type"], expected_kind_json);
+        }
         assert!(fs::symlink_metadata(&live_link).is_err());
         assert!(fs::symlink_metadata(&dangling_link).is_err());
         assert_eq!(
@@ -2058,6 +2072,29 @@ mod tests {
         let dangling_meta = fs::symlink_metadata(&dangling_link).unwrap();
         assert!(is_reparse_or_symlink(&live_meta));
         assert!(is_reparse_or_symlink(&dangling_meta));
+        assert_eq!(
+            crate::vault::detect_link_kind(&live_link, &live_meta),
+            expected_kind
+        );
+        assert_eq!(
+            crate::vault::detect_link_kind(&dangling_link, &dangling_meta),
+            expected_kind
+        );
+        #[cfg(windows)]
+        for restored in [&live_link, &dangling_link] {
+            let output = std::process::Command::new("fsutil")
+                .args(["reparsepoint", "query"])
+                .arg(restored)
+                .output()
+                .expect("spawn fsutil reparsepoint query");
+            assert!(output.status.success(), "fsutil failed for {restored:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                crate::vault::parse_windows_reparse_tag(&stdout),
+                Some(0xA000_0003),
+                "expected NTFS Junction (0xa0000003), got:\n{stdout}"
+            );
+        }
         assert_eq!(
             fs::read(live_link.join("secret.txt")).unwrap(),
             b"DO NOT DELETE"

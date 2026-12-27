@@ -17,6 +17,10 @@ use std::process::Command;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(windows)]
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 /// Validated, pre-read plan for vaulting a single direct `skills/<dir_name>/` directory.
 pub(crate) struct PreparedVaultSkill {
@@ -69,18 +73,53 @@ fn is_windows_dir_link(meta: &fs::Metadata) -> bool {
     (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
 }
 
-fn detect_link_kind(meta: &fs::Metadata) -> VaultLinkKind {
+/// Parses the hexadecimal reparse tag value from `fsutil reparsepoint query` stdout.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_reparse_tag(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((label, value)) = trimmed.split_once(':') {
+            if label.trim().eq_ignore_ascii_case("Reparse Tag Value") {
+                let hex = value.split_whitespace().next().unwrap_or("");
+                let digits = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?;
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                return u32::from_str_radix(digits, 16).ok();
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_link_kind(path: &Path, meta: &fs::Metadata) -> VaultLinkKind {
     #[cfg(windows)]
     {
-        if !meta.file_type().is_symlink() && is_reparse_or_symlink(meta) {
-            VaultLinkKind::Junction
-        } else {
-            VaultLinkKind::Symlink
+        let query_tag = Command::new("fsutil")
+            .args(["reparsepoint", "query"])
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                parse_windows_reparse_tag(&stdout)
+            });
+        match query_tag {
+            Some(IO_REPARSE_TAG_MOUNT_POINT) => VaultLinkKind::Junction,
+            Some(IO_REPARSE_TAG_SYMLINK) => VaultLinkKind::Symlink,
+            _ => {
+                if is_windows_dir_link(meta) {
+                    VaultLinkKind::Junction
+                } else {
+                    VaultLinkKind::Symlink
+                }
+            }
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = meta;
+        let _ = (path, meta);
         VaultLinkKind::Symlink
     }
 }
@@ -748,7 +787,7 @@ pub(crate) fn prepare_vault_link_plans(
 
         let target_path = read_normalized_link_target(&link_path)?;
         reject_normalized_device_prefix(&target_path, "vault_links.target_path")?;
-        let link_type = detect_link_kind(&meta);
+        let link_type = detect_link_kind(&link_path, &meta);
         let entry = VaultLinkEntry {
             link_type,
             relative_path: rel_path,
@@ -1139,4 +1178,49 @@ pub(crate) fn detect_duplicate_direct_skill_warnings(
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_windows_reparse_tag;
+
+    #[test]
+    fn parse_windows_reparse_tag_handles_case_whitespace_and_invalid_inputs() {
+        let junction_lower = "\
+Reparse Tag Value : 0xa0000003
+Tag value: Microsoft
+Tag value: Name Surrogate
+Tag value: Mount Point
+";
+        assert_eq!(parse_windows_reparse_tag(junction_lower), Some(0xA000_0003));
+
+        let junction_upper = "  reparse tag value:   0XA0000003  \r\n";
+        assert_eq!(parse_windows_reparse_tag(junction_upper), Some(0xA000_0003));
+
+        let symlink_upper = "Reparse Tag Value : 0xA000000C\nTag value: Symbolic Link\n";
+        assert_eq!(parse_windows_reparse_tag(symlink_upper), Some(0xA000_000C));
+
+        let symlink_lower = "Reparse Tag Value: 0xa000000c\n";
+        assert_eq!(parse_windows_reparse_tag(symlink_lower), Some(0xA000_000C));
+
+        assert_eq!(parse_windows_reparse_tag(""), None);
+        assert_eq!(parse_windows_reparse_tag("Not a reparse point"), None);
+        assert_eq!(parse_windows_reparse_tag("Reparse Tag Value : 0x"), None);
+        assert_eq!(
+            parse_windows_reparse_tag("Reparse Tag Value : a0000003"),
+            None
+        );
+        assert_eq!(
+            parse_windows_reparse_tag("Reparse Tag Value : 0xZZZZ"),
+            None
+        );
+        assert_eq!(
+            parse_windows_reparse_tag("Other Label : 0xa0000003\n"),
+            None
+        );
+        assert_eq!(
+            parse_windows_reparse_tag("Reparse Tag Value : 0x100000000\n"),
+            None
+        );
+    }
 }
