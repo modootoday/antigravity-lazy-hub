@@ -139,14 +139,18 @@ fn encode_mcp_server(server: &McpServerConfig) -> Value {
 
 /// Renders official `skills.json`:
 /// `{ "entries": [{ "path": "<parent-dir>", "include_only": ["<skill-folder>", ...] }] }`
-fn render_skills_config(pinned: &[&CatalogItem], inventory: &ManagedInventory) -> Value {
+///
+/// Deduplicates by skill name, preferring plugin-scoped `plugins/<p>/skills` over bare `skills`.
+pub(crate) fn render_skills_config(pinned: &[&CatalogItem], inventory: &ManagedInventory) -> Value {
     let inventory_sources: HashMap<&str, &str> = inventory
         .skills
         .iter()
         .map(|s| (s.id.as_str(), s.source.as_str()))
         .collect();
 
-    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Key: lowercased skill name -> (priority, parent_dir, folder_name)
+    // Priority: 2 = plugin-scoped (`plugins/<p>/skills`), 1 = other explicit path, 0 = bare `skills`.
+    let mut chosen: BTreeMap<String, (u8, String, String)> = BTreeMap::new();
     for item in pinned.iter().filter(|i| i.kind == CatalogItemKind::Skill) {
         let source = if item.source.is_empty() || item.source == "extra" {
             inventory_sources
@@ -158,6 +162,23 @@ fn render_skills_config(pinned: &[&CatalogItem], inventory: &ManagedInventory) -
             item.source.as_str()
         };
         let (parent_dir, folder_name) = derive_skill_location(source, &item.name);
+        let priority = skill_location_priority(source, &parent_dir);
+        let key = item.name.trim().to_ascii_lowercase();
+
+        let should_replace = match chosen.get(&key) {
+            None => true,
+            Some((existing_prio, existing_parent, _)) => {
+                priority > *existing_prio
+                    || (priority == *existing_prio && parent_dir < *existing_parent)
+            }
+        };
+        if should_replace {
+            chosen.insert(key, (priority, parent_dir, folder_name));
+        }
+    }
+
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, parent_dir, folder_name) in chosen.into_values() {
         grouped.entry(parent_dir).or_default().insert(folder_name);
     }
 
@@ -173,6 +194,19 @@ fn render_skills_config(pinned: &[&CatalogItem], inventory: &ManagedInventory) -
         .collect();
 
     json!({ "entries": entries })
+}
+
+fn skill_location_priority(source: &str, parent_dir: &str) -> u8 {
+    let norm_parent = parent_dir.replace('\\', "/");
+    if extract_source_plugin(source.trim()).is_some()
+        || (norm_parent.starts_with("plugins/") && norm_parent.ends_with("/skills"))
+    {
+        2
+    } else if norm_parent == "skills" {
+        0
+    } else {
+        1
+    }
 }
 
 fn derive_skill_location(source: &str, skill_name: &str) -> (String, String) {

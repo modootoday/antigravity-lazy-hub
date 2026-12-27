@@ -5,8 +5,10 @@ use crate::integrity::{
 use crate::projection::{render_projected_file, validate_disable_plugins};
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
-    apply_vault_restore, prepare_vault_plans, preview_vault_skill_dirs, remove_vaulted_originals,
-    verify_vault_for_restore, write_and_verify_vault,
+    apply_vault_links_restore, apply_vault_restore, detect_duplicate_direct_skill_warnings,
+    prepare_vault_link_plans, prepare_vault_plans, preview_vault_link_dirs,
+    preview_vault_skill_dirs, remove_vaulted_originals, unlink_vaulted_links,
+    verify_vault_for_restore, verify_vault_links_for_restore, write_and_verify_vault,
 };
 use agy_lazy_contracts::{
     AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory,
@@ -170,7 +172,22 @@ impl AdapterProjectionPort for AntigravityAdapter {
             } else {
                 (Vec::new(), Vec::new())
             };
-        for warning in vault_warnings {
+        let (vault_link_plans, vault_link_warnings) =
+            if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
+                prepare_vault_link_plans(&self.config_root, &plan.vault_link_dirs)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let dup_skill_warnings = detect_duplicate_direct_skill_warnings(
+            &self.config_root,
+            plan,
+            &protection.disable_plugins,
+        );
+        for warning in vault_warnings
+            .into_iter()
+            .chain(vault_link_warnings)
+            .chain(dup_skill_warnings)
+        {
             eprintln!("agy-lazy: warning: {warning}");
         }
 
@@ -252,10 +269,12 @@ impl AdapterProjectionPort for AntigravityAdapter {
             vault_entries.extend(vp.snapshot_entries.clone());
             vaulted_skills.push(vp.skill_entry.clone());
         }
+        let vault_links: Vec<_> = vault_link_plans.iter().map(|p| p.entry.clone()).collect();
 
         let mut persisted_inventory = plan.inventory.clone();
         persisted_inventory.disabled_plugins = protection.disable_plugins.clone();
         persisted_inventory.vaulted_skills = vaulted_skills;
+        persisted_inventory.vaulted_links = vault_links.clone();
         validate_inventory_strict(&persisted_inventory)?;
 
         let manifest = SnapshotManifest {
@@ -263,7 +282,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             created_at: Utc::now(),
             entries,
             vault_entries,
-            vault_links: Vec::new(),
+            vault_links,
         };
         validate_manifest_strict(&manifest)?;
 
@@ -289,8 +308,10 @@ impl AdapterProjectionPort for AntigravityAdapter {
         atomic_write_bytes(&manifest_path, &manifest_bytes)?;
         atomic_write_bytes(&inventory_path, &inventory_bytes)?;
 
-        // Remove originals only AFTER vault copies and manifests are committed.
+        // Remove originals and unlink reparse-point links ONLY AFTER vault copies and manifests
+        // are committed.
         remove_vaulted_originals(&vault_plans)?;
+        unlink_vaulted_links(&vault_link_plans)?;
 
         for (target_path, projected_bytes) in projections {
             atomic_write_bytes(&target_path, &projected_bytes)?;
@@ -319,6 +340,21 @@ impl AdapterProjectionPort for AntigravityAdapter {
             } else {
                 Vec::new()
             };
+
+        let would_vault_links = if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
+            let (valid_links, link_warnings) =
+                preview_vault_link_dirs(&self.config_root, &plan.vault_link_dirs)?;
+            warnings.extend(link_warnings);
+            valid_links
+        } else {
+            Vec::new()
+        };
+
+        warnings.extend(detect_duplicate_direct_skill_warnings(
+            &self.config_root,
+            plan,
+            &protection.disable_plugins,
+        ));
 
         if self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME).exists() {
             warnings.push(
@@ -387,7 +423,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             would_proxy_servers,
             whitelisted_servers: protection.whitelisted_servers,
             would_vault_skills,
-            would_vault_links: Vec::new(),
+            would_vault_links,
             estimated_tokens_before: before,
             estimated_tokens_after: after,
             estimated_tokens_saved: saved,
@@ -499,9 +535,11 @@ impl AdapterProjectionPort for AntigravityAdapter {
             &manifest.vault_entries,
             self.verify_checksums_on_restore,
         )?;
+        let link_restore_plan =
+            verify_vault_links_for_restore(&self.config_root, &manifest.vault_links)?;
 
         // Phase 2: apply all verified restores, clean up projected files that did not exist
-        // before sync, and restore vaulted skill directories.
+        // before sync, and restore vaulted skill directories and links.
         for (target_path, maybe_bytes) in restore_plan {
             match maybe_bytes {
                 Some(bytes) => atomic_write_bytes(&target_path, &bytes)?,
@@ -526,6 +564,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             &vault_restore_plan,
             self.verify_checksums_on_restore,
         )?;
+        apply_vault_links_restore(&link_restore_plan)?;
 
         let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
         if let Err(err) = fs::remove_file(&inventory_path) {
@@ -1694,5 +1733,594 @@ mod tests {
         assert!(!config_root.join("mcp_config.json").exists());
         assert!(!config_root.join("config.json").exists());
         assert!(skill_dir.join("SKILL.md").exists());
+    }
+
+    fn create_test_dir_link(link_path: &Path, target_path: &Path) {
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let win_link = link_path.to_string_lossy().replace('/', "\\");
+            let win_target = target_path.to_string_lossy().replace('/', "\\");
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&win_link)
+                .arg(&win_target)
+                .output()
+                .expect("spawn mklink /J");
+            assert!(
+                output.status.success(),
+                "mklink /J failed: {} {}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target_path, link_path).expect("create symlink");
+        }
+    }
+
+    #[test]
+    fn official_marketplace_policy_compares_all_capabilities_only_and_none() {
+        use crate::ProtectionEvaluation;
+        use agy_lazy_contracts::{
+            OfficialMarketplacePolicy, PluginCapabilitySummary, ProtectionReason,
+        };
+
+        let make_srv = |name: &str, plugin: &str| McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "cmd".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: format!("global:plugin:{plugin}"),
+        };
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.servers = vec![
+            make_srv("skill-only-srv", "skill-only-official"),
+            make_srv("hooks-srv", "hooks-official"),
+            make_srv("oauth-srv", "oauth-official"),
+            make_srv("auth-flag-srv", "auth-flag"),
+            make_srv("auth-list-srv", "auth-list"),
+            make_srv("explicit-srv", "explicit-plugin"),
+        ];
+        inv.skills = vec![SkillDescriptor {
+            id: "skill:official:heavy".to_string(),
+            name: "heavy".to_string(),
+            source: "global:plugin:skill-only-official".to_string(),
+            summary: "s".to_string(),
+            description: "d".to_string(),
+            body: "b".to_string(),
+            references: vec![],
+            tags: vec![],
+            estimated_tokens: 500,
+        }];
+        inv.baseline_static_tokens = 5000;
+
+        let caps = vec![
+            PluginCapabilitySummary {
+                plugin_name: "skill-only-official".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                skill_count: 1,
+                mcp_server_count: 1,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "hooks-official".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                has_hooks: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "oauth-official".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                oauth_managed_servers: vec!["oauth-srv".to_string()],
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "auth-flag".to_string(),
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                has_auth_providers: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "auth-list".to_string(),
+                marketplace: Some("third-party".to_string()),
+                auth_providers: vec!["google".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let build = |policy: OfficialMarketplacePolicy| {
+            let mut plan = make_plan(
+                ProjectionScope::Global,
+                vec![],
+                vec![],
+                vec![
+                    "agy-lazy".to_string(),
+                    "skill-only-official".to_string(),
+                    "hooks-official".to_string(),
+                    "oauth-official".to_string(),
+                    "auth-flag".to_string(),
+                    "auth-list".to_string(),
+                    "explicit-plugin".to_string(),
+                ],
+                meta_server(),
+                inv.clone(),
+            );
+            plan.plugin_capabilities = caps.clone();
+            plan.protection = AdapterProtectionConfig {
+                protect_hooks_rules_agents: true,
+                official_marketplace_policy: policy,
+                vault_direct_skills: true,
+                vault_links: true,
+                protected_plugins: vec!["explicit-plugin".to_string()],
+                protected_servers: vec!["explicit-srv".to_string()],
+            };
+            plan
+        };
+
+        let reasons_for =
+            |eval: &ProtectionEvaluation, name: &str| -> Option<Vec<ProtectionReason>> {
+                eval.protected_plugins
+                    .iter()
+                    .find(|r| r.plugin_name == name)
+                    .map(|r| r.reasons.clone())
+            };
+        let srv_reasons_for =
+            |eval: &ProtectionEvaluation, name: &str| -> Option<Vec<ProtectionReason>> {
+                eval.whitelisted_servers
+                    .iter()
+                    .find(|r| r.server_name == name)
+                    .map(|r| r.reasons.clone())
+            };
+
+        // 1. All: OfficialMarketplace protects skill-only-official; AuthProvider protects both auth plugins + servers.
+        let eval_all = evaluate_protection(&build(OfficialMarketplacePolicy::All));
+        assert!(eval_all.disable_plugins.is_empty());
+        assert_eq!(
+            reasons_for(&eval_all, "skill-only-official"),
+            Some(vec![ProtectionReason::OfficialMarketplace])
+        );
+        assert_eq!(
+            reasons_for(&eval_all, "auth-flag"),
+            Some(vec![
+                ProtectionReason::OfficialMarketplace,
+                ProtectionReason::AuthProvider
+            ])
+        );
+        assert_eq!(
+            srv_reasons_for(&eval_all, "auth-flag-srv"),
+            Some(vec![
+                ProtectionReason::OfficialMarketplace,
+                ProtectionReason::AuthProvider
+            ])
+        );
+        assert_eq!(
+            reasons_for(&eval_all, "auth-list"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+        assert_eq!(
+            srv_reasons_for(&eval_all, "auth-list-srv"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+
+        // 2. CapabilitiesOnly: drops skill-only-official, keeps hooks/oauth/auth/self/explicit.
+        let eval_cap = evaluate_protection(&build(OfficialMarketplacePolicy::CapabilitiesOnly));
+        assert_eq!(eval_cap.disable_plugins, vec!["skill-only-official"]);
+        assert_eq!(reasons_for(&eval_cap, "skill-only-official"), None);
+        assert!(!eval_cap.keep_server_names.contains("skill-only-srv"));
+        assert_eq!(
+            reasons_for(&eval_cap, "agy-lazy"),
+            Some(vec![ProtectionReason::SelfPlugin])
+        );
+        assert_eq!(
+            reasons_for(&eval_cap, "hooks-official"),
+            Some(vec![ProtectionReason::HasHooks])
+        );
+        assert_eq!(
+            reasons_for(&eval_cap, "oauth-official"),
+            Some(vec![ProtectionReason::OAuthManagedMcp])
+        );
+        assert_eq!(
+            reasons_for(&eval_cap, "auth-flag"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+        assert_eq!(
+            srv_reasons_for(&eval_cap, "auth-flag-srv"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+        assert_eq!(
+            reasons_for(&eval_cap, "auth-list"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+        assert_eq!(
+            srv_reasons_for(&eval_cap, "auth-list-srv"),
+            Some(vec![ProtectionReason::AuthProvider])
+        );
+        assert_eq!(
+            reasons_for(&eval_cap, "explicit-plugin"),
+            Some(vec![ProtectionReason::ExplicitPluginAllowlist])
+        );
+        assert!(eval_cap.keep_server_names.contains("explicit-srv"));
+
+        // Verify dry_run_sync reflects lower retained tokens under CapabilitiesOnly vs All.
+        let dir = TempDir::new().unwrap();
+        let adapter = make_adapter(
+            &dir.path().join("cfg"),
+            &dir.path().join("snap"),
+            ProjectionScope::Global,
+        );
+        let dry_all = adapter
+            .dry_run_sync(&build(OfficialMarketplacePolicy::All))
+            .unwrap();
+        let dry_cap = adapter
+            .dry_run_sync(&build(OfficialMarketplacePolicy::CapabilitiesOnly))
+            .unwrap();
+        assert!(dry_cap.estimated_tokens_after < dry_all.estimated_tokens_after);
+
+        // 3. None: skips official/oauth/auth auto-protection; keeps SelfPlugin + explicit + hooks.
+        let eval_none = evaluate_protection(&build(OfficialMarketplacePolicy::None));
+        assert_eq!(
+            eval_none.disable_plugins,
+            vec![
+                "auth-flag",
+                "auth-list",
+                "oauth-official",
+                "skill-only-official"
+            ]
+        );
+        assert_eq!(
+            reasons_for(&eval_none, "agy-lazy"),
+            Some(vec![ProtectionReason::SelfPlugin])
+        );
+        assert_eq!(
+            reasons_for(&eval_none, "hooks-official"),
+            Some(vec![ProtectionReason::HasHooks])
+        );
+        assert_eq!(
+            reasons_for(&eval_none, "explicit-plugin"),
+            Some(vec![ProtectionReason::ExplicitPluginAllowlist])
+        );
+        assert!(eval_none.keep_server_names.contains("explicit-srv"));
+        assert!(!eval_none.keep_server_names.contains("oauth-srv"));
+        assert!(!eval_none.keep_server_names.contains("auth-flag-srv"));
+        assert!(!eval_none.keep_server_names.contains("auth-list-srv"));
+    }
+
+    #[test]
+    fn vault_links_round_trip_preserves_live_target_and_restores_dangling_link() {
+        use crate::vault::is_reparse_or_symlink;
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let live_target = dir.path().join("external-live-skill");
+        let dangling_target = dir.path().join("does-not-exist-yet");
+        fs::create_dir_all(&live_target).unwrap();
+        fs::write(live_target.join("SKILL.md"), b"# Keep me intact\n").unwrap();
+        fs::write(live_target.join("secret.txt"), b"DO NOT DELETE").unwrap();
+
+        let live_link = config_root.join("skills").join("live-skill");
+        let dangling_link = config_root.join("skills").join("dangling-skill");
+        create_test_dir_link(&live_link, &live_target);
+        create_test_dir_link(&dangling_link, &dangling_target);
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.vault_link_dirs = vec![
+            "live-skill".to_string(),
+            "dangling-skill".to_string(),
+            "missing-link".to_string(),
+        ];
+
+        // 1. dry_run_sync previews links with zero mutation.
+        let dry = adapter.dry_run_sync(&plan).expect("dry_run_sync ok");
+        assert_eq!(dry.would_vault_links.len(), 2);
+        assert_eq!(
+            dry.would_vault_links[0].relative_path,
+            "skills/dangling-skill"
+        );
+        assert_eq!(dry.would_vault_links[1].relative_path, "skills/live-skill");
+        assert!(!snapshot_dir.exists());
+        assert!(fs::symlink_metadata(&live_link).is_ok());
+        assert!(fs::symlink_metadata(&dangling_link).is_ok());
+
+        // 2. sync commits manifest + inventory before unlinking; target contents untouched!
+        let manifest = adapter.sync(&plan).expect("sync with links ok");
+        assert_eq!(manifest.vault_links.len(), 2);
+        assert!(fs::symlink_metadata(&live_link).is_err());
+        assert!(fs::symlink_metadata(&dangling_link).is_err());
+        assert_eq!(
+            fs::read(live_target.join("secret.txt")).unwrap(),
+            b"DO NOT DELETE"
+        );
+        assert!(live_target.join("SKILL.md").exists());
+
+        let inv = adapter.load_inventory().unwrap().unwrap();
+        assert_eq!(inv.vaulted_links.len(), 2);
+        assert_eq!(inv.vaulted_links, manifest.vault_links);
+
+        // 3. restore recreates both live and dangling links.
+        adapter.restore().expect("restore links ok");
+        let live_meta = fs::symlink_metadata(&live_link).unwrap();
+        let dangling_meta = fs::symlink_metadata(&dangling_link).unwrap();
+        assert!(is_reparse_or_symlink(&live_meta));
+        assert!(is_reparse_or_symlink(&dangling_meta));
+        assert_eq!(
+            fs::read(live_link.join("secret.txt")).unwrap(),
+            b"DO NOT DELETE"
+        );
+        assert!(!dangling_target.exists());
+
+        // 4. idempotent restore skips when identical links already exist.
+        adapter.restore().expect("idempotent restore ok");
+        assert!(is_reparse_or_symlink(
+            &fs::symlink_metadata(&live_link).unwrap()
+        ));
+
+        // 5. conflicting link fails closed.
+        #[cfg(windows)]
+        fs::remove_dir(&dangling_link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&dangling_link).unwrap();
+        let wrong_target = dir.path().join("other-target");
+        create_test_dir_link(&dangling_link, &wrong_target);
+        let err = adapter
+            .restore()
+            .expect_err("conflicting link target must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+    }
+
+    #[test]
+    fn vault_rejects_nested_reparse_or_symlink_without_traversing_or_deleting_target() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let skill_dir = config_root.join("skills").join("outer-skill");
+        let external_target = dir.path().join("external-keep");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), b"---\nname: outer-skill\n---\n").unwrap();
+        fs::write(external_target.join("keep.txt"), b"SAFE").unwrap();
+
+        let nested_link = skill_dir.join("nested-link");
+        create_test_dir_link(&nested_link, &external_target);
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.vault_skill_dirs = vec!["outer-skill".to_string()];
+
+        let err = adapter
+            .sync(&plan)
+            .expect_err("nested junction/symlink inside regular skill dir must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(external_target.join("keep.txt").exists());
+        assert_eq!(fs::read(external_target.join("keep.txt")).unwrap(), b"SAFE");
+        assert!(skill_dir.join("SKILL.md").exists());
+        assert!(!snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME).exists());
+    }
+
+    #[test]
+    fn duplicate_direct_skill_warnings_cover_target_path_name_and_skip_disabled_plugin() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+
+        let active_plugin_skill = config_root.join("plugins/active-p/skills/shared-name");
+        let disabled_plugin_skill = config_root.join("plugins/disabled-p/skills/off-name");
+        fs::create_dir_all(&active_plugin_skill).unwrap();
+        fs::create_dir_all(&disabled_plugin_skill).unwrap();
+        fs::write(
+            active_plugin_skill.join("SKILL.md"),
+            b"---\nname: shared-name\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            disabled_plugin_skill.join("SKILL.md"),
+            b"---\nname: off-name\n---\n",
+        )
+        .unwrap();
+
+        // Direct link pointing to active plugin skill dir (different dir name, target-path match).
+        let target_dup_link = config_root.join("skills/alias-link");
+        create_test_dir_link(&target_dup_link, &active_plugin_skill);
+
+        // Direct regular dir with matching name to active plugin skill.
+        let name_dup_dir = config_root.join("skills/shared-name");
+        fs::create_dir_all(&name_dup_dir).unwrap();
+        fs::write(
+            name_dup_dir.join("SKILL.md"),
+            b"---\nname: shared-name\n---\n",
+        )
+        .unwrap();
+
+        // Direct regular dir matching disabled plugin skill (must NOT warn).
+        let off_dir = config_root.join("skills/off-name");
+        fs::create_dir_all(&off_dir).unwrap();
+        fs::write(off_dir.join("SKILL.md"), b"---\nname: off-name\n---\n").unwrap();
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.skills = vec![
+            sample_skill(
+                "skill:active-p:shared",
+                "shared-name",
+                "global:plugin:active-p",
+            ),
+            sample_skill(
+                "skill:disabled-p:off",
+                "off-name",
+                "global:plugin:disabled-p",
+            ),
+        ];
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["disabled-p".to_string()],
+            meta_server(),
+            inv,
+        );
+        plan.vault_skill_dirs = vec!["shared-name".to_string(), "off-name".to_string()];
+        plan.vault_link_dirs = vec!["alias-link".to_string()];
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let dry = adapter.dry_run_sync(&plan).expect("dry_run_sync ok");
+        assert!(
+            dry.warnings.iter().any(|w| w.contains("alias-link")
+                && w.contains("active-p")
+                && w.contains("target")),
+            "expected target-path duplicate warning, got {:?}",
+            dry.warnings
+        );
+        assert!(
+            dry.warnings
+                .iter()
+                .any(|w| w.contains("shared-name") && w.contains("active-p")),
+            "expected name duplicate warning, got {:?}",
+            dry.warnings
+        );
+        assert!(
+            !dry.warnings.iter().any(|w| w.contains("off-name")),
+            "disabled plugin skill must not trigger duplicate warning, got {:?}",
+            dry.warnings
+        );
+        assert!(!snapshot_dir.exists());
+    }
+
+    #[test]
+    fn render_skills_config_deduplicates_preferring_plugin_scope_regardless_of_order() {
+        use crate::projection::render_skills_config;
+
+        let inv = empty_inventory(ProjectionScope::Global);
+        let bare = CatalogItem::from_skill(
+            sample_skill("skill:bare:helper", "helper", "global"),
+            PinTier::Pinned,
+        );
+        let plugin = CatalogItem::from_skill(
+            sample_skill("skill:team:helper", "helper", "global:plugin:team"),
+            PinTier::Pinned,
+        );
+        let unique_bare = CatalogItem::from_skill(
+            sample_skill("skill:bare:solo", "solo", "workspace"),
+            PinTier::Pinned,
+        );
+
+        let expected = json!({
+            "entries": [
+                {
+                    "path": "plugins/team/skills",
+                    "include_only": ["helper"]
+                },
+                {
+                    "path": "skills",
+                    "include_only": ["solo"]
+                }
+            ]
+        });
+
+        let order_a = render_skills_config(&[&bare, &plugin, &unique_bare], &inv);
+        let order_b = render_skills_config(&[&unique_bare, &plugin, &bare], &inv);
+        assert_eq!(order_a, expected);
+        assert_eq!(order_b, expected);
+    }
+
+    #[test]
+    fn manifest_validation_rejects_invalid_and_duplicate_vault_links() {
+        use agy_lazy_contracts::{VaultLinkEntry, VaultLinkKind};
+
+        let dup = SnapshotManifest {
+            version: 1,
+            created_at: Utc::now(),
+            entries: vec![],
+            vault_entries: vec![],
+            vault_links: vec![
+                VaultLinkEntry {
+                    link_type: VaultLinkKind::Junction,
+                    relative_path: "skills/dup".to_string(),
+                    target_path: r"C:\target\a".to_string(),
+                },
+                VaultLinkEntry {
+                    link_type: VaultLinkKind::Junction,
+                    relative_path: "SKILLS/DUP".to_string(),
+                    target_path: r"C:\target\b".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            validate_manifest_strict(&dup).unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid
+        );
+
+        for bad_target in [
+            r"C:\a & calc",
+            r"C:\a|dir",
+            r"C:\a%PATH%",
+            r"C:\a\..\b",
+            r"\\?\C:\target",
+            r"C:\a:stream",
+        ] {
+            let bad = SnapshotManifest {
+                version: 1,
+                created_at: Utc::now(),
+                entries: vec![],
+                vault_entries: vec![],
+                vault_links: vec![VaultLinkEntry {
+                    link_type: VaultLinkKind::Junction,
+                    relative_path: "skills/bad".to_string(),
+                    target_path: bad_target.to_string(),
+                }],
+            };
+            assert_eq!(
+                validate_manifest_strict(&bad).unwrap_err().code,
+                ErrorCode::AdapterSnapshotInvalid,
+                "expected rejection for target '{bad_target}'"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_nt_prefixes() {
+        use crate::vault::strip_windows_verbatim_prefix;
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\??\C:\Users\me\skill"),
+            r"C:\Users\me\skill"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\me\skill"),
+            r"C:\Users\me\skill"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\??\UNC\server\share\skill"),
+            r"\\server\share\skill"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\skill"),
+            r"\\server\share\skill"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\plain\path"),
+            r"C:\plain\path"
+        );
     }
 }

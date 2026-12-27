@@ -84,6 +84,21 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         }
     }
 
+    let mut seen_vault_links: HashSet<String> = HashSet::new();
+    for link in &manifest.vault_links {
+        link.validate()?;
+        let norm_link = link.relative_path.replace('\\', "/").to_ascii_lowercase();
+        if !seen_vault_links.insert(norm_link) {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "duplicate vault_links.relative_path in snapshot manifest: '{}'",
+                    link.relative_path
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
