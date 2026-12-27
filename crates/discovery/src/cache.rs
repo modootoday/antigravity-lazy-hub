@@ -10,6 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Current on-disk schema version for `SchemaCache` entries (v1 entries cleanly miss).
 pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
+/// Stamp file updated atomically inside each `SchemaCache` directory whenever a server entry is stored.
+pub const INDEX_STAMP_FILENAME: &str = ".index-stamp";
+
 /// Upper bound (24h) applied to downstream MCP `tools/list` `ttlMs` hints.
 pub const MAX_CACHE_TTL_MS: u64 = 86_400_000;
 
@@ -170,7 +173,10 @@ impl SchemaCache {
         })?;
 
         let target = self.entry_path(&scope, &server.name);
-        write_atomic(&target, &bytes)
+        write_atomic(&target, &bytes)?;
+        let stamp_path = self.cache_dir.join(INDEX_STAMP_FILENAME);
+        let stamp_payload = format!("{now_unix_ms}:{scope}:{}\n", server.name);
+        write_atomic(&stamp_path, stamp_payload.as_bytes())
     }
 
     fn entry_path(&self, scope: &str, server_name: &str) -> PathBuf {

@@ -11,7 +11,7 @@ pub mod scanner;
 
 pub use cache::{
     cache_scope_for_source, current_unix_ms, current_unix_sec, CacheLookup, SchemaCache,
-    CACHE_SCHEMA_VERSION, MAX_CACHE_TTL_MS,
+    CACHE_SCHEMA_VERSION, INDEX_STAMP_FILENAME, MAX_CACHE_TTL_MS,
 };
 pub use capabilities::{
     detect_workspace_markers, discover_direct_skill_dirs, discover_direct_skill_links,

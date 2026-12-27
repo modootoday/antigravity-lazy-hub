@@ -20,6 +20,7 @@ pub struct DiscoveryOptions {
     pub workspace_start_dir: Option<PathBuf>,
     pub global_config_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
+    pub global_cache_dir: Option<PathBuf>,
     pub now_unix_sec: Option<u64>,
 }
 
@@ -30,6 +31,7 @@ impl Default for DiscoveryOptions {
             workspace_start_dir: None,
             global_config_dir: default_global_config_dir(),
             cache_dir: None,
+            global_cache_dir: None,
             now_unix_sec: None,
         }
     }
@@ -130,15 +132,29 @@ impl AntigravityDiscovery {
             merge_inventory(&mut bundle, inv);
         }
 
-        if let Some(ref cache_dir) = self.options.cache_dir {
-            let cache =
-                SchemaCache::new(cache_dir.clone(), self.options.config.schema_cache_ttl_sec);
+        let ttl = self.options.config.schema_cache_ttl_sec;
+        let ws_cache = self
+            .options
+            .cache_dir
+            .as_ref()
+            .map(|dir| SchemaCache::new(dir.clone(), ttl));
+        let global_cache = self
+            .options
+            .global_cache_dir
+            .as_ref()
+            .map(|dir| SchemaCache::new(dir.clone(), ttl));
+        if ws_cache.is_some() || global_cache.is_some() {
             let now_ms = self
                 .options
                 .now_unix_sec
                 .map(|s| s.saturating_mul(1_000))
                 .unwrap_or_else(current_unix_ms);
-            bundle.mcp_tools = load_cached_mcp_tools(&cache, &bundle.servers, now_ms);
+            bundle.mcp_tools = load_cached_mcp_tools(
+                ws_cache.as_ref(),
+                global_cache.as_ref(),
+                &bundle.servers,
+                now_ms,
+            );
         }
 
         Ok(bundle)
@@ -539,13 +555,22 @@ fn resolve_declared_path(base_dir: &Path, declared: &str) -> PathBuf {
 }
 
 fn load_cached_mcp_tools(
-    cache: &SchemaCache,
+    ws_cache: Option<&SchemaCache>,
+    global_cache: Option<&SchemaCache>,
     servers: &[McpServerConfig],
     now_unix_ms: u64,
 ) -> Vec<McpToolDescriptor> {
     let mut tools = Vec::new();
     for server in servers {
         let scope = cache_scope_for_source(&server.source);
+        let cache = if scope == "global" {
+            global_cache.or(ws_cache)
+        } else {
+            ws_cache
+        };
+        let Some(cache) = cache else {
+            continue;
+        };
         match cache.lookup_scoped(server, &scope, now_unix_ms) {
             CacheLookup::Hit(cached) | CacheLookup::Stale(cached) => {
                 tools.extend(cached);

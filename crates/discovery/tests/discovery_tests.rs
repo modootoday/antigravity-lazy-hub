@@ -282,6 +282,7 @@ fn warns_and_continues_on_malformed_plugin_files_and_skips_disabled_plugins() {
         workspace_start_dir: None,
         global_config_dir: Some(global_dir),
         cache_dir: None,
+        global_cache_dir: None,
         now_unix_sec: Some(1_000),
     });
 
@@ -613,6 +614,7 @@ async fn workspace_walk_up_precedence_filtering_references_and_cache() {
         workspace_start_dir: Some(sub_pkg),
         global_config_dir: Some(global_dir),
         cache_dir: Some(cache_dir),
+        global_cache_dir: None,
         now_unix_sec: Some(2_100),
     });
 
@@ -713,6 +715,7 @@ fn excludes_self_servers_across_scopes_and_preserves_unrelated_hub() {
         workspace_start_dir: Some(repo),
         global_config_dir: Some(global_dir),
         cache_dir: None,
+        global_cache_dir: None,
         now_unix_sec: Some(1_000),
     });
 
@@ -837,6 +840,7 @@ fn discover_with_inventory_merges_hidden_skills_servers_and_hydrates_cache() {
         workspace_start_dir: Some(repo),
         global_config_dir: None,
         cache_dir: Some(cache_dir),
+        global_cache_dir: None,
         now_unix_sec: Some(5_100),
     });
 
@@ -928,6 +932,7 @@ fn read_disabled_plugins_and_skip_in_discovery_and_capabilities() {
         workspace_start_dir: None,
         global_config_dir: Some(root.to_path_buf()),
         cache_dir: None,
+        global_cache_dir: None,
         now_unix_sec: Some(1_000),
     });
     let bundle = discovery.discover_sync().expect("discover_sync ok");
@@ -1128,6 +1133,7 @@ fn detects_antigravity_plugin_manifest_fallback_and_real_auth_providers_without_
         workspace_start_dir: None,
         global_config_dir: Some(root.to_path_buf()),
         cache_dir: None,
+        global_cache_dir: None,
         now_unix_sec: Some(1_000),
     });
     let bundle = discovery.discover_sync().expect("discover_sync ok");
@@ -1405,4 +1411,131 @@ fn schema_cache_v2_enforces_ttl_ms_scope_isolation_and_rejects_v1() {
     )
     .unwrap();
     assert_eq!(cache.lookup_ms(&global_srv, 10_100), CacheLookup::Miss);
+}
+
+#[test]
+fn scope_partitioned_cache_isolates_global_and_workspace_and_writes_index_stamp() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("ws");
+    let ws_agents = ws_root.join(".agents");
+    let ws_cache_dir = ws_root.join(".agy-lazy").join("cache");
+    let global_root = tmp.path().join("global");
+    let global_cache_dir = global_root.join(".agy-lazy").join("cache");
+    fs::create_dir_all(&ws_agents).unwrap();
+    fs::create_dir_all(&global_root).unwrap();
+
+    fs::write(
+        ws_agents.join("mcp_config.json"),
+        serde_json::to_string(&json!({
+            "mcpServers": {
+                "ws-srv": { "command": "ws-bin", "args": [] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        global_root.join("mcp_config.json"),
+        serde_json::to_string(&json!({
+            "mcpServers": {
+                "global-srv": { "command": "global-bin", "args": [] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ws_srv = McpServerConfig {
+        name: "ws-srv".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "ws-bin".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "workspace".to_string(),
+    };
+    let global_srv = McpServerConfig {
+        name: "global-srv".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "global-bin".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "global".to_string(),
+    };
+
+    let tool = |server: &str, name: &str, source: &str| McpToolDescriptor {
+        id: format!("mcp:{server}:{name}"),
+        server_name: server.to_string(),
+        name: name.to_string(),
+        source: source.to_string(),
+        summary: format!("{name} summary"),
+        description: format!("{name} description"),
+        input_schema: json!({"type": "object"}),
+        tags: vec![],
+        estimated_tokens: 15,
+        ttl_ms: None,
+        cache_scope: None,
+    };
+
+    let ws_cache = SchemaCache::new(ws_cache_dir.clone(), 3600);
+    let global_cache = SchemaCache::new(global_cache_dir.clone(), 3600);
+
+    ws_cache
+        .store_ms(
+            &ws_srv,
+            &[tool("ws-srv", "ws_only", "workspace")],
+            1_000,
+            None,
+        )
+        .unwrap();
+    // Stale/wrong copy of global-srv placed in workspace cache must be IGNORED when global_cache_dir is configured.
+    ws_cache
+        .store_ms(
+            &global_srv,
+            &[tool("global-srv", "stale_ws_copy", "global")],
+            1_000,
+            None,
+        )
+        .unwrap();
+    global_cache
+        .store_ms(
+            &global_srv,
+            &[tool("global-srv", "fresh_global", "global")],
+            2_000,
+            None,
+        )
+        .unwrap();
+
+    // Both cache directories must contain `.index-stamp`.
+    assert!(ws_cache_dir
+        .join(agy_lazy_discovery::INDEX_STAMP_FILENAME)
+        .is_file());
+    let global_stamp =
+        fs::read_to_string(global_cache_dir.join(agy_lazy_discovery::INDEX_STAMP_FILENAME))
+            .unwrap();
+    assert!(global_stamp.contains(":global:global-srv"));
+
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: DiscoveryConfig {
+            include_workspace: true,
+            include_global: true,
+            schema_cache_ttl_sec: 3600,
+            ..DiscoveryConfig::default()
+        },
+        workspace_start_dir: Some(ws_root),
+        global_config_dir: Some(global_root),
+        cache_dir: Some(ws_cache_dir),
+        global_cache_dir: Some(global_cache_dir),
+        now_unix_sec: Some(2),
+    });
+
+    let bundle = discovery.discover_sync().unwrap();
+    let tool_names: Vec<&str> = bundle.mcp_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tool_names.contains(&"ws_only"), "got {tool_names:?}");
+    assert!(tool_names.contains(&"fresh_global"), "got {tool_names:?}");
+    assert!(
+        !tool_names.contains(&"stale_ws_copy"),
+        "global server must not read from workspace cache when global_cache_dir is set: {tool_names:?}"
+    );
 }

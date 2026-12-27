@@ -32,6 +32,7 @@ pub fn run_all() {
     test_meta_tool_budget_canonical_and_list_changed_capability();
     test_auth_status_secret_free_and_logout();
     e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore();
+    e2e_rc7_global_index_visible_from_different_workspace();
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,4 +1457,82 @@ vault_links = true
         fs::read(skills_dir.join("beta").join("SKILL.md")).unwrap(),
         orig_beta
     );
+}
+
+fn e2e_rc7_global_index_visible_from_different_workspace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_a = tmp.path().join("workspace-a");
+    let ws_b = tmp.path().join("workspace-b");
+    let fake_home = tmp.path().join("home");
+    let global_root = fake_home.join(".gemini").join("config");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+    fs::create_dir_all(&global_root).unwrap();
+
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .to_string_lossy()
+        .into_owned();
+    fs::write(
+        global_root.join("mcp_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "global-mock": {
+                    "command": current_exe,
+                    "args": [],
+                    "env": {
+                        MOCK_ENV_FLAG: "1"
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Index global server from workspace-a.
+    let idx_out = cmd_with_fake_home(&ws_a, None, &fake_home)
+        .args(["index", "--server", "global-mock"])
+        .output()
+        .expect("run index from workspace-a");
+    assert!(
+        idx_out.status.success(),
+        "index from workspace-a failed: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    assert_eq!(summary["probed_servers"], json!(1));
+    assert_eq!(summary["discovered_tools"], json!(2));
+
+    // Schema cache & .index-stamp MUST reside under global config dir, NOT workspace-a.
+    let global_cache = global_root.join(".agy-lazy").join("cache");
+    assert!(global_cache.join(".index-stamp").is_file());
+    assert!(
+        !ws_a.join(".agy-lazy").join("cache").exists(),
+        "global server schema cache must not be written into workspace-a"
+    );
+
+    // Search from a completely different workspace (simulating global `agy-lazy serve` cwd=$HOME).
+    let find_out = cmd_with_fake_home(&ws_b, None, &fake_home)
+        .args([
+            "find",
+            "live_echo",
+            "--kind",
+            "mcp-tool",
+            "--include-schema",
+        ])
+        .output()
+        .expect("run find from workspace-b");
+    assert!(
+        find_out.status.success(),
+        "find from workspace-b failed: {}",
+        String::from_utf8_lossy(&find_out.stderr)
+    );
+    let found: Value = serde_json::from_slice(&find_out.stdout).unwrap();
+    let items = found["items"].as_array().unwrap();
+    let echo = items
+        .iter()
+        .find(|item| item["id"] == "mcp:global-mock:live_echo")
+        .expect("expected global-mock:live_echo to be visible from workspace-b");
+    assert!(echo["input_schema"].is_object());
 }
