@@ -1539,3 +1539,102 @@ fn scope_partitioned_cache_isolates_global_and_workspace_and_writes_index_stamp(
         "global server must not read from workspace cache when global_cache_dir is set: {tool_names:?}"
     );
 }
+
+#[test]
+fn server_health_store_tracks_failures_opens_circuit_expires_and_resets() {
+    use agy_lazy_discovery::ServerHealthStore;
+
+    let tmp = TempDir::new().unwrap();
+    let store = ServerHealthStore::new(tmp.path().join("cache"));
+
+    assert!(store.is_circuit_open("broken-srv", 1_000).is_none());
+
+    // First failure below threshold=2 does not open circuit.
+    let f1 = store
+        .record_failure("broken-srv", &"x".repeat(400), 1_000, 2, 60)
+        .unwrap();
+    assert_eq!(f1.consecutive_failures, 1);
+    assert!(!f1.circuit_open);
+    assert!(f1.last_error.chars().count() <= 240);
+    assert!(store.is_circuit_open("broken-srv", 1_000).is_none());
+
+    // Second failure opens circuit for 60s (60_000ms).
+    let f2 = store
+        .record_failure("broken-srv", "spawn failed", 2_000, 2, 60)
+        .unwrap();
+    assert_eq!(f2.consecutive_failures, 2);
+    assert!(f2.circuit_open);
+    assert_eq!(f2.open_until_unix_ms, Some(62_000));
+    assert!(store.is_circuit_open("broken-srv", 61_999).is_some());
+    assert!(store.is_circuit_open("broken-srv", 62_000).is_none());
+
+    assert_eq!(store.list_unhealthy(10_000).len(), 1);
+    store.record_success("broken-srv").unwrap();
+    assert!(store.list_unhealthy(10_000).is_empty());
+}
+
+#[test]
+fn discover_plugin_skill_vault_targets_handles_nested_and_flat_root_and_exclusions() {
+    use agy_lazy_discovery::{discover_plugin_skill_vault_targets, measure_plugin_rules_bytes};
+
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+    // Nested plugin
+    fs::create_dir_all(global.join("plugins/cloudflare/skills/wrangler")).unwrap();
+    fs::create_dir_all(global.join("plugins/cloudflare/skills/d1")).unwrap();
+    fs::create_dir_all(global.join("plugins/cloudflare/rules")).unwrap();
+    fs::write(
+        global.join("plugins/cloudflare/skills/wrangler/SKILL.md"),
+        b"---\nname: wrangler\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/cloudflare/skills/d1/SKILL.md"),
+        b"---\nname: d1\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        global.join("plugins/cloudflare/rules/AGENTS.md"),
+        b"# CF Rules\n",
+    )
+    .unwrap();
+    // Flat-root plugin
+    fs::create_dir_all(global.join("plugins/android-cli/skills/sub")).unwrap();
+    fs::write(
+        global.join("plugins/android-cli/skills/SKILL.md"),
+        b"---\nname: android-cli\n---\n",
+    )
+    .unwrap();
+    // Excluded and self plugins
+    fs::create_dir_all(global.join("plugins/agy-lazy/skills/self-skill")).unwrap();
+    fs::write(
+        global.join("plugins/agy-lazy/skills/self-skill/SKILL.md"),
+        b"---\nname: self-skill\n---\n",
+    )
+    .unwrap();
+    fs::create_dir_all(global.join("plugins/keep-me/skills/s1")).unwrap();
+    fs::write(
+        global.join("plugins/keep-me/skills/s1/SKILL.md"),
+        b"---\nname: s1\n---\n",
+    )
+    .unwrap();
+
+    let candidates = vec![
+        "cloudflare".to_string(),
+        "android-cli".to_string(),
+        "agy-lazy".to_string(),
+        "keep-me".to_string(),
+    ];
+    let targets =
+        discover_plugin_skill_vault_targets(&global, &candidates, &["keep-me".to_string()]);
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0].plugin_name, "android-cli");
+    assert_eq!(targets[0].skill_dir, None);
+    assert_eq!(targets[1].plugin_name, "cloudflare");
+    assert_eq!(targets[1].skill_dir.as_deref(), Some("d1"));
+    assert_eq!(targets[2].plugin_name, "cloudflare");
+    assert_eq!(targets[2].skill_dir.as_deref(), Some("wrangler"));
+
+    let rules = measure_plugin_rules_bytes(&global, &candidates);
+    assert_eq!(rules, vec![("cloudflare".to_string(), 1, 11)]);
+}

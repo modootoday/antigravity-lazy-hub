@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] - 2026-12-27
+
+Eighth prerelease candidate implementing [[adr:agy-lazy/20261227062117]]: surgical sub-plugin skill vaulting (preserving enabled plugins' auth, hooks, rules, agents, and OAuth MCP), real per-turn Antigravity prompt & KV-Cache cost auditing (`agy-lazy audit`), and persistent downstream MCP indexing circuit breaking ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]]).
+
+### Added
+- **Sub-Plugin Surgical Skill Vaulting (`adapter.protection.vault_plugin_skills`, `vault_plugin_skills_exclude`):** keeps protected plugins enabled while reversibly vaulting non-pinned skills under `plugins/<P>/skills/` (nested and flat-root layouts) into `<snapshot_dir>/vault/` with SHA-256 verification and `SNAPSHOT_MANIFEST_VERSION = 2` history; hydrates vaulted plugin skills under canonical `skill:<plugin>:<name>` IDs.
+- **Real Prompt & KV-Cache Auditor (`agy-lazy audit`, `schemas/audit-report.schema.json`):** measures true per-turn Antigravity system-prompt tokens (skill index lines, full `rules/*.md`, MCP JSON schemas, meta-tools), computes multi-turn KV-Cache effective token savings, and ranks `top_remaining_hogs` plus `unhealthy_servers`.
+- **Persistent Indexing Circuit Breaker (`mcp_proxy.{ignore_servers, circuit_breaker_threshold, circuit_breaker_cooldown_sec}`):** persists secret-free failure counts in `<cache_dir>/.server-health.json`, opens the circuit after `2` consecutive failures for `1800s` (`skipped_circuit_open`, bypassed by `--force`), supports explicit `ignore_servers` (`skipped_ignored`), and surfaces open circuits in `agy-lazy doctor`.
+- **Regression Coverage:** added `audit_report_matches_draft_2020_12_schema`, `kv_cache_math_and_hog_ranking_are_deterministic`, `server_health_store_tracks_failures_opens_circuit_expires_and_resets`, `discover_plugin_skill_vault_targets_handles_nested_and_flat_root_and_exclusions`, `subplugin_skill_vaulting_keeps_plugin_enabled_and_restores_bit_for_bit`, `e2e_rc8_subplugin_skill_vault_audit_and_restore`, and `e2e_rc8_index_circuit_breaker_opens_and_force_resets` (`20/20` E2E suites).
+
+### Changed
+- **Version SSOT:** bumped `Cargo.toml`, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `README.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.8`.
+
 ## [0.1.0-rc.7] - 2026-12-27
 
 Seventh prerelease candidate fixing global `SchemaCache` routing so `global`-scoped MCP tool schemas are shared across all workspaces and live `agy-lazy serve` sessions regardless of `cwd`, and adding `.index-stamp` polling for zero-`fs.watch` live HMR reloads after `index` / `sync --index` ([[sot:agy-lazy/agy-adapter-contract]]).

@@ -25,6 +25,10 @@ pub struct DiscoveryBundle {
 pub struct IndexSummary {
     pub probed_servers: usize,
     pub skipped_fresh: usize,
+    #[serde(default)]
+    pub skipped_ignored: usize,
+    #[serde(default)]
+    pub skipped_circuit_open: usize,
     pub discovered_tools: usize,
     pub failed_servers: Vec<String>,
 }

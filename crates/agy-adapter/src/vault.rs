@@ -3,8 +3,8 @@ use crate::integrity::{
 };
 use crate::protection::extract_source_plugin;
 use agy_lazy_contracts::{
-    AgyLazyError, ErrorCode, ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
-    VaultedSkillEntry,
+    AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, PinTier, PluginSkillVaultTarget,
+    ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
@@ -408,6 +408,261 @@ pub(crate) fn prepare_vault_plans(
             description: parsed_desc,
             source_rel_path: format!("skills/{dir_name}"),
             vault_rel_path: format!("vault/skills/{dir_name}"),
+            file_count: snapshot_entries.len() as u64,
+            sha256: aggregate_sha,
+        };
+
+        plans.push(PreparedVaultSkill {
+            dir_name,
+            source_dir,
+            files,
+            skill_entry,
+            snapshot_entries,
+        });
+    }
+
+    Ok((plans, warnings))
+}
+
+/// Checks whether a plugin-skill vault target corresponds to any `PinTier::Pinned` skill.
+fn is_plugin_skill_pinned(target: &PluginSkillVaultTarget, pinned_items: &[CatalogItem]) -> bool {
+    let suffix = format!(":plugin:{}", target.plugin_name);
+    match target.skill_dir.as_deref() {
+        None => pinned_items.iter().any(|item| {
+            item.tier == PinTier::Pinned
+                && item.kind == CatalogItemKind::Skill
+                && item.source.ends_with(&suffix)
+        }),
+        Some(skill_dir) => {
+            let expected_id = format!("skill:{}:{skill_dir}", target.plugin_name);
+            pinned_items.iter().any(|item| {
+                item.tier == PinTier::Pinned
+                    && item.kind == CatalogItemKind::Skill
+                    && (item.id == expected_id
+                        || (item.source.ends_with(&suffix) && item.name == skill_dir))
+            })
+        }
+    }
+}
+
+/// Read-only preview check for `dry_run_sync`: validates every `PluginSkillVaultTarget`,
+/// skips `"agy-lazy"`, already-disabled plugins, symlinks, and pinned skills, and returns
+/// sorted `"<plugin>/<skill_dir>"` (or `"<plugin>/*"`) labels plus warnings.
+pub(crate) fn preview_plugin_skill_targets(
+    config_root: &Path,
+    targets: &[PluginSkillVaultTarget],
+    disabled_plugins: &[String],
+    pinned_items: &[CatalogItem],
+) -> Result<(Vec<String>, Vec<String>), AgyLazyError> {
+    let disabled: BTreeSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let mut preview = Vec::new();
+    let mut warnings = Vec::new();
+
+    for target in targets {
+        validate_plain_dir_name(&target.plugin_name)?;
+        if let Some(ref sd) = target.skill_dir {
+            validate_plain_dir_name(sd)?;
+        }
+        if !seen.insert(target) {
+            continue;
+        }
+        if target.plugin_name == "agy-lazy" {
+            warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
+            continue;
+        }
+        if disabled.contains(target.plugin_name.as_str()) {
+            continue;
+        }
+        if is_plugin_skill_pinned(target, pinned_items) {
+            continue;
+        }
+        let rel = match target.skill_dir.as_deref() {
+            Some(sd) => format!("plugins/{}/skills/{sd}", target.plugin_name),
+            None => format!("plugins/{}/skills", target.plugin_name),
+        };
+        let source_dir = resolve_contained_path(config_root, &rel)?;
+        let meta = match fs::symlink_metadata(&source_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect '{}': {err}", source_dir.display()),
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+            continue;
+        }
+        if !source_dir.join("SKILL.md").is_file() {
+            continue;
+        }
+        let label = match target.skill_dir.as_deref() {
+            Some(sd) => format!("{}/{sd}", target.plugin_name),
+            None => format!("{}/*", target.plugin_name),
+        };
+        preview.push(label);
+    }
+
+    preview.sort();
+    Ok((preview, warnings))
+}
+
+/// Phase 1 of surgical sub-plugin skill vaulting (read-only): validates plugin/skill names,
+/// skips `"agy-lazy"`, already-disabled plugins, pinned skills, and symlink/reparse paths,
+/// reads all regular files under each target, and computes per-file & aggregate SHA-256.
+pub(crate) fn prepare_plugin_skill_vault_plans(
+    config_root: &Path,
+    snapshot_dir: &Path,
+    targets: &[PluginSkillVaultTarget],
+    disabled_plugins: &[String],
+    pinned_items: &[CatalogItem],
+    backed_up_at: DateTime<Utc>,
+) -> Result<(Vec<PreparedVaultSkill>, Vec<String>), AgyLazyError> {
+    let disabled: BTreeSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let mut plans = Vec::new();
+    let mut warnings = Vec::new();
+
+    for target in targets {
+        validate_plain_dir_name(&target.plugin_name)?;
+        if let Some(ref sd) = target.skill_dir {
+            validate_plain_dir_name(sd)?;
+        }
+        if !seen.insert(target) {
+            continue;
+        }
+        if target.plugin_name == "agy-lazy" {
+            warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
+            continue;
+        }
+        if disabled.contains(target.plugin_name.as_str()) {
+            continue;
+        }
+        if is_plugin_skill_pinned(target, pinned_items) {
+            continue;
+        }
+
+        // Refuse symlink/reparse at plugin or skills root.
+        let plugin_dir =
+            resolve_contained_path(config_root, &format!("plugins/{}", target.plugin_name))?;
+        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+            warnings.push(format!(
+                "plugin directory 'plugins/{}' is not a regular directory; skipping skill vault",
+                target.plugin_name
+            ));
+            continue;
+        }
+        let skills_root = resolve_contained_path(
+            config_root,
+            &format!("plugins/{}/skills", target.plugin_name),
+        )?;
+        let Ok(skills_meta) = fs::symlink_metadata(&skills_root) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&skills_meta) || !skills_meta.file_type().is_dir() {
+            warnings.push(format!(
+                "plugin skills directory 'plugins/{}/skills' is not a regular directory; skipping",
+                target.plugin_name
+            ));
+            continue;
+        }
+
+        let (source_rel_path, dir_name, fallback_name) = match target.skill_dir.as_deref() {
+            Some(sd) => (
+                format!("plugins/{}/skills/{sd}", target.plugin_name),
+                format!("plugin__{}__{sd}", target.plugin_name),
+                sd.to_string(),
+            ),
+            None => (
+                format!("plugins/{}/skills", target.plugin_name),
+                format!("plugin__{}", target.plugin_name),
+                target.plugin_name.clone(),
+            ),
+        };
+        let source_dir = resolve_contained_path(config_root, &source_rel_path)?;
+        let dir_meta = match fs::symlink_metadata(&source_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to stat '{}': {err}", source_dir.display()),
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&dir_meta) || !dir_meta.file_type().is_dir() {
+            warnings.push(format!(
+                "plugin skill path '{source_rel_path}' is not a regular directory; skipping"
+            ));
+            continue;
+        }
+        if !source_dir.join("SKILL.md").is_file() {
+            warnings.push(format!(
+                "plugin skill directory '{source_rel_path}' is missing SKILL.md; skipping"
+            ));
+            continue;
+        }
+
+        let mut rel_files = Vec::new();
+        collect_regular_files_no_symlinks(&source_dir, &source_dir, &mut rel_files)?;
+        rel_files.sort();
+
+        let vault_base_rel = format!("vault/{source_rel_path}");
+        let mut files = Vec::with_capacity(rel_files.len());
+        let mut snapshot_entries = Vec::with_capacity(rel_files.len());
+        let mut aggregate_buf = String::new();
+        let mut skill_md_text = String::new();
+
+        for rel_file in &rel_files {
+            let abs_src = resolve_contained_path(&source_dir, rel_file)?;
+            let bytes = fs::read(&abs_src).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to read '{}': {err}", abs_src.display()),
+                )
+            })?;
+            let sha = sha256_hex(&bytes);
+            if rel_file == "SKILL.md" {
+                skill_md_text = String::from_utf8_lossy(&bytes).into_owned();
+            }
+
+            let relative_path = format!("{source_rel_path}/{rel_file}");
+            let vault_rel_path = format!("{vault_base_rel}/{rel_file}");
+            let vault_path = resolve_contained_path(snapshot_dir, &vault_rel_path)?;
+
+            aggregate_buf.push_str(rel_file);
+            aggregate_buf.push('\t');
+            aggregate_buf.push_str(&sha);
+            aggregate_buf.push('\n');
+
+            snapshot_entries.push(VaultSnapshotEntry {
+                relative_path,
+                vault_rel_path,
+                sha256: sha.clone(),
+                size_bytes: bytes.len() as u64,
+                backed_up_at,
+            });
+            files.push(PreparedVaultFile {
+                vault_path,
+                bytes,
+                sha256: sha,
+            });
+        }
+
+        let (parsed_name, parsed_desc) = extract_frontmatter_summary(&skill_md_text);
+        let name = parsed_name.unwrap_or(fallback_name);
+        let aggregate_sha = sha256_hex(aggregate_buf.as_bytes());
+        let skill_entry = VaultedSkillEntry {
+            dir_name: dir_name.clone(),
+            name,
+            description: parsed_desc,
+            source_rel_path,
+            vault_rel_path: vault_base_rel,
             file_count: snapshot_entries.len() as u64,
             sha256: aggregate_sha,
         };

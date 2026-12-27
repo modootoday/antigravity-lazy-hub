@@ -9,9 +9,10 @@ use crate::projection::{
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
     apply_vault_links_restore, apply_vault_restore, detect_duplicate_direct_skill_warnings,
-    prepare_vault_link_plans, prepare_vault_plans, preview_vault_link_dirs,
-    preview_vault_skill_dirs, remove_vaulted_originals, unlink_vaulted_links,
-    verify_vault_for_restore, verify_vault_links_for_restore, write_and_verify_vault,
+    prepare_plugin_skill_vault_plans, prepare_vault_link_plans, prepare_vault_plans,
+    preview_plugin_skill_targets, preview_vault_link_dirs, preview_vault_skill_dirs,
+    remove_vaulted_originals, unlink_vaulted_links, verify_vault_for_restore,
+    verify_vault_links_for_restore, write_and_verify_vault,
 };
 use agy_lazy_contracts::{
     validate_snapshot_id, AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode,
@@ -420,7 +421,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             &protection.keep_server_names,
         );
 
-        let (vault_plans, vault_warnings) =
+        let (mut vault_plans, mut vault_warnings) =
             if plan.protection.vault_direct_skills && !plan.vault_skill_dirs.is_empty() {
                 prepare_vault_plans(
                     &self.config_root,
@@ -431,6 +432,18 @@ impl AdapterProjectionPort for AntigravityAdapter {
             } else {
                 (Vec::new(), Vec::new())
             };
+        if plan.protection.vault_plugin_skills && !plan.vault_plugin_skill_targets.is_empty() {
+            let (plugin_vault_plans, plugin_vault_warnings) = prepare_plugin_skill_vault_plans(
+                &self.config_root,
+                &self.snapshot_dir,
+                &plan.vault_plugin_skill_targets,
+                &protection.disable_plugins,
+                &plan.pinned_items,
+                now,
+            )?;
+            vault_plans.extend(plugin_vault_plans);
+            vault_warnings.extend(plugin_vault_warnings);
+        }
         let (vault_link_plans, vault_link_warnings) =
             if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
                 prepare_vault_link_plans(&self.config_root, &plan.vault_link_dirs, Some(now))?
@@ -701,6 +714,20 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 Vec::new()
             };
 
+        let would_vault_plugin_skills =
+            if plan.protection.vault_plugin_skills && !plan.vault_plugin_skill_targets.is_empty() {
+                let (valid_plugin_skills, plugin_vault_warnings) = preview_plugin_skill_targets(
+                    &self.config_root,
+                    &plan.vault_plugin_skill_targets,
+                    &protection.disable_plugins,
+                    &plan.pinned_items,
+                )?;
+                warnings.extend(plugin_vault_warnings);
+                valid_plugin_skills
+            } else {
+                Vec::new()
+            };
+
         let would_vault_links = if plan.protection.vault_links && !plan.vault_link_dirs.is_empty() {
             let (valid_links, link_warnings) =
                 preview_vault_link_dirs(&self.config_root, &plan.vault_link_dirs)?;
@@ -753,6 +780,15 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
+        let vaulted_plugin_names: BTreeSet<&str> = would_vault_plugin_skills
+            .iter()
+            .filter_map(|label| label.split('/').next())
+            .collect();
+        let vaulted_plugin_pairs: BTreeSet<&str> = would_vault_plugin_skills
+            .iter()
+            .map(String::as_str)
+            .collect();
+
         let mut protected_skill_tokens = 0u64;
         for skill in &plan.inventory.skills {
             if pinned_skill_ids.contains(skill.id.as_str()) {
@@ -760,6 +796,25 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
             if let Some(plugin_name) = extract_source_plugin(&skill.source) {
                 if protected_plugin_names.contains(plugin_name) {
+                    let is_vaulted_flat =
+                        vaulted_plugin_pairs.contains(format!("{plugin_name}/*").as_str());
+                    let is_vaulted_named = vaulted_plugin_pairs
+                        .contains(format!("{plugin_name}/{}", skill.name).as_str())
+                        || (vaulted_plugin_names.contains(plugin_name)
+                            && skill.id.starts_with(&format!("skill:{plugin_name}:"))
+                            && vaulted_plugin_pairs.contains(
+                                format!(
+                                    "{plugin_name}/{}",
+                                    skill
+                                        .id
+                                        .strip_prefix(&format!("skill:{plugin_name}:"))
+                                        .unwrap_or(&skill.name)
+                                )
+                                .as_str(),
+                            ));
+                    if is_vaulted_flat || is_vaulted_named {
+                        continue;
+                    }
                     protected_skill_tokens =
                         protected_skill_tokens.saturating_add(skill.estimated_tokens);
                 }
@@ -790,6 +845,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             would_proxy_servers,
             whitelisted_servers: protection.whitelisted_servers,
             would_vault_skills,
+            would_vault_plugin_skills,
             would_vault_links,
             estimated_tokens_before: before,
             estimated_tokens_after: after,
@@ -930,6 +986,7 @@ mod tests {
             protected_plugins: Vec::new(),
             whitelisted_servers: Vec::new(),
             vault_skill_dirs: Vec::new(),
+            vault_plugin_skill_targets: Vec::new(),
             vault_link_dirs: Vec::new(),
         }
     }
@@ -1558,6 +1615,8 @@ mod tests {
             official_marketplace_policy: agy_lazy_contracts::OfficialMarketplacePolicy::All,
             vault_direct_skills: true,
             vault_links: true,
+            vault_plugin_skills: true,
+            vault_plugin_skills_exclude: vec![],
             protected_plugins: vec!["explicit-plugin".to_string()],
             protected_servers: vec!["allowlisted-srv".to_string()],
         };
@@ -2185,6 +2244,8 @@ mod tests {
                 official_marketplace_policy: policy,
                 vault_direct_skills: true,
                 vault_links: true,
+                vault_plugin_skills: true,
+                vault_plugin_skills_exclude: vec![],
                 protected_plugins: vec!["explicit-plugin".to_string()],
                 protected_servers: vec!["explicit-srv".to_string()],
             };
@@ -3016,6 +3077,130 @@ mod tests {
         assert_eq!(
             fs::read(config_root.join("mcp_config.json")).unwrap(),
             mcp_v2
+        );
+    }
+
+    #[test]
+    fn subplugin_skill_vaulting_keeps_plugin_enabled_and_restores_bit_for_bit() {
+        use agy_lazy_contracts::{PluginCapabilitySummary, PluginSkillVaultTarget};
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let cf = config_root.join("plugins/cloudflare");
+        let android = config_root.join("plugins/android-cli");
+
+        fs::create_dir_all(cf.join("rules")).unwrap();
+        fs::create_dir_all(cf.join("skills/wrangler")).unwrap();
+        fs::create_dir_all(cf.join("skills/pinned-one")).unwrap();
+        fs::create_dir_all(android.join("skills/sub")).unwrap();
+
+        let cf_auth = b"{\"providers\":[\"cloudflare\"]}\n";
+        let cf_rules = b"# Cloudflare rules\n";
+        let cf_wrangler = b"---\nname: wrangler\ndescription: Wrangler CLI\n---\n# Wrangler\n";
+        let cf_pinned = b"---\nname: pinned-one\ndescription: Pinned skill\n---\n# Pinned\n";
+        let android_root = b"---\nname: android-cli\ndescription: Android root\n---\n# Android\n";
+        let android_sub = b"---\nname: sub\ndescription: Android sub\n---\n# Sub\n";
+
+        fs::write(cf.join("auth.json"), cf_auth).unwrap();
+        fs::write(cf.join("rules/AGENTS.md"), cf_rules).unwrap();
+        fs::write(cf.join("skills/wrangler/SKILL.md"), cf_wrangler).unwrap();
+        fs::write(cf.join("skills/pinned-one/SKILL.md"), cf_pinned).unwrap();
+        fs::write(android.join("skills/SKILL.md"), android_root).unwrap();
+        fs::write(android.join("skills/sub/SKILL.md"), android_sub).unwrap();
+        fs::write(config_root.join("config.json"), b"{\"plugins\":{}}\n").unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![CatalogItem::from_skill(
+                sample_skill(
+                    "skill:cloudflare:pinned-one",
+                    "pinned-one",
+                    "global:plugin:cloudflare",
+                ),
+                PinTier::Pinned,
+            )],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.plugin_capabilities = vec![
+            PluginCapabilitySummary {
+                plugin_name: "cloudflare".to_string(),
+                has_rules: true,
+                has_auth_providers: true,
+                auth_providers: vec!["cloudflare".to_string()],
+                skill_count: 2,
+                ..PluginCapabilitySummary::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "android-cli".to_string(),
+                has_hooks: true,
+                skill_count: 2,
+                ..PluginCapabilitySummary::default()
+            },
+        ];
+        plan.vault_plugin_skill_targets = vec![
+            PluginSkillVaultTarget {
+                plugin_name: "cloudflare".to_string(),
+                skill_dir: Some("wrangler".to_string()),
+            },
+            PluginSkillVaultTarget {
+                plugin_name: "cloudflare".to_string(),
+                skill_dir: Some("pinned-one".to_string()),
+            },
+            PluginSkillVaultTarget {
+                plugin_name: "android-cli".to_string(),
+                skill_dir: None,
+            },
+        ];
+
+        // Dry-run lists wrangler + android-cli/*, NOT pinned-one.
+        let dry = adapter.dry_run_sync(&plan).expect("dry run ok");
+        assert_eq!(
+            dry.would_vault_plugin_skills,
+            vec![
+                "android-cli/*".to_string(),
+                "cloudflare/wrangler".to_string()
+            ]
+        );
+
+        let manifest = adapter.sync(&plan).expect("sync ok");
+        // Both plugins remain enabled (auth.json / rules preserved untouched).
+        assert!(cf.join("auth.json").is_file());
+        assert!(cf.join("rules/AGENTS.md").is_file());
+        assert!(cf.join("skills/pinned-one/SKILL.md").is_file());
+        // Vaulted skills removed from active plugin dirs.
+        assert!(!cf.join("skills/wrangler").exists());
+        assert!(!android.join("skills").exists());
+        assert_eq!(manifest.vault_entries.len(), 3);
+
+        // Idempotent second sync preserves vaulted entries.
+        let manifest2 = adapter.sync(&plan).expect("second sync ok");
+        assert_eq!(manifest2.vault_entries.len(), 3);
+        assert_eq!(manifest2.snapshot_id, manifest.snapshot_id);
+
+        // Restore brings every file back bit-for-bit.
+        adapter.restore().expect("restore ok");
+        assert_eq!(fs::read(cf.join("auth.json")).unwrap(), cf_auth);
+        assert_eq!(fs::read(cf.join("rules/AGENTS.md")).unwrap(), cf_rules);
+        assert_eq!(
+            fs::read(cf.join("skills/wrangler/SKILL.md")).unwrap(),
+            cf_wrangler
+        );
+        assert_eq!(
+            fs::read(cf.join("skills/pinned-one/SKILL.md")).unwrap(),
+            cf_pinned
+        );
+        assert_eq!(
+            fs::read(android.join("skills/SKILL.md")).unwrap(),
+            android_root
+        );
+        assert_eq!(
+            fs::read(android.join("skills/sub/SKILL.md")).unwrap(),
+            android_sub
         );
     }
 }

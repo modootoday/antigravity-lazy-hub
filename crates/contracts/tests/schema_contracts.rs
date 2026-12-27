@@ -1,18 +1,19 @@
 use agy_lazy_contracts::{
     AdapterProtectionConfig, AgyLazyConfig, AgyLazyError, ApplyTiming, AuthServerStatus,
-    Bm25fWeights, CacheScope, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
-    LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
+    Bm25fWeights, CacheScope, CatalogItemKind, ErrorCode, ErrorEnvelope, KvCacheCostAnalysis,
+    LazyCallInput, LazyCallOutput, LazyFindInput, LazyFindKind, LazyFindOutput, LazyFindResultItem,
     LazyInspectInput, LazyInspectOutput, ManagedInventory, McpCacheMetadata, McpServerConfig,
     McpToolDescriptor, McpTransportKind, OAuthBrokerConfig, OfficialMarketplacePolicy,
     OptimizationAction, OptimizationPlan, OptimizationRecommendation, OutputGuardConfig,
     PinCandidate, PinTier, PluginCapabilitySummary, PolicyContext, ProjectionScope,
-    ProtectedPluginRecord, ProtectionReason, RetrievalConfig, SkillCallContent, SkillDescriptor,
-    SnapshotEntry, SnapshotManifest, SyncDryRunReport, TelemetryBreakdown, TelemetryConfig,
-    TelemetryReport, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry,
-    WhitelistedServerRecord, WorkspaceProfileConfig, CONFIG_SCHEMA_VERSION,
-    DEFAULT_CALL_TIMEOUT_MS, DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS,
-    INVENTORY_SCHEMA_VERSION, OPTIMIZATION_PLAN_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION,
-    TELEMETRY_SCHEMA_VERSION,
+    PromptAuditReport, PromptBudgetBreakdown, ProtectedPluginRecord, ProtectionReason,
+    RetrievalConfig, ServerHealthEntry, SkillCallContent, SkillDescriptor, SnapshotEntry,
+    SnapshotManifest, SyncDryRunReport, TelemetryBreakdown, TelemetryConfig, TelemetryReport,
+    TokenHogCategory, TokenHogEntry, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
+    VaultedSkillEntry, WhitelistedServerRecord, WorkspaceProfileConfig,
+    AUDIT_REPORT_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION, DEFAULT_CALL_TIMEOUT_MS,
+    DEFAULT_FIND_LIMIT, DEFAULT_INSPECT_MAX_CHARS, INVENTORY_SCHEMA_VERSION,
+    OPTIMIZATION_PLAN_SCHEMA_VERSION, SNAPSHOT_MANIFEST_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use chrono::{TimeZone, Utc};
 use jsonschema::Validator;
@@ -67,6 +68,8 @@ fn config_default_matches_draft_2020_12_schema() {
             official_marketplace_policy: OfficialMarketplacePolicy::CapabilitiesOnly,
             vault_direct_skills: true,
             vault_links: true,
+            vault_plugin_skills: true,
+            vault_plugin_skills_exclude: vec![],
             protected_plugins: vec![],
             protected_servers: vec![],
         }
@@ -835,6 +838,7 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
             ],
         }],
         would_vault_skills: vec!["loose-skill".to_string()],
+        would_vault_plugin_skills: vec!["cloudflare/wrangler".to_string()],
         would_vault_links: vec![VaultLinkEntry {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling".to_string(),
@@ -1053,4 +1057,60 @@ fn cache_metadata_policy_context_and_auth_status_roundtrip() {
     assert!(status_val.get("client_secret").is_none());
     let status_rt: AuthServerStatus = serde_json::from_value(status_val).unwrap();
     assert_eq!(status, status_rt);
+}
+
+#[test]
+fn audit_report_matches_draft_2020_12_schema() {
+    let schema = load_schema("audit-report.schema.json");
+    let report = PromptAuditReport {
+        schema_version: AUDIT_REPORT_SCHEMA_VERSION,
+        generated_at: Utc.with_ymd_and_hms(2026, 12, 27, 6, 30, 0).unwrap(),
+        scope: ProjectionScope::Global,
+        turns: 5,
+        before_per_turn: PromptBudgetBreakdown {
+            mcp_schema_tokens: 44_439,
+            skill_index_tokens: 14_268,
+            rules_tokens: 9_432,
+            meta_tool_tokens: 0,
+            total_tokens: 68_139,
+        },
+        after_per_turn: PromptBudgetBreakdown {
+            mcp_schema_tokens: 0,
+            skill_index_tokens: 800,
+            rules_tokens: 9_716,
+            meta_tool_tokens: 288,
+            total_tokens: 10_804,
+        },
+        saved_per_turn: 57_335,
+        net_savings_ratio: 0.8414,
+        kv_cache_cost: KvCacheCostAnalysis {
+            cache_read_discount: 0.9,
+            eager_effective_tokens: 95_395,
+            dynamic_tools_mutation_effective_tokens: 340_695,
+            agy_lazy_effective_tokens: 15_126,
+            savings_vs_eager_ratio: 0.8414,
+            savings_vs_dynamic_mutation_ratio: 0.9556,
+        },
+        top_remaining_hogs: vec![TokenHogEntry {
+            category: TokenHogCategory::PluginRules,
+            name: "google-cloud-developer".to_string(),
+            item_count: 2,
+            tokens_per_turn: 4_094,
+            note: "enabled plugin rules/ injected verbatim every turn".to_string(),
+        }],
+        unhealthy_servers: vec![ServerHealthEntry {
+            server_name: "windows-mcp".to_string(),
+            consecutive_failures: 2,
+            circuit_open: true,
+            open_until_unix_ms: Some(1_798_355_000_000),
+            last_error: "program not found".to_string(),
+            last_failure_unix_ms: 1_798_353_200_000,
+        }],
+        warnings: vec![],
+    };
+
+    let val = serde_json::to_value(&report).unwrap();
+    assert_valid(&schema, &val, "PromptAuditReport");
+    let rt: PromptAuditReport = serde_json::from_value(val).unwrap();
+    assert_eq!(report, rt);
 }

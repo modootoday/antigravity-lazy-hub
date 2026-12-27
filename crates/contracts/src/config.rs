@@ -62,6 +62,14 @@ fn default_oauth_refresh_skew_sec() -> u64 {
     60
 }
 
+fn default_cb_threshold() -> u32 {
+    2
+}
+
+fn default_cb_cooldown_sec() -> u64 {
+    1800
+}
+
 /// Canonical configuration matching `schemas/config.schema.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -185,13 +193,19 @@ impl Default for LuaPolicyConfig {
     }
 }
 
-/// Lazy downstream MCP proxy limits.
+/// Lazy downstream MCP proxy limits and persistent indexing circuit-breaker settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct McpProxyConfig {
     pub idle_timeout_sec: u64,
     pub call_timeout_ms: u64,
     pub max_concurrent_servers: u32,
+    #[serde(default)]
+    pub ignore_servers: Vec<String>,
+    #[serde(default = "default_cb_threshold")]
+    pub circuit_breaker_threshold: u32,
+    #[serde(default = "default_cb_cooldown_sec")]
+    pub circuit_breaker_cooldown_sec: u64,
 }
 
 impl Default for McpProxyConfig {
@@ -200,6 +214,9 @@ impl Default for McpProxyConfig {
             idle_timeout_sec: 300,
             call_timeout_ms: 30_000,
             max_concurrent_servers: 8,
+            ignore_servers: Vec::new(),
+            circuit_breaker_threshold: default_cb_threshold(),
+            circuit_breaker_cooldown_sec: default_cb_cooldown_sec(),
         }
     }
 }
@@ -233,7 +250,8 @@ impl OfficialMarketplacePolicy {
     }
 }
 
-/// Protection, official marketplace policy, direct skill vaulting, and reparse-point link vaulting settings.
+/// Protection, official marketplace policy, direct skill vaulting, sub-plugin skill vaulting,
+/// and reparse-point link vaulting settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdapterProtectionConfig {
@@ -245,6 +263,10 @@ pub struct AdapterProtectionConfig {
     pub vault_direct_skills: bool,
     #[serde(default = "default_true")]
     pub vault_links: bool,
+    #[serde(default = "default_true")]
+    pub vault_plugin_skills: bool,
+    #[serde(default)]
+    pub vault_plugin_skills_exclude: Vec<String>,
     #[serde(default)]
     pub protected_plugins: Vec<String>,
     #[serde(default)]
@@ -258,6 +280,8 @@ impl Default for AdapterProtectionConfig {
             official_marketplace_policy: OfficialMarketplacePolicy::CapabilitiesOnly,
             vault_direct_skills: true,
             vault_links: true,
+            vault_plugin_skills: true,
+            vault_plugin_skills_exclude: Vec::new(),
             protected_plugins: Vec::new(),
             protected_servers: Vec::new(),
         }

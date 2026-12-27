@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod capabilities;
 pub mod frontmatter;
+pub mod health;
 pub mod manifest;
 pub mod scanner;
 
@@ -15,11 +16,12 @@ pub use cache::{
 };
 pub use capabilities::{
     detect_workspace_markers, discover_direct_skill_dirs, discover_direct_skill_links,
-    is_official_marketplace, load_agy_plugin_metadata, parse_agy_plugin_list_json,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, PluginExternalMeta,
-    OFFICIAL_MARKETPLACES,
+    discover_plugin_skill_vault_targets, is_official_marketplace, load_agy_plugin_metadata,
+    measure_plugin_rules_bytes, parse_agy_plugin_list_json, read_disabled_plugins_from_config,
+    scan_plugin_capabilities, PluginExternalMeta, OFFICIAL_MARKETPLACES,
 };
 pub use frontmatter::{parse_skill_markdown, SkillFrontmatter};
+pub use health::{ServerHealthStore, SERVER_HEALTH_FILENAME};
 pub use manifest::{
     parse_mcp_config, parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest,
     ManifestFilter, ParsedMcpServer,

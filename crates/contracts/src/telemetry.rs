@@ -1,9 +1,11 @@
 use crate::catalog::{CatalogItemKind, PinTier};
+use crate::snapshot::ProjectionScope;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 pub const OPTIMIZATION_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const AUDIT_REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Detailed token accounting breakdown inside a telemetry report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,4 +121,79 @@ pub struct OptimizationPlan {
     pub inversion_detected: bool,
     pub baseline_net_savings_ratio: f64,
     pub recommendations: Vec<OptimizationRecommendation>,
+}
+
+/// Real per-turn Antigravity system-prompt token breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptBudgetBreakdown {
+    pub mcp_schema_tokens: u64,
+    pub skill_index_tokens: u64,
+    pub rules_tokens: u64,
+    pub meta_tool_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Multi-turn KV-Cache-adjusted effective token cost analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvCacheCostAnalysis {
+    pub cache_read_discount: f64,
+    pub eager_effective_tokens: u64,
+    pub dynamic_tools_mutation_effective_tokens: u64,
+    pub agy_lazy_effective_tokens: u64,
+    pub savings_vs_eager_ratio: f64,
+    pub savings_vs_dynamic_mutation_ratio: f64,
+}
+
+/// Category of a remaining system-prompt token hog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenHogCategory {
+    PluginSkills,
+    PluginRules,
+    McpServer,
+    DirectSkill,
+}
+
+/// Ranked entry identifying a top remaining per-turn system-prompt token consumer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenHogEntry {
+    pub category: TokenHogCategory,
+    pub name: String,
+    pub item_count: usize,
+    pub tokens_per_turn: u64,
+    pub note: String,
+}
+
+/// Secret-free indexing health / circuit-breaker entry for a downstream MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerHealthEntry {
+    pub server_name: String,
+    pub consecutive_failures: u32,
+    pub circuit_open: bool,
+    #[serde(default)]
+    pub open_until_unix_ms: Option<u64>,
+    pub last_error: String,
+    pub last_failure_unix_ms: u64,
+}
+
+/// Canonical prompt & KV-Cache audit report matching `schemas/audit-report.schema.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptAuditReport {
+    pub schema_version: u32,
+    pub generated_at: DateTime<Utc>,
+    pub scope: ProjectionScope,
+    pub turns: u64,
+    pub before_per_turn: PromptBudgetBreakdown,
+    pub after_per_turn: PromptBudgetBreakdown,
+    pub saved_per_turn: i64,
+    pub net_savings_ratio: f64,
+    pub kv_cache_cost: KvCacheCostAnalysis,
+    pub top_remaining_hogs: Vec<TokenHogEntry>,
+    pub unhealthy_servers: Vec<ServerHealthEntry>,
+    pub warnings: Vec<String>,
 }

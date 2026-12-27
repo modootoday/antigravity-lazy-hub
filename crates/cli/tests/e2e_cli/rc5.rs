@@ -33,6 +33,8 @@ pub fn run_all() {
     test_auth_status_secret_free_and_logout();
     e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore();
     e2e_rc7_global_index_visible_from_different_workspace();
+    e2e_rc8_subplugin_skill_vault_audit_and_restore();
+    e2e_rc8_index_circuit_breaker_opens_and_force_resets();
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,4 +1537,180 @@ fn e2e_rc7_global_index_visible_from_different_workspace() {
         .find(|item| item["id"] == "mcp:global-mock:live_echo")
         .expect("expected global-mock:live_echo to be visible from workspace-b");
     assert!(echo["input_schema"].is_object());
+}
+
+fn e2e_rc8_subplugin_skill_vault_audit_and_restore() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    let global_root = fake_home.join(".gemini").join("config");
+    let cf = global_root.join("plugins").join("cloudflare");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(cf.join("rules")).unwrap();
+    fs::create_dir_all(cf.join("skills").join("wrangler")).unwrap();
+    fs::create_dir_all(cf.join("skills").join("d1")).unwrap();
+
+    let auth_bytes = b"{\"providers\":[\"cloudflare\"]}\n";
+    let rules_bytes = b"# Cloudflare rules injected every turn\n";
+    let wrangler_bytes =
+        b"---\nname: wrangler\ndescription: Deploy Cloudflare Workers via wrangler CLI.\n---\n# Wrangler\n";
+    let d1_bytes = b"---\nname: d1\ndescription: Manage Cloudflare D1 SQL databases.\n---\n# D1\n";
+
+    fs::write(cf.join("plugin.json"), b"{\"name\":\"cloudflare\"}\n").unwrap();
+    fs::write(cf.join("auth.json"), auth_bytes).unwrap();
+    fs::write(cf.join("rules").join("AGENTS.md"), rules_bytes).unwrap();
+    fs::write(
+        cf.join("skills").join("wrangler").join("SKILL.md"),
+        wrangler_bytes,
+    )
+    .unwrap();
+    fs::write(cf.join("skills").join("d1").join("SKILL.md"), d1_bytes).unwrap();
+    fs::write(global_root.join("config.json"), b"{\"plugins\":{}}\n").unwrap();
+    fs::write(
+        global_root.join("mcp_config.json"),
+        b"{\"mcpServers\":{}}\n",
+    )
+    .unwrap();
+
+    let root_str = global_root.to_string_lossy().into_owned();
+    let sync_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["sync", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run sync");
+    assert!(
+        sync_out.status.success(),
+        "rc8 sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    // Plugin stays enabled with auth.json and rules untouched; skills vaulted.
+    assert!(cf.join("auth.json").is_file());
+    assert!(cf.join("rules").join("AGENTS.md").is_file());
+    assert!(!cf.join("skills").join("wrangler").exists());
+    assert!(!cf.join("skills").join("d1").exists());
+    let live_cfg: Value =
+        serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
+    assert_ne!(live_cfg["plugins"]["cloudflare"]["enabled"], json!(false));
+
+    // Vaulted plugin skills are hydrated under canonical skill:<plugin>:<name> IDs.
+    let find_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["find", "wrangler", "--kind", "skill"])
+        .output()
+        .expect("find wrangler");
+    assert!(find_out.status.success());
+    let find_json: Value = serde_json::from_slice(&find_out.stdout).unwrap();
+    assert!(
+        find_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "skill:cloudflare:wrangler"),
+        "expected skill:cloudflare:wrangler in {find_json}"
+    );
+
+    // `agy-lazy audit` validates against Draft 2020-12 audit-report.schema.json.
+    let audit_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["audit", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run audit");
+    assert!(
+        audit_out.status.success(),
+        "audit failed: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let audit_schema = load_schema("audit-report.schema.json");
+    let audit_validator =
+        jsonschema::draft202012::new(&audit_schema).expect("compile audit schema");
+    assert!(
+        audit_validator.is_valid(&audit),
+        "audit report failed schema validation: {audit}"
+    );
+    assert!(
+        audit["before_per_turn"]["skill_index_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(audit["after_per_turn"]["skill_index_tokens"], json!(0));
+    assert!(audit["after_per_turn"]["rules_tokens"].as_u64().unwrap() > 0);
+
+    // Restore brings every plugin skill back bit-for-bit.
+    let restore_out = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["restore", "--scope", "global", "--config-root", &root_str])
+        .output()
+        .expect("run restore");
+    assert!(restore_out.status.success());
+    assert_eq!(fs::read(cf.join("auth.json")).unwrap(), auth_bytes);
+    assert_eq!(
+        fs::read(cf.join("rules").join("AGENTS.md")).unwrap(),
+        rules_bytes
+    );
+    assert_eq!(
+        fs::read(cf.join("skills").join("wrangler").join("SKILL.md")).unwrap(),
+        wrangler_bytes
+    );
+    assert_eq!(
+        fs::read(cf.join("skills").join("d1").join("SKILL.md")).unwrap(),
+        d1_bytes
+    );
+}
+
+fn e2e_rc8_index_circuit_breaker_opens_and_force_resets() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    let global_root = fake_home.join(".gemini").join("config");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&global_root).unwrap();
+
+    fs::write(
+        global_root.join("mcp_config.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "missing-bin": {
+                    "command": "definitely-nonexistent-binary-agy-lazy-rc8",
+                    "args": []
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // First 2 failures open the circuit (default threshold = 2).
+    for attempt in 1..=2 {
+        let out = cmd_with_fake_home(&workspace, None, &fake_home)
+            .args(["index", "--server", "missing-bin"])
+            .output()
+            .expect("index fail attempt");
+        assert!(out.status.success());
+        let s: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            s["failed_servers"],
+            json!(["missing-bin"]),
+            "attempt {attempt}"
+        );
+        assert_eq!(s["skipped_circuit_open"], json!(0));
+    }
+
+    // 3rd call skips via open circuit without failing.
+    let out3 = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["index", "--server", "missing-bin"])
+        .output()
+        .expect("index skipped");
+    assert!(out3.status.success());
+    let s3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(s3["skipped_circuit_open"], json!(1));
+    assert_eq!(s3["failed_servers"], json!([]));
+
+    // `--force` bypasses open circuit and probes again.
+    let out4 = cmd_with_fake_home(&workspace, None, &fake_home)
+        .args(["index", "--server", "missing-bin", "--force"])
+        .output()
+        .expect("index force");
+    assert!(out4.status.success());
+    let s4: Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert_eq!(s4["skipped_circuit_open"], json!(0));
+    assert_eq!(s4["failed_servers"], json!(["missing-bin"]));
 }
