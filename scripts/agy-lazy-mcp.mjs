@@ -63,17 +63,38 @@ const PLUGIN_MANIFEST_CANDIDATES = [
   path.resolve(__dirname, "..", "plugin.json"),
 ];
 
-function readPluginVersion() {
-  const manifestPath = PLUGIN_MANIFEST_CANDIDATES.find((candidate) =>
-    fs.existsSync(candidate),
-  );
-  if (!manifestPath) {
-    throw new Error(
-      `Missing plugin.json manifest (checked ${PLUGIN_MANIFEST_CANDIDATES.join(", ")}).`,
-    );
+function readPluginVersion(previousVersion = null) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (const candidate of PLUGIN_MANIFEST_CANDIDATES) {
+      try {
+        const text = fs.readFileSync(candidate, "utf8");
+        const manifest = JSON.parse(text);
+        if (
+          manifest &&
+          typeof manifest.version === "string" &&
+          SEMVER_RE.test(manifest.version)
+        ) {
+          return manifest.version;
+        }
+      } catch (err) {
+        if (
+          err instanceof SyntaxError ||
+          (err && typeof err === "object" && err.code === "ENOENT")
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (attempt < 2) {
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      } catch {
+        // Ignore if SharedArrayBuffer is unavailable.
+      }
+    }
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  return assertValidVersion(manifest.version);
+  return previousVersion ?? null;
 }
 
 export function assertValidVersion(version) {
@@ -339,20 +360,78 @@ export function findOnPath({
   return null;
 }
 
+function validateHttpsResponseUrl(requestUrl, res) {
+  if (
+    typeof requestUrl === "string" &&
+    requestUrl.startsWith("https://") &&
+    typeof res.url === "string" &&
+    res.url.length > 0 &&
+    !res.url.startsWith("https://")
+  ) {
+    throw new Error(
+      `Refusing non-HTTPS redirect from ${requestUrl} to ${res.url}`,
+    );
+  }
+}
+
+async function closeWriteStream(stream) {
+  if (!stream || stream.closed) {
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, 500);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    stream.once("close", done);
+    if (!stream.destroyed) {
+      stream.destroy();
+    } else {
+      setImmediate(done);
+    }
+  });
+}
+
 async function downloadText(url) {
-  const res = await fetch(url, { redirect: "follow" });
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(30_000),
+  });
+  validateHttpsResponseUrl(url, res);
   if (!res.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
   }
   return res.text();
 }
 
-async function downloadFile(url, destPath) {
-  const res = await fetch(url, { redirect: "follow" });
+async function downloadFile(url, destPath, onStreamCreated = null) {
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(30_000),
+  });
+  validateHttpsResponseUrl(url, res);
   if (!res.ok || !res.body) {
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
-  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(destPath));
+  const writeStream = fs.createWriteStream(destPath);
+  if (typeof onStreamCreated === "function") {
+    onStreamCreated(writeStream);
+  }
+  try {
+    await pipeline(Readable.fromWeb(res.body), writeStream);
+  } catch (err) {
+    await closeWriteStream(writeStream);
+    throw err;
+  }
 }
 
 function runCommand(command, args) {
@@ -407,7 +486,7 @@ export async function ensureBinary({
   env = process.env,
   platform = process.platform,
   arch = process.arch,
-  version = readPluginVersion(),
+  version,
 } = {}) {
   if (Object.hasOwn(env, "AGY_LAZY_BIN")) {
     const override = env.AGY_LAZY_BIN?.trim() ?? "";
@@ -423,9 +502,18 @@ export async function ensureBinary({
     return override;
   }
 
+  const resolvedVersion =
+    version !== undefined ? assertValidVersion(version) : readPluginVersion();
   const fromPath = findOnPath({ env, platform });
-  if (fromPath && binaryMatchesVersion(fromPath, version)) {
-    return fromPath;
+  if (fromPath) {
+    if (!resolvedVersion || binaryMatchesVersion(fromPath, resolvedVersion)) {
+      return fromPath;
+    }
+  }
+  if (!resolvedVersion) {
+    throw new Error(
+      `Missing or invalid plugin.json manifest (checked ${PLUGIN_MANIFEST_CANDIDATES.join(", ")}).`,
+    );
   }
 
   const targetInfo = resolveTarget({
@@ -433,7 +521,7 @@ export async function ensureBinary({
     arch,
     libc: env.AGY_LAZY_LIBC,
   });
-  const asset = buildReleaseAsset(version, targetInfo);
+  const asset = buildReleaseAsset(resolvedVersion, targetInfo);
   const cacheRoot = getCacheDir({ env, platform });
   const installDir = path.join(cacheRoot, asset.tag, targetInfo.target);
   const binaryPath = path.join(installDir, targetInfo.binaryName);
@@ -445,6 +533,7 @@ export async function ensureBinary({
 
   await fsp.mkdir(cacheRoot, { recursive: true });
   const tempDir = await fsp.mkdtemp(path.join(cacheRoot, "tmp-"));
+  let activeWriteStream = null;
 
   try {
     const archivePath = path.join(tempDir, asset.archiveName);
@@ -454,10 +543,19 @@ export async function ensureBinary({
     process.stderr.write(
       `[agy-lazy] Downloading ${asset.archiveName} (${asset.tag})...\n`,
     );
-    const [checksumsText] = await Promise.all([
+    const [checksumResult, archiveResult] = await Promise.allSettled([
       downloadText(asset.checksumsUrl),
-      downloadFile(asset.archiveUrl, archivePath),
+      downloadFile(asset.archiveUrl, archivePath, (stream) => {
+        activeWriteStream = stream;
+      }),
     ]);
+    if (checksumResult.status === "rejected") {
+      throw checksumResult.reason;
+    }
+    if (archiveResult.status === "rejected") {
+      throw archiveResult.reason;
+    }
+    const checksumsText = checksumResult.value;
 
     process.stderr.write(
       `[agy-lazy] Verifying SHA-256 for ${asset.archiveName}...\n`,
@@ -499,6 +597,7 @@ export async function ensureBinary({
 
     return binaryPath;
   } finally {
+    await closeWriteStream(activeWriteStream);
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 }
@@ -827,6 +926,21 @@ export async function runFixedLoader({
       }
     }
   } finally {
+    if (
+      handoffState.activeChild &&
+      handoffState.activeChild.exitCode === null &&
+      handoffState.activeChild.signalCode === null
+    ) {
+      if (typeof currentMod?.stopChildGracefully === "function") {
+        await currentMod.stopChildGracefully(handoffState.activeChild, 500);
+      } else {
+        try {
+          handoffState.activeChild.kill("SIGKILL");
+        } catch {
+          // Ignore already-exited errors.
+        }
+      }
+    }
     for (const [sig, handler] of signalHandlers) {
       process.removeListener(sig, handler);
     }

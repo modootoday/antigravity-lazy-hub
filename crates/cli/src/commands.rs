@@ -1,6 +1,7 @@
 use crate::runtime::{
-    build_policy_engine, is_self_server, load_and_validate_config, load_raw_and_validate_config,
-    resolve_oauth_auth_dir, AppRuntime, DEFAULT_CONFIG_ROOT_REL,
+    build_policy_engine, default_global_config_dir, is_self_server, load_and_validate_config,
+    load_raw_and_validate_config, resolve_oauth_auth_dir, AppRuntime, DEFAULT_CACHE_REL,
+    DEFAULT_CONFIG_ROOT_REL,
 };
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, AuthServerStatus, CatalogItem,
@@ -13,9 +14,10 @@ use agy_lazy_contracts::{
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, detect_workspace_markers, discover_direct_skill_dirs,
-    discover_direct_skill_links, discover_plugin_skill_vault_targets, load_agy_plugin_metadata,
-    measure_plugin_rules_bytes, read_disabled_plugins_from_config, scan_plugin_capabilities,
-    CacheLookup, SchemaCache, ServerHealthStore,
+    discover_direct_skill_links, discover_plugin_skill_vault_targets, is_plugin_manifest_disabled,
+    load_agy_plugin_metadata, measure_plugin_rules_bytes, parse_mcp_config_detailed,
+    read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
+    ServerHealthStore,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions, OAuthBroker};
 use agy_lazy_telemetry::{
@@ -62,6 +64,7 @@ pub async fn run_index(
     server_filter: Option<String>,
     force: bool,
     allowed_servers: Option<&BTreeSet<String>>,
+    config_root_override: Option<&Path>,
 ) -> Result<IndexSummary, AgyLazyError> {
     let targets: Vec<&McpServerConfig> = app
         .servers
@@ -109,7 +112,11 @@ pub async fn run_index(
             continue;
         }
         let scope = cache_scope_for_source(&server.source);
-        let cache_dir = app.cache_dir_for_scope(&scope);
+        let cache_dir = if let Some(override_root) = config_root_override {
+            override_root.join(DEFAULT_CACHE_REL)
+        } else {
+            app.cache_dir_for_scope(&scope)
+        };
         let health = ServerHealthStore::new(cache_dir.clone());
         if !force {
             if let Some(open) = health.is_circuit_open(&server.name, now_ms) {
@@ -182,26 +189,6 @@ pub fn run_sync(
         use_external_meta,
     )?;
     adapter.sync(&plan)
-}
-
-pub fn compute_proxy_server_names(
-    app: &AppRuntime,
-    scope: ProjectionScope,
-    config_root_override: Option<PathBuf>,
-) -> Result<BTreeSet<String>, AgyLazyError> {
-    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
-    let config_root = app.resolve_config_root(scope, config_root_override)?;
-    let adapter = app.adapter(config_root.clone(), scope);
-    let prev_inventory = adapter.load_inventory()?;
-    let plan = build_projection_plan(
-        app,
-        scope,
-        &config_root,
-        prev_inventory.as_ref(),
-        use_external_meta,
-    )?;
-    let report = adapter.dry_run_sync(&plan)?;
-    Ok(report.would_proxy_servers.into_iter().collect())
 }
 
 pub fn run_sync_dry_run(
@@ -543,20 +530,64 @@ pub fn run_report(
 pub fn run_doctor(
     workspace: PathBuf,
     explicit_config: Option<PathBuf>,
+    scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Value {
     let mut checks = Vec::new();
     let mut all_ok = true;
 
     let version = env!("CARGO_PKG_VERSION");
-    let config_root =
-        config_root_override.unwrap_or_else(|| workspace.join(DEFAULT_CONFIG_ROOT_REL));
+    let config_root = config_root_override
+        .or_else(|| match scope {
+            ProjectionScope::Global => default_global_config_dir(),
+            ProjectionScope::Workspace => Some(workspace.join(DEFAULT_CONFIG_ROOT_REL)),
+        })
+        .unwrap_or_else(|| workspace.join(DEFAULT_CONFIG_ROOT_REL));
 
-    // 1. Meta-tool definition token overhead check.
+    // 1. Config validation + Lua policy sandbox check.
+    let loaded = load_and_validate_config(&workspace, explicit_config);
+    let (config_ok, config_detail, lua_ok, lua_detail, custom_meta_limit, adapter_cfg) =
+        match loaded {
+            Ok(cfg) => {
+                let meta_limit = cfg.config.pinning.max_meta_tool_tokens;
+                let lua_res = build_policy_engine(&cfg.config.lua_policy);
+                let (l_ok, l_msg) = match lua_res {
+                    Ok(_) => (
+                        true,
+                        if cfg.config.lua_policy.script_path.is_some()
+                            && cfg.config.lua_policy.enabled
+                        {
+                            "Lua 5.4 policy script compiled inside sandbox".to_string()
+                        } else {
+                            "Lua 5.4 policy disabled (no script configured)".to_string()
+                        },
+                    ),
+                    Err(err) => (false, err.message),
+                };
+                let msg = match cfg.path {
+                    Some(ref p) => format!("loaded {}", p.display()),
+                    None => "using built-in default configuration".to_string(),
+                };
+                (true, msg, l_ok, l_msg, meta_limit, cfg.config.adapter)
+            }
+            Err(err) => (
+                false,
+                format!("{}: {}", err.code.as_str(), err.message),
+                false,
+                "skipped due to invalid config".to_string(),
+                400,
+                agy_lazy_contracts::AdapterConfig::default(),
+            ),
+        };
+    if !config_ok || !lua_ok {
+        all_ok = false;
+    }
+
+    // 2. Meta-tool definition token overhead check (using configured limit).
     let defs = meta_tool_definitions();
     let defs_json = serde_json::to_string(&defs).unwrap_or_else(|_| "[]".to_string());
     let meta_tokens = estimate_tokens_conservative(&defs_json);
-    let meta_budget_ok = defs.len() == 3 && meta_tokens < 400;
+    let meta_budget_ok = defs.len() == 3 && meta_tokens < custom_meta_limit;
     if !meta_budget_ok {
         all_ok = false;
     }
@@ -565,44 +596,8 @@ pub fn run_doctor(
         "ok": meta_budget_ok,
         "tool_count": defs.len(),
         "estimated_tokens": meta_tokens,
-        "limit": 400
+        "limit": custom_meta_limit
     }));
-
-    // 2. Config validation + Lua policy sandbox check.
-    let loaded = load_and_validate_config(&workspace, explicit_config);
-    let (config_ok, config_detail, lua_ok, lua_detail, custom_meta_limit) = match loaded {
-        Ok(cfg) => {
-            let meta_limit = cfg.config.pinning.max_meta_tool_tokens;
-            let lua_res = build_policy_engine(&cfg.config.lua_policy);
-            let (l_ok, l_msg) = match lua_res {
-                Ok(_) => (
-                    true,
-                    if cfg.config.lua_policy.script_path.is_some() && cfg.config.lua_policy.enabled
-                    {
-                        "Lua 5.4 policy script compiled inside sandbox".to_string()
-                    } else {
-                        "Lua 5.4 policy disabled (no script configured)".to_string()
-                    },
-                ),
-                Err(err) => (false, err.message),
-            };
-            let msg = match cfg.path {
-                Some(ref p) => format!("loaded {}", p.display()),
-                None => "using built-in default configuration".to_string(),
-            };
-            (true, msg, l_ok, l_msg, meta_limit)
-        }
-        Err(err) => (
-            false,
-            format!("{}: {}", err.code.as_str(), err.message),
-            false,
-            "skipped due to invalid config".to_string(),
-            400,
-        ),
-    };
-    if !config_ok || !lua_ok || meta_tokens >= custom_meta_limit {
-        all_ok = false;
-    }
     checks.push(json!({
         "name": "config",
         "ok": config_ok,
@@ -620,6 +615,7 @@ pub fn run_doctor(
     checks.push(json!({
         "name": "discovery_roots",
         "ok": true,
+        "scope": scope.as_str(),
         "workspace_exists": workspace.is_dir(),
         "config_root": config_root.display().to_string(),
         "config_root_exists": config_root.is_dir(),
@@ -627,15 +623,38 @@ pub fn run_doctor(
         "mcp_config_exists": mcp_config_file.is_file()
     }));
 
-    // 4. Indexing circuit-breaker health summary (informational).
+    // 4. Snapshot & vault SHA-256 integrity verification (when snapshot.json exists).
+    let adapter = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
+        config_root.clone(),
+        &adapter_cfg,
+        scope,
+    );
+    match adapter.verify_snapshot_integrity() {
+        Ok((entries, vault_entries, vault_links)) => {
+            checks.push(json!({
+                "name": "snapshot_integrity",
+                "ok": true,
+                "entries": entries,
+                "vault_entries": vault_entries,
+                "vault_links": vault_links
+            }));
+        }
+        Err(err) => {
+            all_ok = false;
+            checks.push(json!({
+                "name": "snapshot_integrity",
+                "ok": false,
+                "error": format!("{}: {}", err.code.as_str(), err.message)
+            }));
+        }
+    }
+
+    // 5. Indexing circuit-breaker health summary (informational).
     let now_ms = current_unix_ms();
     let mut open_circuits: Vec<String> = Vec::new();
-    let mut health_dirs = vec![workspace.join(crate::runtime::DEFAULT_CACHE_REL)];
-    if let Some(global_root) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".gemini").join("config"))
-    {
-        health_dirs.push(global_root.join(crate::runtime::DEFAULT_CACHE_REL));
+    let mut health_dirs = vec![workspace.join(DEFAULT_CACHE_REL)];
+    if let Some(global_root) = default_global_config_dir() {
+        health_dirs.push(global_root.join(DEFAULT_CACHE_REL));
     }
     for dir in health_dirs {
         for entry in ServerHealthStore::new(dir).list_unhealthy(now_ms) {
@@ -654,6 +673,7 @@ pub fn run_doctor(
     json!({
         "ok": all_ok,
         "version": version,
+        "scope": scope.as_str(),
         "workspace": workspace.display().to_string(),
         "checks": checks
     })
@@ -666,7 +686,7 @@ pub fn run_audit(
     config_root_override: Option<PathBuf>,
     turns_override: Option<u64>,
 ) -> Result<PromptAuditReport, AgyLazyError> {
-    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let config_root = app.resolve_config_root(scope, config_root_override.clone())?;
     let adapter = app.adapter(config_root.clone(), scope);
     let inv_opt = adapter.load_inventory()?;
     let turns = turns_override
@@ -678,7 +698,7 @@ pub fn run_audit(
     let defs_json = serde_json::to_string(&defs).unwrap_or_else(|_| "[]".to_string());
     let meta_tokens = estimate_tokens_conservative(&defs_json);
 
-    let plugin_disabled: BTreeSet<String> = read_disabled_plugins_from_config(&config_root)
+    let mut plugin_disabled: BTreeSet<String> = read_disabled_plugins_from_config(&config_root)
         .into_iter()
         .collect();
     let agy_lazy_disabled: BTreeSet<String> = inv_opt
@@ -688,13 +708,34 @@ pub fn run_audit(
 
     // All plugins that exist under config_root/plugins/.
     let mut all_plugin_names: Vec<String> = Vec::new();
+    let mut warnings = Vec::new();
     let plugins_dir = config_root.join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(name) = entry.file_name().to_str() {
-                    all_plugin_names.push(name.to_string());
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                #[cfg(windows)]
+                let is_link = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+                };
+                #[cfg(not(windows))]
+                let is_link = meta.file_type().is_symlink();
+                if is_link && path.join("skills").exists() && !name.eq_ignore_ascii_case("agy-lazy")
+                {
+                    warnings.push(format!(
+                        "skipped junction/symlink plugin '{name}' skills to protect external repo"
+                    ));
                 }
+            }
+            if path.is_dir() {
+                if is_plugin_manifest_disabled(&path) {
+                    plugin_disabled.insert(name.clone());
+                }
+                all_plugin_names.push(name);
             }
         }
     }
@@ -766,6 +807,15 @@ pub fn run_audit(
                     ids.insert(format!("skill:{}", v.name));
                 }
             }
+            for link in &inv.vaulted_links {
+                let norm = link.relative_path.replace('\\', "/");
+                if let Some(dir) = norm.strip_prefix("skills/") {
+                    let clean = dir.trim_end_matches('/');
+                    if !clean.is_empty() {
+                        ids.insert(format!("skill:{clean}"));
+                    }
+                }
+            }
             ids
         })
         .unwrap_or_default();
@@ -774,10 +824,23 @@ pub fn run_audit(
         ProjectionScope::Global => "global",
         ProjectionScope::Workspace => "workspace",
     };
-    let all_skills = inv_opt
-        .as_ref()
-        .map(|inv| inv.skills.as_slice())
-        .unwrap_or(app.skills.as_slice());
+    // Merge inventory skills with live discovered skills (dedup by id) so post-sync additions
+    // and removals are reflected accurately.
+    let mut merged_skills: Vec<agy_lazy_contracts::SkillDescriptor> = Vec::new();
+    let mut seen_skill_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(inv) = inv_opt.as_ref() {
+        for skill in &inv.skills {
+            if seen_skill_ids.insert(skill.id.clone()) {
+                merged_skills.push(skill.clone());
+            }
+        }
+    }
+    for skill in &app.skills {
+        if seen_skill_ids.insert(skill.id.clone()) {
+            merged_skills.push(skill.clone());
+        }
+    }
+    let all_skills = merged_skills.as_slice();
 
     let mut before_skill_index_tokens = 0u64;
     let mut after_skill_index_tokens = 0u64;
@@ -883,37 +946,95 @@ pub fn run_audit(
         entry.1 = entry.1.saturating_add(tok);
     }
 
-    // Any server still actively present in live top-level mcp_config.json (not disabled) counts toward after_mcp_tokens.
+    // Count active MCP servers from BOTH top-level `mcp_config.json` AND every enabled plugin's
+    // `mcp_config.json` (excluding `agy-lazy` and disabled plugins).
     let mut after_mcp_tokens = 0u64;
+    let mut seen_active_servers: BTreeSet<String> = BTreeSet::new();
+    let mut unindexed_servers: Vec<String> = Vec::new();
+    let mut record_active_server = |name: &str, note: &str| {
+        if !seen_active_servers.insert(name.to_string()) {
+            return;
+        }
+        if let Some((cnt, tok)) = mcp_tokens_by_server.get(name) {
+            after_mcp_tokens = after_mcp_tokens.saturating_add(*tok);
+            hogs.push(PromptAuditCalculator::hog(
+                TokenHogCategory::McpServer,
+                name.to_string(),
+                *cnt,
+                *tok,
+                note.to_string(),
+            ));
+        } else {
+            unindexed_servers.push(name.to_string());
+        }
+    };
+
     let live_mcp_path = config_root.join("mcp_config.json");
     if let Ok(raw) = fs::read_to_string(&live_mcp_path) {
         if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) {
             if let Some(Value::Object(servers)) = root.get("mcpServers") {
                 for (name, spec) in servers {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
+                        || name == "agy-lazy"
+                        || name == "agy-lazy_hub"
+                        || name == "hub"
+                    {
                         continue;
                     }
-                    if let Some((cnt, tok)) = mcp_tokens_by_server.get(name) {
-                        after_mcp_tokens = after_mcp_tokens.saturating_add(*tok);
-                        hogs.push(PromptAuditCalculator::hog(
-                            TokenHogCategory::McpServer,
-                            name.clone(),
-                            *cnt,
-                            *tok,
-                            "eagerly loaded top-level MCP server".to_string(),
-                        ));
+                    record_active_server(name, "eagerly loaded top-level MCP server");
+                }
+            }
+        }
+    }
+
+    for pname in &enabled_plugins {
+        if pname.eq_ignore_ascii_case("agy-lazy") {
+            continue;
+        }
+        let pdir = plugins_dir.join(pname);
+        for rel in ["mcp_config.json", ".antigravity-plugin/mcp_config.json"] {
+            let mcp_file = pdir.join(rel);
+            if !mcp_file.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&mcp_file) {
+                if let Ok(parsed) = parse_mcp_config_detailed(
+                    &raw,
+                    &format!("{scope_prefix}:plugin:{pname}"),
+                    Some(&pdir),
+                ) {
+                    for srv in parsed {
+                        if is_self_server(&srv.config) {
+                            continue;
+                        }
+                        record_active_server(
+                            &srv.config.name,
+                            &format!("active plugin '{pname}' MCP server (not proxied)"),
+                        );
                     }
                 }
             }
         }
     }
 
-    let health_dir = match scope {
-        ProjectionScope::Global => config_root.join(crate::runtime::DEFAULT_CACHE_REL),
-        ProjectionScope::Workspace => app.cache_dir(),
+    if !unindexed_servers.is_empty() {
+        unindexed_servers.sort();
+        warnings.push(format!(
+            "{} active MCP server(s) have 0 cached tool schemas (unindexed or auth-required): {}",
+            unindexed_servers.len(),
+            unindexed_servers.join(", ")
+        ));
+    }
+
+    let health_dir = if let Some(override_root) = config_root_override {
+        override_root.join(DEFAULT_CACHE_REL)
+    } else {
+        match scope {
+            ProjectionScope::Global => config_root.join(DEFAULT_CACHE_REL),
+            ProjectionScope::Workspace => app.cache_dir(),
+        }
     };
     let unhealthy_servers = ServerHealthStore::new(health_dir).list_unhealthy(now_ms);
-    let mut warnings = Vec::new();
     if inv_opt.is_none() {
         warnings.push(
             "no active inventory.json found for this scope; run `agy-lazy sync` to apply projection"

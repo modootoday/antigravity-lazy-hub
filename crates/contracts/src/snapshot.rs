@@ -11,12 +11,12 @@ pub const INVENTORY_SCHEMA_VERSION: u32 = 1;
 /// Validates a UTC timestamp snapshot identifier (`YYYYMMDDTHHMMSSmmmZ` with optional `-NN`..`-NNNN` suffix).
 pub fn validate_snapshot_id(id: &str) -> Result<(), AgyLazyError> {
     let bytes = id.as_bytes();
-    let base_ok = bytes.len() >= 18
+    let base_ok = bytes.len() >= 19
         && bytes[..8].iter().all(|b| b.is_ascii_digit())
         && bytes[8] == b'T'
         && bytes[9..18].iter().all(|b| b.is_ascii_digit())
         && bytes[18] == b'Z';
-    if bytes.len() < 19 || !base_ok {
+    if !base_ok {
         return Err(AgyLazyError::new(
             ErrorCode::AdapterSnapshotInvalid,
             format!("invalid snapshot_id '{id}': expected YYYYMMDDTHHMMSSmmmZ[-NN]"),
@@ -304,7 +304,7 @@ impl ManagedInventory {
                     "inventory disabled_plugins entry must not be empty",
                 ));
             }
-            if plugin == "agy-lazy" {
+            if plugin.eq_ignore_ascii_case("agy-lazy") {
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
                     "self-plugin 'agy-lazy' must never appear in disabled_plugins",
@@ -670,4 +670,17 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_snapshot_id_rejects_18_char_timestamp_without_panic() {
+        let err = validate_snapshot_id("20261227T064132000").unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(validate_snapshot_id("20261227T064132000Z").is_ok());
+        assert!(validate_snapshot_id("20261227T064132000Z-01").is_ok());
+    }
 }

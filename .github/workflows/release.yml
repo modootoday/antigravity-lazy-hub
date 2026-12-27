@@ -89,6 +89,36 @@ jobs:
             echo "::error::.antigravity-plugin/plugin.json ($plug_ver) != Cargo.toml ($ws_version)"
             exit 1
           fi
+          if [ ! -f wrappers/shell/install.ps1 ]; then
+            echo "::error::Missing wrappers/shell/install.ps1"
+            exit 1
+          fi
+          ps1_ver="$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("wrappers/shell/install.ps1").read_text(encoding="utf-8")
+          m = re.search(r"^\s*\[string\]\$Version\s*=\s*\"([^\"]+)\"", text, re.M)
+          assert m, "Missing default $Version in wrappers/shell/install.ps1"
+          print(m.group(1))
+          ')"
+          if [ "$ps1_ver" != "$ws_version" ]; then
+            echo "::error::wrappers/shell/install.ps1 ($ps1_ver) != Cargo.toml ($ws_version)"
+            exit 1
+          fi
+          if [ ! -f wrappers/shell/install.sh ]; then
+            echo "::error::Missing wrappers/shell/install.sh"
+            exit 1
+          fi
+          sh_ver="$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("wrappers/shell/install.sh").read_text(encoding="utf-8")
+          m = re.search(r"^DEFAULT_VERSION=\"([^\"]+)\"", text, re.M)
+          assert m, "Missing DEFAULT_VERSION in wrappers/shell/install.sh"
+          print(m.group(1))
+          ')"
+          if [ "$sh_ver" != "$ws_version" ]; then
+            echo "::error::wrappers/shell/install.sh ($sh_ver) != Cargo.toml ($ws_version)"
+            exit 1
+          fi
           grep -q "## \[${tag_version}\]" CHANGELOG.md || {
             echo "::error::CHANGELOG.md missing heading '## [${tag_version}]'"
             exit 1

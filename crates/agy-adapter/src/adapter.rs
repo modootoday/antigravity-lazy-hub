@@ -1,6 +1,7 @@
 use crate::integrity::{
-    atomic_write_bytes, generate_snapshot_id, make_backup_filename, resolve_contained_path,
-    sha256_hex, validate_manifest_strict, validate_safe_relative_path, SNAPSHOT_HISTORY_DIR,
+    atomic_write_bytes, generate_snapshot_id, make_backup_filename, path_map_key,
+    resolve_contained_path, sha256_hex, validate_manifest_strict, validate_safe_relative_path,
+    verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::projection::{
     merge_disabled_mcp_servers, reconcile_global_config_baseline, render_projected_file,
@@ -96,11 +97,88 @@ impl AntigravityAdapter {
         &self.snapshot_dir
     }
 
+    /// Read-only integrity verification of active `snapshot.json`, all backup files,
+    /// and all vaulted files/blobs (SHA-256 + symlink checks).
+    /// Returns `(entry_count, vault_entry_count, vault_link_count)`.
+    pub fn verify_snapshot_integrity(&self) -> Result<(usize, usize, usize), AgyLazyError> {
+        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        if !manifest_path.is_file() {
+            return Ok((0, 0, 0));
+        }
+        let manifest_bytes = fs::read(&manifest_path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!(
+                    "failed to read snapshot manifest '{}': {err}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+        let manifest: SnapshotManifest =
+            serde_json::from_slice(&manifest_bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("malformed snapshot manifest: {err}"),
+                )
+            })?;
+        validate_manifest_strict(&manifest)?;
+
+        for entry in &manifest.entries {
+            if entry.original_exists {
+                let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!("missing backup_file for '{}'", entry.relative_path),
+                    )
+                })?;
+                let expected_sha = entry.sha256.as_deref().ok_or_else(|| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!("missing sha256 for '{}'", entry.relative_path),
+                    )
+                })?;
+                verify_no_symlink_ancestors(&self.snapshot_dir, backup_name)?;
+                let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
+                let bytes = fs::read(&backup_path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "missing or unreadable backup file '{}': {err}",
+                            backup_path.display()
+                        ),
+                    )
+                })?;
+                let actual_sha = sha256_hex(&bytes);
+                if actual_sha != expected_sha {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterChecksumMismatch,
+                        format!(
+                            "SHA-256 mismatch for backup '{backup_name}': expected {expected_sha}, got {actual_sha}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        verify_vault_for_restore(
+            &self.config_root,
+            &self.snapshot_dir,
+            &manifest.vault_entries,
+            true,
+        )?;
+
+        Ok((
+            manifest.entries.len(),
+            manifest.vault_entries.len(),
+            manifest.vault_links.len(),
+        ))
+    }
+
     fn validate_target_files(&self) -> Result<(), AgyLazyError> {
         let mut seen = HashSet::new();
         for rel in &self.target_files {
             validate_safe_relative_path(rel, "relative_path")?;
-            let key = rel.replace('\\', "/").to_ascii_lowercase();
+            let key = path_map_key(rel);
             if !seen.insert(key) {
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
@@ -140,6 +218,7 @@ impl AntigravityAdapter {
             Vec::with_capacity(manifest.entries.len());
 
         for entry in &manifest.entries {
+            verify_no_symlink_ancestors(&self.config_root, &entry.relative_path)?;
             let target_path = resolve_contained_path(&self.config_root, &entry.relative_path)?;
             if entry.original_exists {
                 let backup_name = entry.backup_file.as_deref().ok_or_else(|| {
@@ -155,6 +234,7 @@ impl AntigravityAdapter {
                     )
                 })?;
 
+                verify_no_symlink_ancestors(&self.snapshot_dir, backup_name)?;
                 let backup_path = resolve_contained_path(&self.snapshot_dir, backup_name)?;
                 let backup_bytes = fs::read(&backup_path).map_err(|err| {
                     AgyLazyError::new(
@@ -185,14 +265,51 @@ impl AntigravityAdapter {
             }
         }
 
+        // When restoring an older history snapshot while a newer active snapshot holds
+        // additional vaulted files or links, merge those extra entries into the restore
+        // plan so removing `vault/` never permanently destroys files vaulted after `manifest`.
+        let mut effective_vault_entries = manifest.vault_entries.clone();
+        let mut effective_vault_links = manifest.vault_links.clone();
+        let active_manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        if manifest_path != active_manifest_path && active_manifest_path.is_file() {
+            if let Ok(active_bytes) = fs::read(&active_manifest_path) {
+                if let Ok(active_manifest) =
+                    serde_json::from_slice::<SnapshotManifest>(&active_bytes)
+                {
+                    if validate_manifest_strict(&active_manifest).is_ok() {
+                        let mut seen_vault: HashSet<String> = effective_vault_entries
+                            .iter()
+                            .map(|ve| path_map_key(&ve.relative_path))
+                            .collect();
+                        for ve in active_manifest.vault_entries {
+                            let k = path_map_key(&ve.relative_path);
+                            if seen_vault.insert(k) {
+                                effective_vault_entries.push(ve);
+                            }
+                        }
+                        let mut seen_links: HashSet<String> = effective_vault_links
+                            .iter()
+                            .map(|vl| path_map_key(&vl.relative_path))
+                            .collect();
+                        for vl in active_manifest.vault_links {
+                            let k = path_map_key(&vl.relative_path);
+                            if seen_links.insert(k) {
+                                effective_vault_links.push(vl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let vault_restore_plan = verify_vault_for_restore(
             &self.config_root,
             &self.snapshot_dir,
-            &manifest.vault_entries,
+            &effective_vault_entries,
             self.verify_checksums_on_restore,
         )?;
         let link_restore_plan =
-            verify_vault_links_for_restore(&self.config_root, &manifest.vault_links)?;
+            verify_vault_links_for_restore(&self.config_root, &effective_vault_links)?;
 
         // Phase 2: apply all verified restores, clean up projected files that did not exist
         // before sync, and restore vaulted skill directories and links.
@@ -589,49 +706,34 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
-        // Write new immutable timestamped backups only after all projections succeed.
-        for (backup_path, bytes) in pending_backups {
-            atomic_write_bytes(&backup_path, &bytes)?;
-        }
-
-        // Copy and SHA-256 verify all vaulted files BEFORE writing manifests or removing originals.
-        write_and_verify_vault(&vault_plans)?;
-
+        // Build and strictly validate manifest & inventory BEFORE mutating backups or vault/.
         let mut vault_entries_map: BTreeMap<String, _> = BTreeMap::new();
         let mut vaulted_skills_map: BTreeMap<String, _> = BTreeMap::new();
         let mut vault_links_map: BTreeMap<String, _> = BTreeMap::new();
 
         if let Some(ref resync) = active_resync {
             for ve in &resync.manifest.vault_entries {
-                let k = ve.relative_path.replace('\\', "/").to_ascii_lowercase();
-                vault_entries_map.insert(k, ve.clone());
+                vault_entries_map.insert(path_map_key(&ve.relative_path), ve.clone());
             }
             for vs in &resync.inventory.vaulted_skills {
-                vaulted_skills_map.insert(vs.dir_name.to_ascii_lowercase(), vs.clone());
+                vaulted_skills_map.insert(path_map_key(&vs.source_rel_path), vs.clone());
             }
             for vl in &resync.manifest.vault_links {
-                let k = vl.relative_path.replace('\\', "/").to_ascii_lowercase();
-                vault_links_map.insert(k, vl.clone());
+                vault_links_map.insert(path_map_key(&vl.relative_path), vl.clone());
             }
         }
 
         for vp in &vault_plans {
             for ve in &vp.snapshot_entries {
-                let k = ve.relative_path.replace('\\', "/").to_ascii_lowercase();
-                vault_entries_map.insert(k, ve.clone());
+                vault_entries_map.insert(path_map_key(&ve.relative_path), ve.clone());
             }
             vaulted_skills_map.insert(
-                vp.skill_entry.dir_name.to_ascii_lowercase(),
+                path_map_key(&vp.skill_entry.source_rel_path),
                 vp.skill_entry.clone(),
             );
         }
         for lp in &vault_link_plans {
-            let k = lp
-                .entry
-                .relative_path
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            vault_links_map.insert(k, lp.entry.clone());
+            vault_links_map.insert(path_map_key(&lp.entry.relative_path), lp.entry.clone());
         }
 
         let vault_entries: Vec<_> = vault_entries_map.into_values().collect();
@@ -672,6 +774,15 @@ impl AdapterProjectionPort for AntigravityAdapter {
             })?;
         inventory_bytes.push(b'\n');
 
+        // Write new immutable timestamped backups only after manifest & inventory validate.
+        for (backup_path, bytes) in pending_backups {
+            atomic_write_bytes(&backup_path, &bytes)?;
+        }
+
+        // Copy and SHA-256 verify all vaulted content-addressed blobs BEFORE writing manifests
+        // or removing originals.
+        write_and_verify_vault(&vault_plans)?;
+
         // Persist immutable timestamped history copy BEFORE updating active snapshot.json.
         let history_rel = format!("{SNAPSHOT_HISTORY_DIR}/{checkpoint_id}.snapshot.json");
         let history_path = resolve_contained_path(&self.snapshot_dir, &history_rel)?;
@@ -681,7 +792,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         // Remove originals and unlink reparse-point links ONLY AFTER vault copies and manifests
         // are committed.
-        remove_vaulted_originals(&vault_plans)?;
+        remove_vaulted_originals(&self.config_root, &vault_plans)?;
         unlink_vaulted_links(&vault_link_plans)?;
 
         for (target_path, projected_bytes) in projections {
@@ -1966,12 +2077,18 @@ mod tests {
         let manifest = adapter.sync(&plan).expect("sync with vault ok");
         assert_eq!(manifest.vault_entries.len(), 2);
         assert!(!skill_dir.exists());
-        assert!(snapshot_dir
-            .join("vault/skills/heavy-skill/SKILL.md")
-            .exists());
-        assert!(snapshot_dir
-            .join("vault/skills/heavy-skill/references/notes.md")
-            .exists());
+        let skill_md_entry = manifest
+            .vault_entries
+            .iter()
+            .find(|e| e.relative_path == "skills/heavy-skill/SKILL.md")
+            .expect("SKILL.md vault entry");
+        let notes_entry = manifest
+            .vault_entries
+            .iter()
+            .find(|e| e.relative_path == "skills/heavy-skill/references/notes.md")
+            .expect("notes.md vault entry");
+        assert!(snapshot_dir.join(&skill_md_entry.vault_rel_path).exists());
+        assert!(snapshot_dir.join(&notes_entry.vault_rel_path).exists());
 
         let loaded = adapter.load_inventory().unwrap().unwrap();
         assert_eq!(loaded.vaulted_skills.len(), 1);
@@ -1981,7 +2098,7 @@ mod tests {
         assert_eq!(loaded.vaulted_skills[0].file_count, 2);
 
         // Tamper with vaulted reference file -> restore must fail closed with zero partial restore.
-        let tampered_vault_file = snapshot_dir.join("vault/skills/heavy-skill/references/notes.md");
+        let tampered_vault_file = snapshot_dir.join(&notes_entry.vault_rel_path);
         fs::write(&tampered_vault_file, b"CORRUPTED").unwrap();
         let projected_mcp = fs::read(config_root.join("mcp_config.json")).unwrap();
 
@@ -3202,5 +3319,151 @@ mod tests {
             fs::read(android.join("skills/sub/SKILL.md")).unwrap(),
             android_sub
         );
+    }
+
+    #[test]
+    fn restore_older_history_snapshot_preserves_later_vaulted_plugin_skills() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("skills/direct-a")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        let direct_bytes = b"---\nname: direct-a\ndescription: A\n---\nBody A\n";
+        fs::write(config_root.join("skills/direct-a/SKILL.md"), direct_bytes).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+
+        let mut plan1 = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan1.protection = AdapterProtectionConfig::default();
+        plan1.vault_skill_dirs = vec!["direct-a".to_string()];
+        adapter.sync(&plan1).expect("sync1 ok");
+        let h1 = adapter.list_snapshots().unwrap()[0].snapshot_id.clone();
+        assert!(!config_root.join("skills/direct-a").exists());
+
+        // Sync 2 vaults an additional plugin skill.
+        let pskill = config_root.join("plugins/cf/skills/wrangler");
+        fs::create_dir_all(&pskill).unwrap();
+        let cf_bytes = b"---\nname: wrangler\ndescription: W\n---\nWrangler v1\n";
+        fs::write(pskill.join("SKILL.md"), cf_bytes).unwrap();
+        let mut plan2 = plan1.clone();
+        plan2.vault_plugin_skill_targets = vec![agy_lazy_contracts::PluginSkillVaultTarget {
+            plugin_name: "cf".to_string(),
+            skill_dir: Some("wrangler".to_string()),
+        }];
+        adapter.sync(&plan2).expect("sync2 ok");
+        assert!(!pskill.exists());
+
+        // Restoring older snapshot H1 MUST still restore `cf/wrangler` instead of deleting it!
+        adapter.restore_snapshot(&h1).expect("restore h1 ok");
+        assert_eq!(
+            fs::read(config_root.join("skills/direct-a/SKILL.md")).unwrap(),
+            direct_bytes
+        );
+        assert_eq!(fs::read(pskill.join("SKILL.md")).unwrap(), cf_bytes);
+        assert!(!snapshot_dir.join("vault").exists());
+    }
+
+    #[test]
+    fn resync_with_updated_skill_preserves_older_checkpoint_blob_integrity() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("skills/foo")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        let v1 = b"---\nname: foo\ndescription: v1\n---\nBody v1\n";
+        fs::write(config_root.join("skills/foo/SKILL.md"), v1).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection = AdapterProtectionConfig::default();
+        plan.vault_skill_dirs = vec!["foo".to_string()];
+        let m1 = adapter.sync(&plan).expect("sync1 ok");
+        let h1_blob = snapshot_dir.join(&m1.vault_entries[0].vault_rel_path);
+        assert!(h1_blob.is_file());
+        let h1_sha = m1.vault_entries[0].sha256.clone();
+
+        // Recreate skill with updated bytes (v2) and re-sync.
+        fs::create_dir_all(config_root.join("skills/foo")).unwrap();
+        let v2 = b"---\nname: foo\ndescription: v2\n---\nBody v2\n";
+        fs::write(config_root.join("skills/foo/SKILL.md"), v2).unwrap();
+        let m2 = adapter.sync(&plan).expect("sync2 ok");
+        assert_ne!(m2.vault_entries[0].sha256, h1_sha);
+        // Content-addressed H1 blob remains intact with original v1 bytes!
+        assert_eq!(fs::read(&h1_blob).unwrap(), v1);
+        assert_eq!(
+            fs::read(snapshot_dir.join(&m2.vault_entries[0].vault_rel_path)).unwrap(),
+            v2
+        );
+    }
+
+    #[test]
+    fn pinned_plugin_skill_with_custom_frontmatter_name_is_not_vaulted() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        let sdir = config_root.join("plugins/p/skills/folder-a");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(
+            sdir.join("SKILL.md"),
+            b"---\nname: custom-name # inline comment\ndescription: Pinned\n---\nKeep me\n",
+        )
+        .unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.protection = AdapterProtectionConfig::default();
+        plan.pinned_items = vec![CatalogItem {
+            id: "skill:p:custom-name".to_string(),
+            kind: agy_lazy_contracts::CatalogItemKind::Skill,
+            name: "custom-name".to_string(),
+            source: "global:plugin:p".to_string(),
+            summary: String::new(),
+            description: String::new(),
+            input_schema: None,
+            server_name: None,
+            skill_body: None,
+            search_hits: 0,
+            references: vec![],
+            tags: vec![],
+            estimated_tokens: 10,
+            tier: PinTier::Pinned,
+        }];
+        plan.vault_plugin_skill_targets = vec![agy_lazy_contracts::PluginSkillVaultTarget {
+            plugin_name: "p".to_string(),
+            skill_dir: Some("folder-a".to_string()),
+        }];
+
+        let dry = adapter.dry_run_sync(&plan).unwrap();
+        assert!(dry.would_vault_plugin_skills.is_empty());
+        let manifest = adapter.sync(&plan).unwrap();
+        assert!(manifest.vault_entries.is_empty());
+        assert!(sdir.join("SKILL.md").is_file());
     }
 }

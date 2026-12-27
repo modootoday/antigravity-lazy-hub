@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.8",
+  [string]$Version = "0.1.0-rc.9",
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin"),
   [string]$PluginDir = (Join-Path $HOME ".gemini\config\plugins\agy-lazy"),
   [switch]$NoPluginUpdate
@@ -9,6 +9,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+catch {
+  # Ignore on runtimes where ServicePointManager or Tls12 is unavailable.
+}
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(-rc\.\d+)?$') {
   throw "Invalid -Version '$Version'. Expected X.Y.Z or X.Y.Z-rc.N."
@@ -84,10 +91,10 @@ try {
 
   $binDest = Join-Path $InstallDir "agy-lazy.exe"
   $stagedPath = Join-Path $InstallDir ("agy-lazy.exe.new-" + [System.Guid]::NewGuid().ToString("N"))
-  Copy-Item -LiteralPath $binSrc -Destination $stagedPath -Force
 
   $oldPath = $null
   try {
+    Copy-Item -LiteralPath $binSrc -Destination $stagedPath -Force
     if (Test-Path -LiteralPath $binDest -PathType Leaf) {
       $oldPath = Join-Path $InstallDir ("agy-lazy.exe.old-" + [System.Guid]::NewGuid().ToString("N"))
       Move-Item -LiteralPath $binDest -Destination $oldPath -Force
@@ -134,15 +141,28 @@ try {
           if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
             New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
           }
-          Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+          $tmpPluginFile = Join-Path $dstParent (".agy-lazy-upd-" + [System.Guid]::NewGuid().ToString("N"))
+          try {
+            Copy-Item -LiteralPath $srcFile -Destination $tmpPluginFile -Force
+            Move-Item -LiteralPath $tmpPluginFile -Destination $dstFile -Force
+          }
+          catch {
+            if (Test-Path -LiteralPath $tmpPluginFile -PathType Leaf) {
+              Remove-Item -LiteralPath $tmpPluginFile -Force -ErrorAction SilentlyContinue
+            }
+            throw
+          }
         }
       }
       Write-Host "Updated Antigravity plugin in-place at $PluginDir ($Version); running HMR will hot-reload automatically."
     }
   }
 
-  $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
-  if ($pathEntries -notcontains $InstallDir.TrimEnd('\')) {
+  $normalizedInstallDir = $InstallDir.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+  $pathEntries = @($env:PATH -split ';' | ForEach-Object {
+    $_.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+  } | Where-Object { $_ -ne "" })
+  if ($pathEntries -notcontains $normalizedInstallDir) {
     Write-Warning "Add '$InstallDir' to your PATH to invoke agy-lazy directly."
   }
 }

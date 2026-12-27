@@ -3,7 +3,8 @@ use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem,
     CatalogItemKind, ErrorCode, LuaPolicyConfig, ManagedInventory, McpServerConfig,
     McpTransportKind, McpTransportPort, PinTier, ProjectionScope, SkillCallContent,
-    SkillDescriptor, TelemetryEvent, TelemetrySinkPort, CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
+    SkillDescriptor, SnapshotManifest, TelemetryEvent, TelemetrySinkPort, CONFIG_SCHEMA_VERSION,
+    MAX_SUMMARY_CHARS,
 };
 use agy_lazy_discovery::{
     detect_workspace_markers, estimate_tokens, parse_skill_markdown, AntigravityDiscovery,
@@ -91,7 +92,8 @@ impl PipelineRunner for RouterPipelineRunner {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
         Box::pin(async move {
-            let join_res = tokio::task::spawn_blocking(move || {
+            let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(250));
+            let spawn_fut = tokio::task::spawn_blocking(move || {
                 let input = Value::Object(Map::new());
                 executor.execute(&script, &input, |id, args| {
                     let now = Instant::now();
@@ -206,14 +208,21 @@ impl PipelineRunner for RouterPipelineRunner {
                         }
                     }
                 })
-            })
-            .await
-            .map_err(|err| {
-                AgyLazyError::new(
-                    ErrorCode::PolicySandboxError,
-                    format!("Lua pipeline task failed: {err}"),
-                )
-            })?;
+            });
+            let join_res = tokio::time::timeout(outer_timeout, spawn_fut)
+                .await
+                .map_err(|_| {
+                    AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!("Lua pipeline exceeded wall-clock timeout ({timeout_ms}ms)"),
+                    )
+                })?
+                .map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::PolicySandboxError,
+                        format!("Lua pipeline task failed: {err}"),
+                    )
+                })?;
 
             join_res.map(|res| res.value)
         })
@@ -583,6 +592,24 @@ pub fn load_raw_and_validate_config(
 
     validate_pinning_config(&config.pinning)?;
     validate_lua_policy_config(&config.lua_policy)?;
+    if let Some(ref retrieval) = config.retrieval {
+        let w = &retrieval.bm25f_weights;
+        for (label, val) in [
+            ("name", w.name),
+            ("tags", w.tags),
+            ("summary", w.summary),
+            ("args", w.args),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "retrieval.bm25f_weights.{label} must be finite and >= 0.0 (got {val})"
+                    ),
+                ));
+            }
+        }
+    }
 
     Ok(LoadedConfig { config, path })
 }
@@ -677,22 +704,162 @@ pub fn resolve_oauth_auth_dir(workspace: &Path) -> PathBuf {
         .unwrap_or_else(|| workspace.join(".agy-lazy").join("auth"))
 }
 
-/// Ensures every entry in `inventory.vaulted_skills` is present in `inventory.skills`
-/// with its full runbook body and references loaded from `<snapshot_dir>/<vault_rel_path>`.
-/// Supports both direct skills (`skills/<dir>`) and surgical plugin skill vaults
-/// (`plugins/<plugin>/skills/<dir>` and flat-root `plugins/<plugin>/skills`).
-/// Existing non-empty entries are deduplicated without duplication; path escapes are rejected.
+/// Ensures every entry in `inventory.vaulted_skills` and `inventory.vaulted_links` is present
+/// in `inventory.skills` with its full runbook body and references loaded from either
+/// content-addressed blobs (`vault/blobs/<sha256>` via `snapshot.json`), legacy vault dirs
+/// (`<snapshot_dir>/<vault_rel_path>`), or verified link target directories.
 fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path, source: &str) {
-    if inventory.vaulted_skills.is_empty() {
-        return;
-    }
-
     let mut skill_idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, skill) in inventory.skills.iter().enumerate() {
         skill_idx_by_id.entry(skill.id.clone()).or_insert(idx);
     }
 
+    // Load `snapshot.json` vault_entries map so content-addressed blobs (`vault/blobs/<sha>`)
+    // and legacy directory layouts both hydrate seamlessly.
+    let mut blob_map: BTreeMap<String, String> = BTreeMap::new();
+    let manifest_path = snapshot_dir.join("snapshot.json");
+    if let Ok(bytes) = fs::read(&manifest_path) {
+        if let Ok(manifest) = serde_json::from_slice::<SnapshotManifest>(&bytes) {
+            for ve in manifest.vault_entries {
+                blob_map.insert(ve.relative_path.replace('\\', "/"), ve.vault_rel_path);
+            }
+        }
+    }
+
     for vaulted in &inventory.vaulted_skills {
+        let norm_src = vaulted.source_rel_path.replace('\\', "/");
+        let src_prefix = format!("{norm_src}/");
+        let plugin_owner = norm_src
+            .strip_prefix("plugins/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|name| !name.is_empty());
+        let effective_source = match plugin_owner {
+            Some(plugin) => format!("{source}:plugin:{plugin}"),
+            None => source.to_string(),
+        };
+
+        // Preferred path: hydrate from `snapshot.json` vault_entries map (works for both
+        // content-addressed `vault/blobs/<sha256>` and legacy `vault/<src_rel>`).
+        let mut hydrated_from_manifest = false;
+        let matching_skill_mds: Vec<(String, String)> = blob_map
+            .iter()
+            .filter(|(rel, _)| {
+                if let Some(rest) = rel.strip_prefix(&src_prefix) {
+                    if rest == "SKILL.md" {
+                        return true;
+                    }
+                    // Support 1-level nested sub-skills inside flat-root plugin vaults.
+                    if plugin_owner.is_some() && norm_src.ends_with("/skills") {
+                        let mut parts = rest.split('/');
+                        return parts.next().is_some()
+                            && parts.next() == Some("SKILL.md")
+                            && parts.next().is_none();
+                    }
+                }
+                false
+            })
+            .map(|(rel, vrel)| (rel.clone(), vrel.clone()))
+            .collect();
+
+        if !matching_skill_mds.is_empty() {
+            hydrated_from_manifest = true;
+            for (rel_skill_md, vault_rel_file) in matching_skill_mds {
+                let Some(blob_path) = resolve_vault_file(snapshot_dir, &vault_rel_file) else {
+                    tracing::warn!(
+                        dir_name = %vaulted.dir_name,
+                        vault_rel_path = %vault_rel_file,
+                        "skipping vaulted SKILL.md whose blob is missing or escapes snapshot_dir"
+                    );
+                    continue;
+                };
+                let raw = match fs::read_to_string(&blob_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!(
+                            dir_name = %vaulted.dir_name,
+                            path = %blob_path.display(),
+                            error = %err,
+                            "failed to read vaulted SKILL.md blob"
+                        );
+                        continue;
+                    }
+                };
+                let fm = match parse_skill_markdown(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!(
+                            dir_name = %vaulted.dir_name,
+                            path = %blob_path.display(),
+                            error = %err,
+                            "failed to parse vaulted SKILL.md blob"
+                        );
+                        continue;
+                    }
+                };
+                let skill_dir_rel = rel_skill_md
+                    .strip_suffix("/SKILL.md")
+                    .unwrap_or(norm_src.as_str());
+                let is_root = skill_dir_rel == norm_src;
+                let fallback_name = if is_root {
+                    vaulted.name.clone()
+                } else {
+                    skill_dir_rel
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&vaulted.name)
+                        .to_string()
+                };
+                let name = fm.name.unwrap_or(fallback_name);
+                let id = match plugin_owner {
+                    Some(plugin) => format!("skill:{plugin}:{name}"),
+                    None => format!("skill:{name}"),
+                };
+                let description = if fm.description.is_empty() && is_root {
+                    vaulted.description.clone()
+                } else {
+                    fm.description
+                };
+                let refs_prefix = format!("{skill_dir_rel}/references/");
+                let mut references: Vec<String> = blob_map
+                    .keys()
+                    .filter(|r| r.starts_with(&refs_prefix))
+                    .filter_map(|r| {
+                        r.strip_prefix(&format!("{skill_dir_rel}/"))
+                            .map(str::to_string)
+                    })
+                    .collect();
+                references.sort();
+
+                let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
+                let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
+                let hydrated = SkillDescriptor {
+                    id: id.clone(),
+                    name,
+                    source: effective_source.clone(),
+                    summary,
+                    description,
+                    body: fm.body,
+                    references,
+                    tags: fm.tags,
+                    estimated_tokens,
+                };
+                if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
+                    if inventory.skills[existing_idx].body.trim().is_empty() {
+                        inventory.skills[existing_idx] = hydrated;
+                    }
+                } else {
+                    let new_idx = inventory.skills.len();
+                    inventory.skills.push(hydrated);
+                    skill_idx_by_id.insert(id, new_idx);
+                }
+            }
+        }
+
+        if hydrated_from_manifest {
+            continue;
+        }
+
+        // Legacy directory fallback when `snapshot.json` has no matching blob entry.
         let Some(vault_skill_dir) = resolve_vault_skill_dir(snapshot_dir, &vaulted.vault_rel_path)
         else {
             tracing::warn!(
@@ -701,16 +868,6 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
                 "skipping vaulted skill whose path is missing or escapes snapshot_dir"
             );
             continue;
-        };
-
-        let norm_src = vaulted.source_rel_path.replace('\\', "/");
-        let plugin_owner = norm_src
-            .strip_prefix("plugins/")
-            .and_then(|rest| rest.split('/').next())
-            .filter(|name| !name.is_empty());
-        let effective_source = match plugin_owner {
-            Some(plugin) => format!("{source}:plugin:{plugin}"),
-            None => source.to_string(),
         };
 
         let mut skill_md_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
@@ -804,6 +961,55 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
             }
         }
     }
+
+    // Hydrate vaulted junction/symlink skills directly from their verified target paths so
+    // unlinked skills (e.g. `arks-*`, `steward`, `cua-driver`) remain searchable and callable.
+    for link in &inventory.vaulted_links {
+        let target_dir = PathBuf::from(&link.target_path);
+        let skill_md_path = target_dir.join("SKILL.md");
+        if !skill_md_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&skill_md_path) else {
+            continue;
+        };
+        let Ok(fm) = parse_skill_markdown(&raw) else {
+            continue;
+        };
+        let fallback_name = link
+            .relative_path
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("skill")
+            .to_string();
+        let name = fm.name.unwrap_or(fallback_name);
+        let id = format!("skill:{name}");
+        let description = fm.description;
+        let references = list_vault_references(&target_dir);
+        let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
+        let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
+        let hydrated = SkillDescriptor {
+            id: id.clone(),
+            name,
+            source: source.to_string(),
+            summary,
+            description,
+            body: fm.body,
+            references,
+            tags: fm.tags,
+            estimated_tokens,
+        };
+        if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
+            if inventory.skills[existing_idx].body.trim().is_empty() {
+                inventory.skills[existing_idx] = hydrated;
+            }
+        } else {
+            let new_idx = inventory.skills.len();
+            inventory.skills.push(hydrated);
+            skill_idx_by_id.insert(id, new_idx);
+        }
+    }
 }
 
 fn merge_inventories(primary: &mut ManagedInventory, secondary: ManagedInventory) {
@@ -825,13 +1031,53 @@ fn merge_inventories(primary: &mut ManagedInventory, secondary: ManagedInventory
     let mut seen_vaulted: BTreeSet<String> = primary
         .vaulted_skills
         .iter()
-        .map(|v| v.dir_name.clone())
+        .map(|v| v.source_rel_path.replace('\\', "/"))
         .collect();
     for vaulted in secondary.vaulted_skills {
-        if seen_vaulted.insert(vaulted.dir_name.clone()) {
+        if seen_vaulted.insert(vaulted.source_rel_path.replace('\\', "/")) {
             primary.vaulted_skills.push(vaulted);
         }
     }
+
+    let mut seen_links: BTreeSet<String> = primary
+        .vaulted_links
+        .iter()
+        .map(|l| l.relative_path.replace('\\', "/"))
+        .collect();
+    for link in secondary.vaulted_links {
+        if seen_links.insert(link.relative_path.replace('\\', "/")) {
+            primary.vaulted_links.push(link);
+        }
+    }
+
+    let mut seen_disabled: BTreeSet<String> = primary.disabled_plugins.iter().cloned().collect();
+    for plugin in secondary.disabled_plugins {
+        if seen_disabled.insert(plugin.clone()) {
+            primary.disabled_plugins.push(plugin);
+        }
+    }
+}
+
+fn resolve_vault_file(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathBuf> {
+    if vault_rel_path.is_empty() || vault_rel_path.contains('\0') || vault_rel_path.contains(':') {
+        return None;
+    }
+    let rel = Path::new(vault_rel_path);
+    if rel.is_absolute() {
+        return None;
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return None,
+        }
+    }
+    let canon_root = fs::canonicalize(snapshot_dir).ok()?;
+    let canon_candidate = fs::canonicalize(snapshot_dir.join(rel)).ok()?;
+    if !canon_candidate.starts_with(&canon_root) || !canon_candidate.is_file() {
+        return None;
+    }
+    Some(canon_candidate)
 }
 
 fn resolve_vault_skill_dir(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathBuf> {

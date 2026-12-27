@@ -1139,7 +1139,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Parses `resource_metadata` and `scope` from a `WWW-Authenticate: Bearer ...` header.
 pub fn parse_www_authenticate(header: &str) -> Option<OAuthChallenge> {
     let trimmed = header.trim();
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
         &trimmed[7..]
     } else {
         return None;
@@ -1779,5 +1782,11 @@ mod tests {
         assert!(err.message.contains("invalid_grant"));
         assert!(!err.message.contains("super-secret-detail-must-not-leak"));
         assert!(!broker.status("ig-srv").unwrap().authenticated);
+    }
+
+    #[test]
+    fn parse_www_authenticate_handles_multibyte_utf8_without_panic() {
+        assert!(parse_www_authenticate("éééé").is_none());
+        assert!(parse_www_authenticate("Bearer realm=\"test\"").is_some());
     }
 }

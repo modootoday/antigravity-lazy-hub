@@ -369,7 +369,7 @@ pub fn read_disabled_plugins_from_config(scope_dir: &Path) -> BTreeSet<String> {
 /// Reads `<plugin_dir>/plugin.json` (falling back to `.antigravity-plugin/plugin.json`) and
 /// returns `true` when the manifest explicitly marks the plugin as disabled
 /// (`"disabled": true` or `"enabled": false`).
-pub(crate) fn is_plugin_manifest_disabled(plugin_dir: &Path) -> bool {
+pub fn is_plugin_manifest_disabled(plugin_dir: &Path) -> bool {
     let Some(obj) = read_plugin_manifest(plugin_dir) else {
         return false;
     };
@@ -514,10 +514,10 @@ fn dir_is_non_empty(path: &Path) -> bool {
 }
 
 fn count_plugin_skills(skills_dir: &Path) -> usize {
+    let mut count = usize::from(skills_dir.join("SKILL.md").is_file());
     let Ok(entries) = fs::read_dir(skills_dir) else {
-        return 0;
+        return count;
     };
-    let mut count = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && path.join("SKILL.md").is_file() {
@@ -582,7 +582,7 @@ pub fn discover_plugin_skill_vault_targets(
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
         if !is_plain_dir_name(plugin_name)
-            || plugin_name == "agy-lazy"
+            || plugin_name.eq_ignore_ascii_case("agy-lazy")
             || excluded.contains(plugin_name)
             || !seen_plugins.insert(plugin_name.to_string())
         {

@@ -24,6 +24,7 @@ const FORBIDDEN_GLOBALS: &[&str] = &[
     "xpcall",
     "print",
     "warn",
+    "rawset",
 ];
 
 /// Validates instruction and memory limits against canonical sandbox bounds.
@@ -83,6 +84,7 @@ pub(crate) fn create_sandboxed_lua(
     })?;
 
     scrub_globals(&lua)?;
+    guard_string_patterns(&lua)?;
     let readonly_metatable = build_readonly_metatable(&lua)?;
 
     let instructions_used = Arc::new(AtomicU64::new(0));
@@ -422,4 +424,122 @@ pub(crate) fn sandbox_err(err: mlua::Error) -> AgyLazyError {
         ErrorCode::PolicySandboxError,
         format!("Lua sandbox error: {err}"),
     )
+}
+
+/// Guards Lua's C-side pattern matching (`string.find`, `match`, `gmatch`, `gsub`)
+/// against exponential backtracking (ReDoS), which bypasses Lua VM instruction hooks.
+fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
+    const MAX_INPUT_BYTES: usize = 65_536;
+    const MAX_PATTERN_BYTES: usize = 256;
+    const MAX_UNBOUNDED_QUANTIFIERS: usize = 2;
+
+    let globals = lua.globals();
+    let string_tbl: Table = globals.get("string").map_err(sandbox_err)?;
+
+    for fn_name in ["find", "match", "gmatch", "gsub"] {
+        let orig: Function = string_tbl.get(fn_name).map_err(sandbox_err)?;
+        let is_find = fn_name == "find";
+        let wrapped = lua
+            .create_function(move |_lua, args: mlua::MultiValue| {
+                let s = args.front().and_then(|v| v.as_string());
+                let pat = args.get(1).and_then(|v| v.as_string());
+                let plain = is_find && args.get(3).and_then(|v| v.as_boolean()).unwrap_or(false);
+                if !plain {
+                    if let Some(p) = pat {
+                        let p_bytes = p.as_bytes();
+                        if p_bytes.len() > MAX_PATTERN_BYTES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.{fn_name} pattern exceeds {MAX_PATTERN_BYTES} bytes"
+                            )));
+                        }
+                        if has_dangerous_quantifiers(&p_bytes, MAX_UNBOUNDED_QUANTIFIERS) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.{fn_name} pattern rejected: excessive backtracking risk"
+                            )));
+                        }
+                    }
+                    if let Some(input) = s {
+                        if input.as_bytes().len() > MAX_INPUT_BYTES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.{fn_name} input exceeds {MAX_INPUT_BYTES} bytes"
+                            )));
+                        }
+                    }
+                }
+                orig.call::<mlua::MultiValue>(args)
+            })
+            .map_err(sandbox_err)?;
+        string_tbl.set(fn_name, wrapped).map_err(sandbox_err)?;
+    }
+
+    Ok(())
+}
+
+fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
+    // Allow canonical O(n) anchored Lua trim pattern used by `default-pinning.lua`.
+    if pattern == b"^%s*(.-)%s*$" {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut unbounded = 0usize;
+    let mut prev_was_quant = false;
+    let mut in_class = false;
+    while i < pattern.len() {
+        let b = pattern[i];
+        if b == b'%' {
+            // Skip escaped literal/class token.
+            i += 2;
+            prev_was_quant = false;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'*' | b'+' | b'-') {
+            unbounded += 1;
+            if prev_was_quant || unbounded > max_unbounded {
+                return true;
+            }
+            prev_was_quant = true;
+        } else if b != b'.' {
+            prev_was_quant = false;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod pattern_guard_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_catastrophic_backtracking_and_allows_normal_patterns() {
+        assert!(has_dangerous_quantifiers(b".*.*.*$", 2));
+        assert!(has_dangerous_quantifiers(b"a*a*a*b", 2));
+        assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 2));
+        assert!(!has_dangerous_quantifiers(b"skill:.*$", 2));
+    }
+
+    #[test]
+    fn lua_sandbox_blocks_rawset_and_redos_pattern() {
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let rawset_val: Value = vm.lua.globals().get("rawset").unwrap();
+        assert!(matches!(rawset_val, Value::Nil));
+        let err = vm
+            .lua
+            .load(r#"return string.match("aaaaaaaaaaaaaaaaaaaa!", "a*a*a*b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(err.to_string().contains("backtracking"));
+    }
 }
