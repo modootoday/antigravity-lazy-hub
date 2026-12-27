@@ -83,24 +83,33 @@ export function defaultInventoryPaths({
 } = {}) {
   const workspaceDir = parseWorkspaceArg(args, cwd);
   const home = homedir || env.HOME || env.USERPROFILE || os.homedir();
-  const globalPath = path.join(
-    home,
-    ".gemini",
-    "config",
-    ".agy-lazy",
-    "snapshots",
-    "inventory.json",
-  );
-  const workspacePath = path.join(
-    workspaceDir,
-    ".agents",
-    ".agy-lazy",
-    "snapshots",
-    "inventory.json",
-  );
-  return globalPath === workspacePath
-    ? [globalPath]
-    : [globalPath, workspacePath];
+  const candidates = [
+    path.join(
+      home,
+      ".gemini",
+      "config",
+      ".agy-lazy",
+      "snapshots",
+      "inventory.json",
+    ),
+    path.join(
+      home,
+      ".gemini",
+      "config",
+      ".agy-lazy",
+      "cache",
+      ".index-stamp",
+    ),
+    path.join(
+      workspaceDir,
+      ".agents",
+      ".agy-lazy",
+      "snapshots",
+      "inventory.json",
+    ),
+    path.join(workspaceDir, ".agy-lazy", "cache", ".index-stamp"),
+  ];
+  return [...new Set(candidates)];
 }
 
 async function statFileInfo(filePath) {

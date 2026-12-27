@@ -42,7 +42,7 @@ fn main() {
     test_rc2_mixed_env_dry_run_vault_and_tamper_restore();
     rc5::run_all();
 
-    eprintln!("PASS: all 17 E2E integration suites succeeded");
+    eprintln!("PASS: all 18 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------

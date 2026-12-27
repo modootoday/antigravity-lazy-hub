@@ -87,12 +87,12 @@ pub async fn run_index(
         .as_ref()
         .map(|d| d.schema_cache_ttl_sec)
         .unwrap_or(3600);
-    let cache = SchemaCache::new(app.cache_dir(), ttl_sec);
     let now_ms = current_unix_ms();
 
     let mut summary = IndexSummary::default();
     for server in targets {
         let scope = cache_scope_for_source(&server.source);
+        let cache = SchemaCache::new(app.cache_dir_for_scope(&scope), ttl_sec);
         if !force
             && matches!(
                 cache.lookup_scoped(server, &scope, now_ms),

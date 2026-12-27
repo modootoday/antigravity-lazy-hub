@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.7] - 2026-12-27
+
+Seventh prerelease candidate fixing global `SchemaCache` routing so `global`-scoped MCP tool schemas are shared across all workspaces and live `agy-lazy serve` sessions regardless of `cwd`, and adding `.index-stamp` polling for zero-`fs.watch` live HMR reloads after `index` / `sync --index` ([[sot:agy-lazy/agy-adapter-contract]]).
+
+### Fixed
+- **Scope-Partitioned Global `SchemaCache` (`crates/discovery`, `crates/cli`):** `global`-scoped MCP servers (`source == "global"` or `global:*`) now read and write `~/.gemini/config/.agy-lazy/cache/` exclusively (never `<workspace>/.agy-lazy/cache/`), ensuring tools indexed from any repo are immediately visible to Antigravity's global `agy-lazy serve` (`cwd = $HOME`). `workspace` and `extra` servers continue using `<workspace>/.agy-lazy/cache/`.
+
+### Added
+- **HMR `.index-stamp` Auto-Reload (`crates/discovery`, `scripts/agy-lazy-hmr.mjs`):** `SchemaCache::store_scoped` atomically updates `<cache_dir>/.index-stamp`, and `defaultInventoryPaths()` polls both global and workspace `.index-stamp` files alongside `inventory.json` (zero `fs.watch` handles) so `index` and `sync --index` hot-reload the running MCP worker automatically.
+- **Regression Coverage:** added `scope_partitioned_cache_isolates_global_and_workspace_and_writes_index_stamp`, `e2e_rc7_global_index_visible_from_different_workspace` (`18/18` E2E suites), and HMR `.index-stamp` fingerprint/path assertions (`30/30` Node.js tests).
+
+### Changed
+- **Version SSOT:** bumped `Cargo.toml`, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `wrappers/node/package.json`, `wrappers/shell/install.ps1`, `wrappers/shell/install.sh`, `README.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `tests/plugin-bootstrap.test.mjs`, and `wrappers/node/test/wrapper.test.mjs` to `0.1.0-rc.7`.
+
 ## [0.1.0-rc.6] - 2026-12-27
 
 Sixth prerelease candidate introducing `SNAPSHOT_MANIFEST_VERSION = 2` with UTC backup timestamps (`snapshot_id`, `created_at`, `updated_at`, per-entry `backed_up_at`), immutable `<snapshot_dir>/history/` archives with point-in-time `restore --list` / `restore --snapshot <id>`, idempotent re-sync (preserving original pre-first-sync `.bak` files and unioning vaulted skills/links), and release-bundled in-place live plugin updates for zero-restart HMR ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/versioning-and-release]], [[change:agy-lazy/20261227043001]]).

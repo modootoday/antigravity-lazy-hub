@@ -264,10 +264,16 @@ impl AppRuntime {
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
         let include_global = discovery_cfg.include_global;
         let cache_dir = workspace.join(DEFAULT_CACHE_REL);
+        let global_cache_dir = if include_global {
+            default_global_config_dir().map(|dir| dir.join(DEFAULT_CACHE_REL))
+        } else {
+            None
+        };
         let mut discovery_opts = DiscoveryOptions {
             config: discovery_cfg,
             workspace_start_dir: Some(workspace.clone()),
             cache_dir: Some(cache_dir),
+            global_cache_dir,
             ..DiscoveryOptions::default()
         };
         if !include_global {
@@ -454,6 +460,18 @@ impl AppRuntime {
 
     pub fn cache_dir(&self) -> PathBuf {
         self.workspace.join(DEFAULT_CACHE_REL)
+    }
+
+    pub fn global_cache_dir(&self) -> Option<PathBuf> {
+        default_global_config_dir().map(|dir| dir.join(DEFAULT_CACHE_REL))
+    }
+
+    pub fn cache_dir_for_scope(&self, cache_scope: &str) -> PathBuf {
+        if cache_scope == "global" {
+            self.global_cache_dir().unwrap_or_else(|| self.cache_dir())
+        } else {
+            self.cache_dir()
+        }
     }
 
     pub fn resolve_config_root(
@@ -1037,6 +1055,7 @@ mod tests {
             workspace_start_dir: None,
             global_config_dir: None,
             cache_dir: Some(cache_dir),
+            global_cache_dir: None,
             now_unix_sec: None,
         });
         let bundle = discovery
