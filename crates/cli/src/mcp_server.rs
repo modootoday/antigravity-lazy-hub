@@ -123,6 +123,10 @@ where
         }
     }
 
+    while let Ok(notif) = notify_rx.try_recv() {
+        write_ndjson_frame(&mut writer, &notif).await?;
+    }
+
     Ok(())
 }
 
