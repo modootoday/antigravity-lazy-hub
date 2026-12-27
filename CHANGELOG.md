@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.0-rc.3] - 2026-12-27
 
-Third prerelease candidate fixing 5 real-world global `sync --scope global --index` defects: skipping already-disabled plugins across discovery and capability scanning, broadening remote `https://` OAuth/managed MCP detection, eliminating plugin-owned server duplication and duplicate top-level `agy-lazy` entries, preserving pre-existing `disabled: true` top-level MCP servers, scoping `sync --index` strictly to `would_proxy_servers`, and resolving Windows `PATHEXT` executables without shell injection ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]]).
+Third prerelease candidate fixing 5 real-world global `sync --scope global --index` defects: skipping already-disabled plugins across discovery and capability scanning, broadening remote `https://` OAuth/managed MCP detection, eliminating plugin-owned server duplication and duplicate top-level `agy-lazy` entries, preserving pre-existing `disabled: true` top-level MCP servers, scoping `sync --index` strictly to `would_proxy_servers`, and resolving Windows `PATHEXT` executables without shell injection ([[sot:agy-lazy/agy-adapter-contract]], [[sot:agy-lazy/hybrid-pinning-policy]], [[change:agy-lazy/20261227004735]], [[evidence:agy-lazy/20261227004734]]).
 
 ### Fixed
 - **Already-Disabled Plugin Exclusion (`crates/discovery`, `crates/cli`):** added and exported `read_disabled_plugins_from_config(scope_dir)` reading `config.json` (`plugins.<name>.enabled == false`); skipped disabled plugins in `scan_scope`, `scan_plugin_capabilities` (also honoring `external_meta` `enabled: Some(false)` and manifest disabled flags), and `collect_disabled_plugins` (preserving entries already tracked in `prev_inventory.disabled_plugins`).
@@ -18,6 +18,11 @@ Third prerelease candidate fixing 5 real-world global `sync --scope global --ind
 - **Scoped `sync --index` (`crates/cli`):** added `compute_proxy_server_names` and `allowed_servers: Option<&BTreeSet<String>>` on `run_index` so `sync --index` probes ONLY `would_proxy_servers` (skipping whitelisted, protected-plugin, and pre-disabled servers).
 - **Windows `PATHEXT` Stdio Resolution (`crates/router`):** added shell-free `resolve_command_with_env` / `resolve_spawn_command` for `.COM`/`.EXE`/`.BAT`/`.CMD` executables inside `StdioSession::spawn`.
 - **Version SSOT:** bumped workspace package, `Cargo.lock`, `.antigravity-plugin/plugin.json`, `@modootoday/agy-lazy`, `install.sh`, `install.ps1`, bootstrap/wrapper tests, bug report template placeholder, and `README.md` to `0.1.0-rc.3`.
+
+### Verified
+- **Real-machine read-only `sync --scope global --dry-run`:** `6` active non-protected plugins to disable, `26` protected plugins (`12/12` mandatory plugins + `modootoday-suite` protected; `9/9` pre-disabled plugins excluded incl. `apps-in-toss` and `datalab-extension-mcp`), `8` whitelisted native MCP servers, `3` proxied servers (`cua-driver`, `tweaks-studio`, `windows-mcp`), `1` vaulted direct skill (`stitch`), `1,485,620` -> `221,932` estimated tokens (`1,263,688` saved / `85.06%`), `1` expected warning (`existing snapshot.json detected; running sync will overwrite the current snapshot`), zero config timestamps mutated.
+- **Sanitized real-machine clone round-trip:** `2,471` pre-sync files, `0` pre-disabled leaks, top-level `mcp_config.json` kept strictly to the `4` verbatim `disabled: true` entries (zero plugin-owned copies, zero duplicate `agy-lazy`), vaulted `find`/`inspect` verified (`skill:stitch`, `16` references), `apps-in-toss` enabled sub-check verified (`oauth_managed_mcp`), and `2,471/2,471` SHA-256 byte-for-byte equality on `restore`.
+- **5-turn benchmark & full suites:** `3` meta-tools (`245` estimated tokens `< 400`), `89.86%` net savings (`break_even_turn: 1`, `inversion_detected: false`), `79` Rust harnessed tests + `8/8` `e2e_cli` suites, `16/16` Node.js tests, `5/5` Draft 2020-12 schemas, and `agy plugin validate --json .` exit `0` (`0` errors).
 
 ## [0.1.0-rc.2] - 2026-12-27
 
