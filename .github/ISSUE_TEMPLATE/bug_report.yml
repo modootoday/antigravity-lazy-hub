@@ -20,6 +20,6 @@ body:
     id: version
     attributes:
       label: Version / Tag
-      placeholder: e.g. v1.1.0-rc.1
+      placeholder: e.g. v1.1.0
     validations:
       required: true
