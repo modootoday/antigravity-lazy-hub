@@ -4046,29 +4046,40 @@ test("HMR tracks failedWorkerFingerprint with backoff, skips spin, and swaps imm
       env: {},
     });
 
-    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    await h.waitForMessage((m) => m.id === 1);
-    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    let loaderSettled = false;
+    try {
+      h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    // Trigger broken update v2 -> rolls back once, then backs off (no 25ms spin).
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
-    bumpMtime(invPath, 3);
-    await h.waitForStderr((s) => s.includes("HMR rollback"));
-    const callsAfterRollback = resolveCalls;
-    await new Promise((r) => setTimeout(r, 180));
-    assert.equal(resolveCalls, callsAfterRollback, "must not spin on failedWorkerFingerprint");
+      // Trigger broken update v2 -> rolls back once, then backs off (no 25ms spin).
+      // Write and bump mtime synchronously so the poller cannot observe an intermediate mtime.
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+      bumpMtime(invPath, 3);
+      await h.waitForStderr((s) => s.includes("HMR rollback"));
+      const callsAfterRollback = resolveCalls;
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(resolveCalls, callsAfterRollback, "must not spin on failedWorkerFingerprint");
 
-    // New fingerprint v3 swaps immediately without waiting for backoff.
-    shouldFail = false;
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
-    bumpMtime(invPath, 6);
-    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
-    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
-    const r2 = await h.waitForMessage((m) => m.id === 2);
-    assert.equal(r2.result.invTag, "v3");
+      // New fingerprint v3 swaps immediately without waiting for backoff.
+      shouldFail = false;
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
+      bumpMtime(invPath, 6);
+      await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+      h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+      const r2 = await h.waitForMessage((m) => m.id === 2);
+      assert.equal(r2.result.invTag, "v3");
 
-    h.stdin.end();
-    assert.equal(await loaderPromise, 0);
+      h.stdin.end();
+      const exitCode = await loaderPromise;
+      loaderSettled = true;
+      assert.equal(exitCode, 0);
+    } finally {
+      if (!loaderSettled) {
+        h.stdin.end();
+        await loaderPromise.catch(() => {});
+      }
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -4497,30 +4508,41 @@ test("HMR applies failedWorkerFingerprint backoff when candidate binary path dif
       env: {},
     });
 
-    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    await h.waitForMessage((m) => m.id === 1);
-    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    let loaderSettled = false;
+    try {
+      h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    // Trigger update v2 where resolveBinary() returns a DIFFERENT path that fails handshake.
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
-    bumpMtime(invPath, 3);
-    await h.waitForStderr((s) => s.includes("HMR rollback"));
-    const callsAfterRollback = resolveCalls;
-    await new Promise((r) => setTimeout(r, 180));
-    assert.equal(
-      resolveCalls,
-      callsAfterRollback,
-      "must apply backoff even when candidate binary path differs from activeBinaryPath",
-    );
+      // Trigger update v2 where resolveBinary() returns a DIFFERENT path that fails handshake.
+      // Write and bump mtime synchronously so the poller cannot observe an intermediate mtime.
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+      bumpMtime(invPath, 3);
+      await h.waitForStderr((s) => s.includes("HMR rollback"));
+      const callsAfterRollback = resolveCalls;
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(
+        resolveCalls,
+        callsAfterRollback,
+        "must apply backoff even when candidate binary path differs from activeBinaryPath",
+      );
 
-    // Next update v3 recovers immediately.
-    useBroken = false;
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
-    bumpMtime(invPath, 6);
-    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+      // Next update v3 recovers immediately.
+      useBroken = false;
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
+      bumpMtime(invPath, 6);
+      await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
 
-    h.stdin.end();
-    assert.equal(await loaderPromise, 0);
+      h.stdin.end();
+      const exitCode = await loaderPromise;
+      loaderSettled = true;
+      assert.equal(exitCode, 0);
+    } finally {
+      if (!loaderSettled) {
+        h.stdin.end();
+        await loaderPromise.catch(() => {});
+      }
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
