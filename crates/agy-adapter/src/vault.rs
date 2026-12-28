@@ -964,25 +964,8 @@ pub(crate) fn apply_vault_restore(
 /// for referenced `vault_entries[].sha256` digests and deletes only unreferenced files inside
 /// `vault/blobs/`. Returns the number of deleted blob files.
 pub(crate) fn gc_unreferenced_blobs(snapshot_dir: &Path) -> Result<usize, AgyLazyError> {
-    let blobs_dir = snapshot_dir.join("vault").join("blobs");
-    if !blobs_dir.exists() {
+    if !snapshot_dir.join("vault").join("blobs").exists() {
         return Ok(0);
-    }
-    verify_no_symlink_ancestors(snapshot_dir, "vault/blobs")?;
-    let blobs_meta = fs::symlink_metadata(&blobs_dir).map_err(|err| {
-        AgyLazyError::new(
-            ErrorCode::AdapterIoError,
-            format!("failed to stat '{}': {err}", blobs_dir.display()),
-        )
-    })?;
-    if is_reparse_or_symlink(&blobs_meta) || !blobs_meta.file_type().is_dir() {
-        return Err(AgyLazyError::new(
-            ErrorCode::AdapterSnapshotInvalid,
-            format!(
-                "refusing to GC non-directory or symlink '{}'",
-                blobs_dir.display()
-            ),
-        ));
     }
 
     let mut referenced_shas: HashSet<String> = HashSet::new();
@@ -1056,7 +1039,38 @@ pub(crate) fn gc_unreferenced_blobs(snapshot_dir: &Path) -> Result<usize, AgyLaz
         }
     }
 
-    let mut deleted = 0usize;
+    sweep_unreferenced_blobs(snapshot_dir, &referenced_shas, false)
+}
+
+/// Counts or deletes files inside `<snapshot_dir>/vault/blobs/` whose lowercased filename
+/// is not present in `referenced_shas`.
+pub(crate) fn sweep_unreferenced_blobs(
+    snapshot_dir: &Path,
+    referenced_shas: &HashSet<String>,
+    dry_run: bool,
+) -> Result<usize, AgyLazyError> {
+    let blobs_dir = snapshot_dir.join("vault").join("blobs");
+    if !blobs_dir.exists() {
+        return Ok(0);
+    }
+    verify_no_symlink_ancestors(snapshot_dir, "vault/blobs")?;
+    let blobs_meta = fs::symlink_metadata(&blobs_dir).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to stat '{}': {err}", blobs_dir.display()),
+        )
+    })?;
+    if is_reparse_or_symlink(&blobs_meta) || !blobs_meta.file_type().is_dir() {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!(
+                "refusing to GC non-directory or symlink '{}'",
+                blobs_dir.display()
+            ),
+        ));
+    }
+
+    let mut count = 0usize;
     let blob_entries = fs::read_dir(&blobs_dir).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::AdapterIoError,
@@ -1085,20 +1099,22 @@ pub(crate) fn gc_unreferenced_blobs(snapshot_dir: &Path) -> Result<usize, AgyLaz
         }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if !referenced_shas.contains(&name) {
-            fs::remove_file(&path).map_err(|err| {
-                AgyLazyError::new(
-                    ErrorCode::AdapterIoError,
-                    format!(
-                        "failed to delete unreferenced blob '{}': {err}",
-                        path.display()
-                    ),
-                )
-            })?;
-            deleted += 1;
+            if !dry_run {
+                fs::remove_file(&path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to delete unreferenced blob '{}': {err}",
+                            path.display()
+                        ),
+                    )
+                })?;
+            }
+            count += 1;
         }
     }
 
-    Ok(deleted)
+    Ok(count)
 }
 
 fn collect_regular_files_no_symlinks(

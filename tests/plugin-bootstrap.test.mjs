@@ -61,7 +61,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.2.0");
+  assert.equal(plugin.version, "0.3.0");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -1346,7 +1346,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     });
     assert.notEqual(fpHmr, fpInv);
 
-    // defaultInventoryPaths parses --workspace and --workspace= forms and includes .index-stamp paths
+    // defaultInventoryPaths parses --workspace and --workspace= forms and excludes .index-stamp
     const wsA = path.join(tmpDir, "ws-a");
     const wsB = path.join(tmpDir, "ws-b");
     const fakeHome = path.join(tmpDir, "home");
@@ -1358,14 +1358,6 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       "snapshots",
       "inventory.json",
     );
-    const expectedGlobalStamp = path.join(
-      fakeHome,
-      ".gemini",
-      "config",
-      ".agy-lazy",
-      "cache",
-      ".index-stamp",
-    );
     assert.deepEqual(
       defaultInventoryPaths({
         args: ["serve", "--workspace", wsA],
@@ -1373,9 +1365,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       }),
       [
         expectedGlobal,
-        expectedGlobalStamp,
         path.join(wsA, ".agents", ".agy-lazy", "snapshots", "inventory.json"),
-        path.join(wsA, ".agy-lazy", "cache", ".index-stamp"),
       ],
     );
     assert.deepEqual(
@@ -1385,9 +1375,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
       }),
       [
         expectedGlobal,
-        expectedGlobalStamp,
         path.join(wsB, ".agents", ".agy-lazy", "snapshots", "inventory.json"),
-        path.join(wsB, ".agy-lazy", "cache", ".index-stamp"),
       ],
     );
 
@@ -2228,10 +2216,15 @@ test("HMR post-swap newChild crash during old worker teardown triggers respawn",
     await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
     const serverScript = path.join(tmpDir, "mock-server.mjs");
     // Slow exit on SIGTERM so oldState stays inside stopChildGracefully while newChild crashes.
-    const src = buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }).replace(
-      'process.on("SIGTERM", () => process.exit(0));',
-      'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 220));',
-    );
+    const src = buildMockMcpServerSource({ version: "v1", inventoryPath: invPath })
+      .replace(
+        'process.on("SIGTERM", () => process.exit(0));',
+        'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 220));',
+      )
+      .replace(
+        '  } else if (msg.method === "tools/call") {',
+        '  } else if (msg.method === "tools/list") {\n    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo" }] } }) + "\\n");\n  } else if (msg.method === "tools/call") {',
+      );
     await fsp.writeFile(serverScript, src);
 
     const spawnedChildren = [];
@@ -2279,8 +2272,10 @@ test("HMR post-swap newChild crash during old worker teardown triggers respawn",
     // then crash child #2 while oldState is still inside stopChildGracefully (swapping === true)!
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("child #2 handshake timeout")), 2000);
+      let buf = "";
       spawnedChildren[1].stdout.on("data", (chunk) => {
-        if (chunk.toString("utf8").includes('"id":')) {
+        buf += chunk.toString("utf8");
+        if (buf.includes("__agy_lazy_hmr_probe_tools_list__")) {
           clearTimeout(timer);
           setTimeout(resolve, 15);
         }
@@ -2471,14 +2466,17 @@ test("HMR handleUnexpectedExit respawns again if replacement child crashes durin
     const invPath = path.join(tmpDir, "inventory.json");
     await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    // Child #1 runs normally; Child #2 responds to initialize then exits immediately while
-    // handleUnexpectedExit awaits collectWatchFingerprint; Child #3 runs normally.
+    // Child #1 runs normally; Child #2 responds to initialize and tools/list probe then exits
+    // while handleUnexpectedExit awaits collectWatchFingerprint; Child #3 runs normally.
     const src = buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }).replace(
-      'if (msg.method === "initialize") {',
-      `if (msg.method === "initialize") {
-        if (process.env.CHILD_INDEX === "2") {
-          setTimeout(() => process.exit(42), 10);
-        }`,
+      '  } else if (msg.method === "tools/call") {',
+      `  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo" }] } }) + "\\n", () => {
+      if (process.env.CHILD_INDEX === "2") {
+        setTimeout(() => process.exit(42), 2);
+      }
+    });
+  } else if (msg.method === "tools/call") {`,
     );
     await fsp.writeFile(serverScript, src);
 
@@ -2988,4 +2986,187 @@ test("isTrustedRegularStat(stat, platform) checks 0o022 mode bits regardless of 
   assert.equal(isTrustedRegularStat(regularGroupWritable, "darwin"), false);
   assert.equal(isTrustedRegularStat(regularGroupWritable, "win32"), true);
   assert.equal(isTrustedRegularStat(symlinkStat, "linux"), false);
+});
+
+test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools/list_changed and emits on real schema delta", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-digest-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const toolsFile = path.join(tmpDir, "tools.json");
+    await fsp.writeFile(
+      toolsFile,
+      JSON.stringify({
+        tools: [{ name: "lazy_find", description: "find", inputSchema: { type: "object" } }],
+      }),
+    );
+
+    const serverScript = path.join(tmpDir, "digest-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      [
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `const TOOLS_FILE = ${JSON.stringify(toolsFile)};`,
+        `const INV_PATH = ${JSON.stringify(invPath)};`,
+        'const INV_TAG = JSON.parse(fs.readFileSync(INV_PATH, "utf8")).tag;',
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "digest-mock", version: "1.0.0" } } }) + "\\n");',
+        '  } else if (msg.method === "tools/list") {',
+        '    const tools = JSON.parse(fs.readFileSync(TOOLS_FILE, "utf8"));',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: tools }) + "\\n");',
+        '  } else if (msg.method === "tools/call") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tag: INV_TAG, pid: process.pid } }) + "\\n");',
+        '  }',
+        '});',
+        'process.stdin.on("end", () => process.exit(0));',
+      ].join("\n"),
+    );
+
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 30,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    await h.waitForMessage((m) => m.id === 2);
+
+    // Swap with identical canonical tools/list -> MUST suppress notifications/tools/list_changed!
+    await fsp.writeFile(
+      toolsFile,
+      JSON.stringify({
+        tools: [{ inputSchema: { type: "object" }, description: "find", name: "lazy_find" }],
+      }),
+    );
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed").length,
+      0,
+      "identical canonical tools/list must suppress notifications/tools/list_changed",
+    );
+
+    // Swap with changed tools/list -> MUST emit notifications/tools/list_changed once!
+    await fsp.writeFile(
+      toolsFile,
+      JSON.stringify({
+        tools: [
+          { name: "lazy_find", description: "find", inputSchema: { type: "object" } },
+          { name: "lazy_inspect", description: "inspect", inputSchema: { type: "object" } },
+        ],
+      }),
+    );
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
+    bumpMtime(invPath, 6);
+    await h.waitForMessage((m) => m.method === "notifications/tools/list_changed");
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed").length,
+      1,
+    );
+
+    // Confirm probe ID never leaked to client stdout.
+    assert.equal(
+      h.messages.some((m) => m.id === "__agy_lazy_hmr_probe_tools_list__"),
+      false,
+    );
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR rolls back when candidate worker crashes or emits corrupt stdout during tools/list probe", async () => {
+  for (const mode of ["crash", "corrupt"]) {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), `agy-hmr-probe-${mode}-`));
+    try {
+      const serverScript = path.join(tmpDir, "probe-fail-server.mjs");
+      await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1" }));
+
+      const h = createNdjsonHarness();
+      const loaderPromise = runFixedLoader({
+        args: ["serve"],
+        hmrModulePath: hmrPath,
+        resolveBinary: async () => serverScript,
+        spawnChild: (bin) =>
+          spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+        stdin: h.stdin,
+        stdout: h.stdout,
+        stderr: h.stderr,
+        pollIntervalMs: 30,
+        handshakeTimeoutMs: 2000,
+        toolsListProbeTimeoutMs: 2000,
+        inventoryPaths: [],
+        manifestCandidates: [],
+        env: {},
+      });
+
+      h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+      const r2 = await h.waitForMessage((m) => m.id === 2);
+      assert.equal(r2.result.version, "v1");
+      const v1Pid = r2.result.pid;
+
+      const probeBehavior =
+        mode === "crash"
+          ? "process.exit(1);"
+          : 'process.stdout.write("corrupt-probe-output\\n");';
+      await fsp.writeFile(
+        serverScript,
+        [
+          'import readline from "node:readline";',
+          'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+          'rl.on("line", (line) => {',
+          '  if (!line.trim()) return;',
+          '  const msg = JSON.parse(line);',
+          '  if (msg.method === "initialize") {',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "probe-fail", version: "2.0.0" } } }) + "\\n");',
+          '  } else if (msg.method === "tools/list") {',
+          `    ${probeBehavior}`,
+          '  }',
+          '});',
+          'process.stdin.on("end", () => process.exit(0));',
+        ].join("\n"),
+      );
+      bumpMtime(serverScript, 3);
+      await h.waitForStderr((s) => s.includes("HMR rollback"));
+
+      h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo" } });
+      const r3 = await h.waitForMessage((m) => m.id === 3);
+      assert.equal(r3.result.version, "v1");
+      assert.equal(r3.result.pid, v1Pid, `mode=${mode} must keep active worker`);
+      assert.equal(
+        h.messages.filter((m) => m.method === "notifications/tools/list_changed").length,
+        0,
+        `mode=${mode} rollback must not emit notifications/tools/list_changed`,
+      );
+
+      h.stdin.end();
+      assert.equal(await loaderPromise, 0);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  }
 });

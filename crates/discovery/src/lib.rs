@@ -11,8 +11,9 @@ pub mod manifest;
 pub mod scanner;
 
 pub use cache::{
-    cache_scope_for_source, current_unix_ms, current_unix_sec, CacheLookup, SchemaCache,
-    CACHE_SCHEMA_VERSION, INDEX_STAMP_FILENAME, MAX_CACHE_TTL_MS,
+    cache_entry_key, cache_scope_for_source, current_unix_ms, current_unix_sec,
+    prune_orphaned_cache_files, CacheLookup, SchemaCache, CACHE_SCHEMA_VERSION,
+    INDEX_STAMP_FILENAME, MAX_CACHE_TTL_MS,
 };
 pub use capabilities::{
     detect_workspace_markers, discover_direct_skill_dirs, discover_direct_skill_links,

@@ -817,6 +817,8 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
         has_hooks: true,
         has_rules: true,
         has_agents: false,
+        has_commands: false,
+        has_workflows: false,
         has_sidecars: false,
         has_themes: false,
         oauth_managed_servers: vec!["workspace-mcp".to_string()],

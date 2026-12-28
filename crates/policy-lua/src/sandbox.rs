@@ -129,6 +129,7 @@ pub(crate) fn create_sandboxed_lua(
 
 pub(crate) struct LuaSandbox {
     vm: SandboxedVm,
+    eval_count: AtomicU64,
 }
 
 impl LuaSandbox {
@@ -163,7 +164,10 @@ impl LuaSandbox {
             ));
         }
 
-        Ok(Self { vm })
+        Ok(Self {
+            vm,
+            eval_count: AtomicU64::new(0),
+        })
     }
 
     pub(crate) fn evaluate(
@@ -174,8 +178,14 @@ impl LuaSandbox {
         self.vm.instructions_used.store(0, Ordering::Relaxed);
 
         let result = self.invoke_classify(item, ctx);
-        // Reclaim any temporary Lua allocations created during evaluation.
-        let _ = self.vm.lua.gc_collect();
+        // Amortize full GC every 32 classifications (and always on error to reclaim failed bursts).
+        let count = self
+            .eval_count
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if count.is_multiple_of(32) || result.is_err() {
+            let _ = self.vm.lua.gc_collect();
+        }
 
         if result.is_err()
             && self.vm.instructions_used.load(Ordering::Relaxed) > self.vm.instruction_limit
@@ -475,6 +485,13 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevAtom {
+    None,
+    Literal,
+    Meta,
+}
+
 fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
     // Allow canonical O(n) anchored Lua trim pattern used by `default-pinning.lua`.
     if pattern == b"^%s*(.-)%s*$" {
@@ -483,6 +500,7 @@ fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
     let mut i = 0usize;
     let mut unbounded = 0usize;
     let mut prev_was_quant = false;
+    let mut prev_atom = PrevAtom::None;
     let mut in_class = false;
     while i < pattern.len() {
         let b = pattern[i];
@@ -490,27 +508,54 @@ fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
             // Skip escaped literal/class token.
             i += 2;
             prev_was_quant = false;
+            prev_atom = PrevAtom::Meta;
             continue;
         }
         if in_class {
             if b == b']' {
                 in_class = false;
+                prev_atom = PrevAtom::Meta;
+                prev_was_quant = false;
             }
             i += 1;
             continue;
         }
         if b == b'[' {
             in_class = true;
+            prev_atom = PrevAtom::None;
+            prev_was_quant = false;
             i += 1;
             continue;
         }
         if matches!(b, b'*' | b'+' | b'-') {
-            unbounded += 1;
-            if prev_was_quant || unbounded > max_unbounded {
-                return true;
+            if prev_atom != PrevAtom::None {
+                unbounded += 1;
+                if prev_was_quant || unbounded > max_unbounded {
+                    return true;
+                }
+                prev_was_quant = true;
+                prev_atom = PrevAtom::None;
+            } else {
+                prev_atom = PrevAtom::Literal;
+                prev_was_quant = false;
             }
-            prev_was_quant = true;
-        } else if b != b'.' {
+        } else if b == b'?' {
+            prev_atom = PrevAtom::None;
+            prev_was_quant = false;
+        } else if b == b'.' {
+            prev_atom = PrevAtom::Meta;
+            prev_was_quant = false;
+        } else if b == b')' {
+            prev_atom = if prev_was_quant {
+                PrevAtom::Meta
+            } else {
+                PrevAtom::Literal
+            };
+        } else if b == b'(' || (b == b'^' && i == 0) || (b == b'$' && i + 1 == pattern.len()) {
+            prev_atom = PrevAtom::None;
+            prev_was_quant = false;
+        } else {
+            prev_atom = PrevAtom::Literal;
             prev_was_quant = false;
         }
         i += 1;
@@ -526,10 +571,20 @@ mod pattern_guard_tests {
     fn rejects_catastrophic_backtracking_and_allows_normal_patterns() {
         assert!(has_dangerous_quantifiers(b".*.*.*$", 1));
         assert!(has_dangerous_quantifiers(b"(.*)(.*)b", 1));
+        assert!(has_dangerous_quantifiers(b"(.*)*", 1));
+        assert!(has_dangerous_quantifiers(b"a+b+", 1));
         assert!(has_dangerous_quantifiers(b"a*a*a*b", 1));
+        assert!(has_dangerous_quantifiers(b".-.-$", 1));
+        assert!(has_dangerous_quantifiers(b"%s-%w-", 1));
+        assert!(has_dangerous_quantifiers(b"a-a-a-a-a-a-a-a-a-a-b", 1));
+        assert!(has_dangerous_quantifiers(b"my-plugin-name", 1));
+        assert!(has_dangerous_quantifiers(b"-leading-hyphen-flag", 1));
         assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 1));
         assert!(!has_dangerous_quantifiers(b"skill:.*$", 1));
         assert!(!has_dangerous_quantifiers(b"^%s*(.-)%s*$", 1));
+        assert!(!has_dangerous_quantifiers(b"my%-plugin%-name", 1));
+        assert!(!has_dangerous_quantifiers(b"-leading", 1));
+        assert!(!has_dangerous_quantifiers(b"^-anchored-hyphen", 1));
     }
 
     #[test]
@@ -543,6 +598,27 @@ mod pattern_guard_tests {
             .eval::<Value>()
             .unwrap_err();
         assert!(err.to_string().contains("backtracking"));
+
+        let lazy_literal_err = vm
+            .lua
+            .load(r#"return string.match("aaaaaaaaaaaa!", "a-a-a-a-a-a-a-a-a-a-b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(lazy_literal_err.to_string().contains("backtracking"));
+
+        let plain_ok: Option<usize> = vm
+            .lua
+            .load(r#"return string.find("skill:my-plugin-name:tool", "my-plugin-name", 1, true)"#)
+            .eval()
+            .unwrap();
+        assert_eq!(plain_ok, Some(7));
+
+        let escaped_ok: Option<usize> = vm
+            .lua
+            .load(r#"return string.find("skill:my-plugin-name:tool", "my%-plugin%-name")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(escaped_ok, Some(7));
 
         let oversized_err = vm
             .lua

@@ -1,26 +1,201 @@
-use crate::runtime::AppRuntime;
-use agy_lazy_contracts::{AgyLazyError, ErrorCode, McpTransportPort, PinTier};
-use agy_lazy_router::{canonicalize_json, ListChangedCallback};
+use crate::runtime::{
+    default_global_config_dir, default_workspace_config_path, AppRuntime, DEFAULT_CACHE_REL,
+    DEFAULT_CONFIG_ROOT_REL, DEFAULT_GLOBAL_CONFIG_CANDIDATES,
+};
+use agy_lazy_contracts::{AgyLazyError, ErrorCode, McpServerConfig, McpTransportPort, PinTier};
+use agy_lazy_router::{canonicalize_json, LazyMcpTransport, ListChangedCallback};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "agy-lazy";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+type FileStatStamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
+type InFlightMap = HashMap<String, (u64, Arc<AtomicBool>, AbortHandle)>;
+type AppSlot = Arc<std::sync::RwLock<Arc<AppRuntime>>>;
+type ToolsHashSlot = Arc<std::sync::Mutex<[u8; 32]>>;
 
 enum BoundedLine {
     Eof,
     Line(Vec<u8>),
     TooLong,
+}
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    requested
+        .and_then(|req| {
+            SUPPORTED_MCP_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|&supported| supported == req)
+        })
+        .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION)
+}
+
+fn canonical_id_key(id: &Value) -> String {
+    serde_json::to_string(&canonicalize_json(id)).unwrap_or_else(|_| id.to_string())
+}
+
+pub(crate) fn compute_tools_list_hash(app: &AppRuntime) -> [u8; 32] {
+    let tools = app.router.list_tools();
+    let canonical = canonicalize_json(&json!({ "tools": tools }));
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher.finalize().into()
+}
+
+pub(crate) fn emit_list_changed_if_changed(
+    app: &AppRuntime,
+    last_tools_hash: &ToolsHashSlot,
+    notify_tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    let next_hash = compute_tools_list_hash(app);
+    let mut guard = last_tools_hash.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == next_hash {
+        return false;
+    }
+    *guard = next_hash;
+    drop(guard);
+    let _ = notify_tx.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    }));
+    true
+}
+
+fn stat_stamp(path: &Path) -> FileStatStamp {
+    let meta = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    (path.to_path_buf(), meta)
+}
+
+fn collect_reload_fingerprint(
+    workspace: &Path,
+    explicit_config: Option<&Path>,
+    global_root: Option<&Path>,
+) -> Vec<FileStatStamp> {
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if let Some(g_root) = global_root {
+        paths.insert(
+            g_root
+                .join(".agy-lazy")
+                .join("snapshots")
+                .join("inventory.json"),
+        );
+        paths.insert(g_root.join(DEFAULT_CACHE_REL).join(".index-stamp"));
+    }
+
+    paths.insert(
+        workspace
+            .join(DEFAULT_CONFIG_ROOT_REL)
+            .join(".agy-lazy")
+            .join("snapshots")
+            .join("inventory.json"),
+    );
+    paths.insert(workspace.join(DEFAULT_CACHE_REL).join(".index-stamp"));
+
+    if let Some(explicit) = explicit_config {
+        paths.insert(explicit.to_path_buf());
+    } else {
+        if let Some(g_root) = global_root {
+            for rel in DEFAULT_GLOBAL_CONFIG_CANDIDATES {
+                paths.insert(g_root.join(rel));
+            }
+        }
+        for rel in crate::runtime::DEFAULT_CONFIG_CANDIDATES {
+            paths.insert(workspace.join(rel));
+        }
+        if let Some(ws_cfg) = default_workspace_config_path(workspace) {
+            paths.insert(ws_cfg);
+        }
+    }
+
+    paths.into_iter().map(|p| stat_stamp(&p)).collect()
+}
+
+fn diff_removed_or_modified_servers(
+    old_servers: &[McpServerConfig],
+    new_servers: &[McpServerConfig],
+) -> Vec<String> {
+    let new_map: BTreeMap<&str, &McpServerConfig> =
+        new_servers.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut changed = Vec::new();
+    for old_srv in old_servers {
+        match new_map.get(old_srv.name.as_str()) {
+            Some(new_srv) if *new_srv == old_srv => {}
+            _ => changed.push(old_srv.name.clone()),
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reload_runtime_once(
+    app_slot: &AppSlot,
+    shared_transport: &Arc<LazyMcpTransport>,
+    last_tools_hash: &ToolsHashSlot,
+    notify_tx: &mpsc::UnboundedSender<Value>,
+    workspace: PathBuf,
+    explicit_config: Option<PathBuf>,
+    list_changed_cb: Option<ListChangedCallback>,
+    global_config_root_override: Option<PathBuf>,
+    trust_file_override: Option<PathBuf>,
+    client_workspace_cwd: Option<PathBuf>,
+) -> Result<(bool, Vec<String>), AgyLazyError> {
+    let transport_for_build = Arc::clone(shared_transport);
+    let new_app = tokio::task::spawn_blocking(move || {
+        AppRuntime::load_with_shared_transport(
+            workspace,
+            explicit_config,
+            list_changed_cb,
+            global_config_root_override,
+            trust_file_override,
+            Some(transport_for_build),
+        )
+    })
+    .await
+    .map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("in-process reload task failed: {err}"),
+        )
+    })??;
+
+    if let Some(cwd) = client_workspace_cwd {
+        new_app.set_client_workspace_cwd(cwd);
+    }
+
+    let old_app = app_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let evicted = diff_removed_or_modified_servers(&old_app.servers, &new_app.servers);
+    for server_name in &evicted {
+        shared_transport.evict_server(server_name).await;
+    }
+
+    let new_arc = Arc::new(new_app);
+    {
+        let mut slot = app_slot.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Arc::clone(&new_arc);
+    }
+    let list_changed = emit_list_changed_if_changed(&new_arc, last_tools_hash, notify_tx);
+    Ok((list_changed, evicted))
 }
 
 /// Serves the unified 3-meta-tool MCP JSON-RPC 2.0 protocol over `stdin`/`stdout`.
@@ -31,26 +206,40 @@ pub async fn serve_stdio(
     explicit_config: Option<PathBuf>,
 ) -> Result<(), AgyLazyError> {
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<Value>();
+    let app_slot_cell: Arc<OnceLock<AppSlot>> = Arc::new(OnceLock::new());
+    let last_hash_cell: Arc<OnceLock<ToolsHashSlot>> = Arc::new(OnceLock::new());
+    let cb_app_cell = Arc::clone(&app_slot_cell);
+    let cb_hash_cell = Arc::clone(&last_hash_cell);
+    let cb_notify_tx = notify_tx.clone();
     let list_changed_cb: ListChangedCallback = Arc::new(move |server_name: &str| {
         tracing::debug!(
             server = %server_name,
             "downstream MCP server emitted notifications/tools/list_changed"
         );
-        let _ = notify_tx.send(json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/tools/list_changed"
-        }));
+        if let (Some(slot), Some(hash_slot)) = (cb_app_cell.get(), cb_hash_cell.get()) {
+            let current = slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+            emit_list_changed_if_changed(&current, hash_slot, &cb_notify_tx);
+        }
     });
 
-    let app = Arc::new(AppRuntime::load_with_list_changed(
-        workspace,
-        explicit_config,
-        Some(list_changed_cb),
+    let initial_app = Arc::new(AppRuntime::load_with_list_changed(
+        workspace.clone(),
+        explicit_config.clone(),
+        Some(Arc::clone(&list_changed_cb)),
     )?);
+    let shared_transport = Arc::clone(&initial_app.transport);
+    let last_tools_hash: ToolsHashSlot =
+        Arc::new(std::sync::Mutex::new(compute_tools_list_hash(&initial_app)));
+    let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::clone(&initial_app)));
+    let client_cwd_slot: Arc<std::sync::RwLock<Option<PathBuf>>> =
+        Arc::new(std::sync::RwLock::new(None));
 
-    let idle_timeout_sec = app.config.mcp_proxy.idle_timeout_sec;
+    let _ = app_slot_cell.set(Arc::clone(&app_slot));
+    let _ = last_hash_cell.set(Arc::clone(&last_tools_hash));
+
+    let idle_timeout_sec = initial_app.config.mcp_proxy.idle_timeout_sec;
     let reaper_handle = if idle_timeout_sec > 0 {
-        let transport = Arc::clone(&app.transport);
+        let transport = Arc::clone(&shared_transport);
         let interval_sec = (idle_timeout_sec / 2).clamp(1, 30);
         Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_sec));
@@ -68,38 +257,121 @@ pub async fn serve_stdio(
         None
     };
 
+    let reload_handle = {
+        let global_root = default_global_config_dir();
+        let mut last_fp = collect_reload_fingerprint(
+            &workspace,
+            explicit_config.as_deref(),
+            global_root.as_deref(),
+        );
+        let poll_slot = Arc::clone(&app_slot);
+        let poll_transport = Arc::clone(&shared_transport);
+        let poll_hash = Arc::clone(&last_tools_hash);
+        let poll_notify = notify_tx.clone();
+        let poll_cwd = Arc::clone(&client_cwd_slot);
+        let poll_ws = workspace.clone();
+        let poll_cfg = explicit_config.clone();
+        let poll_cb = Arc::clone(&list_changed_cb);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(RELOAD_POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let next_fp = collect_reload_fingerprint(
+                    &poll_ws,
+                    poll_cfg.as_deref(),
+                    global_root.as_deref(),
+                );
+                if next_fp == last_fp {
+                    continue;
+                }
+                let saved_cwd = poll_cwd.read().unwrap_or_else(|e| e.into_inner()).clone();
+                match reload_runtime_once(
+                    &poll_slot,
+                    &poll_transport,
+                    &poll_hash,
+                    &poll_notify,
+                    poll_ws.clone(),
+                    poll_cfg.clone(),
+                    Some(Arc::clone(&poll_cb)),
+                    None,
+                    None,
+                    saved_cwd,
+                )
+                .await
+                {
+                    Ok((list_changed, evicted)) => {
+                        last_fp = next_fp;
+                        tracing::debug!(
+                            list_changed,
+                            evicted = ?evicted,
+                            "reloaded agy-lazy runtime in-process"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "in-process reload failed; keeping previous runtime active"
+                        );
+                    }
+                }
+            }
+        })
+    };
+
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let result = serve_loop_with_io(Arc::clone(&app), stdin, stdout, notify_rx).await;
+    let result = serve_loop_with_io(
+        Arc::clone(&app_slot),
+        stdin,
+        stdout,
+        notify_rx,
+        Some(Arc::clone(&client_cwd_slot)),
+    )
+    .await;
+
+    reload_handle.abort();
+    let _ = reload_handle.await;
 
     if let Some(handle) = reaper_handle {
         handle.abort();
         let _ = handle.await;
     }
 
-    app.shutdown_transport().await;
+    shared_transport.shutdown_all().await;
     result
 }
 
 async fn serve_loop_with_io<R, W>(
-    app: Arc<AppRuntime>,
+    app_slot: AppSlot,
     reader: R,
     writer: W,
     notify_rx: mpsc::UnboundedReceiver<Value>,
+    client_cwd_slot: Option<Arc<std::sync::RwLock<Option<PathBuf>>>>,
 ) -> Result<(), AgyLazyError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    serve_loop_with_io_bounded(app, reader, writer, notify_rx, MAX_JSONRPC_LINE_BYTES).await
+    serve_loop_with_io_bounded(
+        app_slot,
+        reader,
+        writer,
+        notify_rx,
+        MAX_JSONRPC_LINE_BYTES,
+        client_cwd_slot,
+    )
+    .await
 }
 
 async fn serve_loop_with_io_bounded<R, W>(
-    app: Arc<AppRuntime>,
+    app_slot: AppSlot,
     reader: R,
     mut writer: W,
     mut notify_rx: mpsc::UnboundedReceiver<Value>,
     max_line_bytes: usize,
+    client_cwd_slot: Option<Arc<std::sync::RwLock<Option<PathBuf>>>>,
 ) -> Result<(), AgyLazyError>
 where
     R: AsyncRead + Unpin,
@@ -108,6 +380,9 @@ where
     let mut buf_reader = BufReader::new(reader);
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<Value>();
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let in_flight: Arc<std::sync::Mutex<InFlightMap>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let next_seq = AtomicU64::new(1);
     let mut notify_open = true;
     let mut line_buf = Vec::new();
     let mut discarding = false;
@@ -157,13 +432,102 @@ where
                         }
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(msg) => {
-                                let app_cloned = Arc::clone(&app);
-                                let tx = resp_tx.clone();
-                                tasks.spawn(async move {
-                                    if let Some(frame) = handle_message(&app_cloned, msg).await {
-                                        let _ = tx.send(frame);
+                                if let Some(obj) = msg.as_object() {
+                                    let is_notification = obj.get("id").is_none();
+                                    if is_notification {
+                                        if let Some(method) = obj.get("method").and_then(Value::as_str) {
+                                            match method {
+                                                "notifications/cancelled" => {
+                                                    if let Some(cancel_id) = obj
+                                                        .get("params")
+                                                        .and_then(|p| p.get("requestId"))
+                                                        .filter(|v| !v.is_null())
+                                                    {
+                                                        let key = canonical_id_key(cancel_id);
+                                                        let entry = in_flight
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner())
+                                                            .remove(&key);
+                                                        if let Some((_seq, cancelled, handle)) = entry {
+                                                            cancelled.store(true, Ordering::Release);
+                                                            handle.abort();
+                                                            tracing::debug!(request_id = %key, "aborted cancelled JSON-RPC request");
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                                "notifications/roots/list_changed" => {
+                                                    tracing::debug!("received notifications/roots/list_changed");
+                                                    continue;
+                                                }
+                                                _ => {
+                                                    tracing::debug!(method = %method, "received MCP notification");
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                     }
-                                });
+                                }
+
+                                let req_id_key = msg
+                                    .as_object()
+                                    .and_then(|o| o.get("id"))
+                                    .filter(|v| !v.is_null())
+                                    .map(canonical_id_key);
+                                let app_cloned = app_slot
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                let cwd_slot_cloned = client_cwd_slot.clone();
+                                let tx = resp_tx.clone();
+                                let cancelled_flag = Arc::new(AtomicBool::new(false));
+                                let cancelled_for_task = Arc::clone(&cancelled_flag);
+                                let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                                let in_flight_for_task = Arc::clone(&in_flight);
+                                if let Some(key) = req_id_key {
+                                    let key_for_task = key.clone();
+                                    let mut map =
+                                        in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                    let abort_handle = tasks.spawn(async move {
+                                        let reply = handle_message_with_cwd_slot(
+                                            &app_cloned,
+                                            msg,
+                                            cwd_slot_cloned.as_deref(),
+                                        )
+                                        .await;
+                                        {
+                                            let mut map = in_flight_for_task
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if map
+                                                .get(&key_for_task)
+                                                .is_some_and(|(s, _, _)| *s == seq)
+                                            {
+                                                map.remove(&key_for_task);
+                                            }
+                                        }
+                                        if let Some(frame) = reply {
+                                            if !cancelled_for_task.load(Ordering::Acquire) {
+                                                let _ = tx.send(frame);
+                                            }
+                                        }
+                                    });
+                                    map.insert(key, (seq, cancelled_flag, abort_handle));
+                                } else {
+                                    tasks.spawn(async move {
+                                        let reply = handle_message_with_cwd_slot(
+                                            &app_cloned,
+                                            msg,
+                                            cwd_slot_cloned.as_deref(),
+                                        )
+                                        .await;
+                                        if let Some(frame) = reply {
+                                            if !cancelled_for_task.load(Ordering::Acquire) {
+                                                let _ = tx.send(frame);
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             Err(err) => {
                                 let frame = jsonrpc_error(
@@ -376,7 +740,16 @@ async fn write_ndjson_frame_or_disconnect<W: AsyncWrite + Unpin>(
     Ok(true)
 }
 
+#[cfg(test)]
 async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
+    handle_message_with_cwd_slot(app, msg, None).await
+}
+
+async fn handle_message_with_cwd_slot(
+    app: &AppRuntime,
+    msg: Value,
+    client_cwd_slot: Option<&std::sync::RwLock<Option<PathBuf>>>,
+) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -418,13 +791,18 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
     match method {
         "initialize" => {
             if let Some(dir) = extract_initialize_workspace_dir(&params) {
+                if let Some(slot) = client_cwd_slot {
+                    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+                }
                 app.set_client_workspace_cwd(dir);
             }
+            let protocol_version = negotiate_protocol_version(&params);
             Some(jsonrpc_ok(
                 req_id,
                 json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": protocol_version,
                     "capabilities": {
+                        "logging": {},
                         "resources": {},
                         "tools": {
                             "listChanged": true
@@ -438,6 +816,18 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
             ))
         }
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "logging/setLevel" => {
+            if let Some(level) = params.get("level") {
+                if !level.is_string() {
+                    return Some(jsonrpc_error(
+                        req_id,
+                        -32602,
+                        "logging/setLevel requires string params.level",
+                    ));
+                }
+            }
+            Some(jsonrpc_ok(req_id, json!({})))
+        }
         "resources/list" => {
             let excluded_ids: BTreeSet<&str> = app
                 .catalog_items
@@ -944,7 +1334,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn serve_loop_multiplexes_list_changed_notifications_as_ndjson() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load(tmp.path().to_path_buf(), None).unwrap(),
+        )));
 
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(json!({
@@ -957,10 +1349,9 @@ mod tests {
         let (mut client_write, server_read) = tokio::io::duplex(4096);
         let (server_write, mut client_read) = tokio::io::duplex(4096);
 
-        let server_task =
-            tokio::spawn(
-                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
-            );
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
 
         client_write
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
@@ -988,16 +1379,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn non_object_and_empty_object_frames_return_invalid_request_error() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load(tmp.path().to_path_buf(), None).unwrap(),
+        )));
         let (_tx, rx) = mpsc::unbounded_channel();
 
         let (mut client_write, server_read) = tokio::io::duplex(4096);
         let (server_write, mut client_read) = tokio::io::duplex(4096);
 
-        let server_task =
-            tokio::spawn(
-                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
-            );
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
 
         client_write
             .write_all(
@@ -1032,14 +1424,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn oversized_request_line_returns_32600_and_recovers_on_next_line() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load(tmp.path().to_path_buf(), None).unwrap(),
+        )));
         let (_tx, rx) = mpsc::unbounded_channel();
 
         let (mut client_write, server_read) = tokio::io::duplex(4096);
         let (server_write, mut client_read) = tokio::io::duplex(4096);
 
         let server_task = tokio::spawn(async move {
-            serve_loop_with_io_bounded(app, server_read, server_write, rx, 64).await
+            serve_loop_with_io_bounded(app_slot, server_read, server_write, rx, 64, None).await
         });
 
         let oversized = format!(
@@ -1075,7 +1469,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn closed_writer_on_eof_returns_ok_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load(tmp.path().to_path_buf(), None).unwrap(),
+        )));
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(json!({
             "jsonrpc": "2.0",
@@ -1089,7 +1485,7 @@ mod tests {
         drop(client_read);
         client_write.shutdown().await.unwrap();
 
-        let result = serve_loop_with_io(app, server_read, server_write, rx).await;
+        let result = serve_loop_with_io(app_slot, server_read, server_write, rx, None).await;
         assert!(
             result.is_ok(),
             "expected clean EOF on closed writer: {result:?}"
@@ -1161,7 +1557,7 @@ mod tests {
         .unwrap();
         let trust_file = tmp.path().join("trusted.json");
         crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
-        let app = Arc::new(
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
             AppRuntime::load_with_trust_file(
                 tmp.path().to_path_buf(),
                 Some(cfg_path),
@@ -1170,16 +1566,15 @@ mod tests {
                 Some(trust_file),
             )
             .unwrap(),
-        );
+        )));
         let (_tx, rx) = mpsc::unbounded_channel();
         let (mut client_write, server_read) = tokio::io::duplex(8192);
         let (server_write, client_read) = tokio::io::duplex(8192);
         let mut client_lines = BufReader::new(client_read).lines();
 
-        let server_task =
-            tokio::spawn(
-                async move { serve_loop_with_io(app, server_read, server_write, rx).await },
-            );
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
 
         // 1. Start slow tools/call (id=1) and wait until mock TCP listener accepts it.
         client_write
@@ -1391,5 +1786,269 @@ mod tests {
             valid_out["_meta"],
             json!({ "ui": { "resourceUri": "ui://widget" } })
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialize_negotiates_protocol_version_logging_and_roots_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+
+        for (requested, expected) in [
+            (Some("2025-11-25"), "2025-11-25"),
+            (Some("2025-06-18"), "2025-06-18"),
+            (Some("2025-03-26"), "2025-03-26"),
+            (Some("1999-01-01"), "2025-03-26"),
+            (None, "2025-03-26"),
+        ] {
+            let params = match requested {
+                Some(v) => json!({ "protocolVersion": v }),
+                None => json!({}),
+            };
+            let resp = handle_message(
+                &app,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["result"]["protocolVersion"], json!(expected));
+            assert_eq!(resp["result"]["capabilities"]["logging"], json!({}));
+        }
+
+        let log_ok = handle_message(
+            &app,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "logging/setLevel", "params": { "level": "info" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log_ok["result"], json!({}));
+
+        let log_bad = handle_message(
+            &app,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "logging/setLevel", "params": { "level": 123 } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log_bad["error"]["code"], json!(-32602));
+
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(app));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (mut client_write, server_read) = tokio::io::duplex(4096);
+        let (server_write, mut client_read) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n",
+            )
+            .await
+            .unwrap();
+        client_write.shutdown().await.unwrap();
+        let mut output = String::new();
+        client_read.read_to_string(&mut output).await.unwrap();
+        server_task.await.unwrap().unwrap();
+        let frames: Vec<Value> = output
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["id"], json!(4));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notifications_cancelled_aborts_in_flight_request_and_suppresses_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_srv = Arc::clone(&hold);
+        let mock_http = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            hold_srv.notified().await;
+            drop(socket);
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join(".agents");
+        let cache_dir = tmp.path().join(DEFAULT_CACHE_REL);
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "hang-http": { "serverUrl": format!("http://{addr}/mcp") }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let srv = McpServerConfig {
+            name: "hang-http".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        let tool = McpToolDescriptor {
+            id: "mcp:hang-http:slow".to_string(),
+            server_name: "hang-http".to_string(),
+            name: "slow".to_string(),
+            source: "workspace".to_string(),
+            summary: "Slow".to_string(),
+            description: "Slow".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 10,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        SchemaCache::new(cache_dir, 3600)
+            .store_scoped(&srv, "workspace", &[tool], current_unix_ms(), None)
+            .unwrap();
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load_with_trust_file(
+                tmp.path().to_path_buf(),
+                Some(cfg_path),
+                None,
+                None,
+                Some(trust_file),
+            )
+            .unwrap(),
+        )));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let mut client_lines = BufReader::new(client_read).lines();
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"lazy_call\",\"arguments\":{\"id\":\"mcp:hang-http:slow\",\"arguments\":{}}}}\n",
+            )
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}\n{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"ping\"}\n",
+            )
+            .await
+            .unwrap();
+        client_write.shutdown().await.unwrap();
+
+        let mut frames = Vec::new();
+        while let Ok(Some(line)) =
+            tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+                .await
+                .unwrap_or(Ok(None))
+        {
+            frames.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        hold.notify_one();
+        mock_http.await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        assert!(
+            !frames.iter().any(|f| f.get("id") == Some(&json!(42))),
+            "cancelled request 42 must not emit a response: {frames:?}"
+        );
+        assert!(frames.iter().any(|f| f.get("id") == Some(&json!(43))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_changed_hash_gate_and_selective_reload_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let mcp_cfg = agents_dir.join("mcp_config.json");
+        fs::write(
+            &mcp_cfg,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "keep-srv": { "command": "keep-bin", "args": [] },
+                    "mod-srv": { "command": "mod-bin-v1", "args": [] },
+                    "drop-srv": { "command": "drop-bin", "args": [] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+
+        let initial = Arc::new(
+            AppRuntime::load_with_trust_file(
+                tmp.path().to_path_buf(),
+                Some(cfg_path.clone()),
+                None,
+                None,
+                Some(trust_file.clone()),
+            )
+            .unwrap(),
+        );
+        let shared_transport = Arc::clone(&initial.transport);
+        let last_hash: ToolsHashSlot =
+            Arc::new(std::sync::Mutex::new(compute_tools_list_hash(&initial)));
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::clone(&initial)));
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+
+        // Unchanged tools/list digest suppresses notifications/tools/list_changed.
+        assert!(!emit_list_changed_if_changed(
+            &initial, &last_hash, &notify_tx
+        ));
+        assert!(notify_rx.try_recv().is_err());
+
+        // Modify `mod-srv`, remove `drop-srv`, keep `keep-srv` untouched.
+        fs::write(
+            &mcp_cfg,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "keep-srv": { "command": "keep-bin", "args": [] },
+                    "mod-srv": { "command": "mod-bin-v2", "args": [] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (list_changed, mut evicted) = reload_runtime_once(
+            &app_slot,
+            &shared_transport,
+            &last_hash,
+            &notify_tx,
+            tmp.path().to_path_buf(),
+            Some(cfg_path),
+            None,
+            None,
+            Some(trust_file),
+            None,
+        )
+        .await
+        .unwrap();
+        evicted.sort();
+        assert_eq!(evicted, vec!["drop-srv".to_string(), "mod-srv".to_string()]);
+        assert!(!list_changed);
+        assert!(notify_rx.try_recv().is_err());
     }
 }

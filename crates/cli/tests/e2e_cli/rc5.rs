@@ -1137,7 +1137,13 @@ promote_score_threshold = 3.0
 
     // 6a. --dry-run validates against schema and performs ZERO config mutation
     let dry_out = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
-        .args(["optimize", "--dry-run"])
+        .args([
+            "optimize",
+            "--scope",
+            "workspace",
+            "--demote-explicit",
+            "--dry-run",
+        ])
         .output()
         .expect("run optimize --dry-run");
     assert!(
@@ -1166,7 +1172,13 @@ promote_score_threshold = 3.0
 
     // 6b. --apply updates pinning.pinned atomically for the next session
     let apply_out = cmd_with_fake_home(&workspace, Some(&cfg_path), &fake_home)
-        .args(["optimize", "--apply"])
+        .args([
+            "optimize",
+            "--scope",
+            "workspace",
+            "--demote-explicit",
+            "--apply",
+        ])
         .output()
         .expect("run optimize --apply");
     assert!(

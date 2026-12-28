@@ -1,6 +1,6 @@
 use agy_lazy_contracts::{
-    AgyLazyError, CatalogItem, DefaultPinTier, ErrorCode, PinTier, PinningConfig, PolicyContext,
-    PolicyEnginePort,
+    AgyLazyError, CatalogItem, CatalogItemKind, DefaultPinTier, ErrorCode, PinTier, PinningConfig,
+    PolicyContext, PolicyEnginePort,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,6 +174,61 @@ impl PinningEngine {
             }
         }
 
+        // Pre-evaluate `policy` on remaining MCP tools sharing a server so dynamically
+        // excluded tools do not inflate `server_total_tokens` in Pass 2 or Pass 3.
+        let mut server_tool_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for item in items.iter() {
+            if item.kind == CatalogItemKind::McpTool && !self.excluded_set.contains(&item.id) {
+                if let Some(srv) = item.server_name.as_deref() {
+                    *server_tool_counts.entry(srv).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut dynamic_excluded: BTreeSet<String> = BTreeSet::new();
+        if let Some(engine) = policy {
+            let initial_ctx = PolicyContext {
+                pinned_tokens_used: 0,
+                max_pinned_tokens: self.config.max_pinned_tokens,
+                promote_after_searches: self.promote_after_searches,
+                baseline_turns: self.baseline_turns,
+                workspace_markers: self.workspace_markers.clone(),
+                active_profile: self.active_profile.clone(),
+            };
+            for &idx in &remaining_indices {
+                let item = &items[idx];
+                let shares_server = item.kind == CatalogItemKind::McpTool
+                    && item
+                        .server_name
+                        .as_deref()
+                        .and_then(|srv| server_tool_counts.get(srv))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                if shares_server
+                    && engine.classify(&item.to_policy_view(), &initial_ctx) == PinTier::Excluded
+                {
+                    dynamic_excluded.insert(item.id.clone());
+                }
+            }
+        }
+
+        // Precompute server-level eager token cost across all non-excluded MCP tools
+        // sharing `server_name` (pinning any tool on a server exposes that server's tools).
+        let mut server_total_tokens: BTreeMap<String, u64> = BTreeMap::new();
+        for item in items.iter() {
+            if item.kind == CatalogItemKind::McpTool
+                && !self.excluded_set.contains(&item.id)
+                && !dynamic_excluded.contains(&item.id)
+            {
+                if let Some(ref srv) = item.server_name {
+                    let entry = server_total_tokens.entry(srv.clone()).or_insert(0);
+                    *entry = entry.saturating_add(item.estimated_tokens);
+                }
+            }
+        }
+        let mut pinned_servers: BTreeSet<String> = BTreeSet::new();
+
         // Pass 2: explicit `pinned` ordered by config priority, then `id` ascending.
         pinned_indices.sort_by(|&(prio_a, idx_a), &(prio_b, idx_b)| {
             prio_a
@@ -182,11 +237,24 @@ impl PinningEngine {
         });
         for (_, idx) in pinned_indices {
             let item = &mut items[idx];
-            try_assign_pinned(item, self.config.max_pinned_tokens, &mut summary);
+            try_assign_pinned(
+                item,
+                self.config.max_pinned_tokens,
+                &server_total_tokens,
+                &mut pinned_servers,
+                &mut summary,
+            );
         }
 
-        // Pass 3: remaining items sorted deterministically by `id` ascending.
-        remaining_indices.sort_by(|&a, &b| items[a].id.cmp(&items[b].id));
+        // Pass 3: remaining items sorted by hottest (`search_hits` DESC), then
+        // `estimated_tokens` ASC, then `id` ASC so hot items get budget priority.
+        remaining_indices.sort_by(|&a, &b| {
+            items[b]
+                .search_hits
+                .cmp(&items[a].search_hits)
+                .then_with(|| items[a].estimated_tokens.cmp(&items[b].estimated_tokens))
+                .then_with(|| items[a].id.cmp(&items[b].id))
+        });
         let default_tier = match self.config.default_tier {
             DefaultPinTier::Lazy => PinTier::Lazy,
             DefaultPinTier::Excluded => PinTier::Excluded,
@@ -211,7 +279,13 @@ impl PinningEngine {
 
             match requested {
                 PinTier::Pinned => {
-                    try_assign_pinned(item, self.config.max_pinned_tokens, &mut summary);
+                    try_assign_pinned(
+                        item,
+                        self.config.max_pinned_tokens,
+                        &server_total_tokens,
+                        &mut pinned_servers,
+                        &mut summary,
+                    );
                 }
                 PinTier::Lazy => {
                     item.tier = PinTier::Lazy;
@@ -229,14 +303,36 @@ impl PinningEngine {
     }
 }
 
-fn try_assign_pinned(item: &mut CatalogItem, max_budget: u64, summary: &mut PinningSummary) {
-    let next_total = summary
-        .pinned_tokens_used
-        .saturating_add(item.estimated_tokens);
+fn try_assign_pinned(
+    item: &mut CatalogItem,
+    max_budget: u64,
+    server_total_tokens: &BTreeMap<String, u64>,
+    pinned_servers: &mut BTreeSet<String>,
+    summary: &mut PinningSummary,
+) {
+    let cost = match (item.kind, item.server_name.as_deref()) {
+        (CatalogItemKind::McpTool, Some(srv)) => {
+            if pinned_servers.contains(srv) {
+                0
+            } else {
+                server_total_tokens
+                    .get(srv)
+                    .copied()
+                    .unwrap_or(item.estimated_tokens)
+            }
+        }
+        _ => item.estimated_tokens,
+    };
+    let next_total = summary.pinned_tokens_used.saturating_add(cost);
     if next_total <= max_budget {
         item.tier = PinTier::Pinned;
         summary.pinned_tokens_used = next_total;
         summary.pinned_count += 1;
+        if item.kind == CatalogItemKind::McpTool {
+            if let Some(srv) = item.server_name.as_ref() {
+                pinned_servers.insert(srv.clone());
+            }
+        }
     } else {
         // Overflow items are demoted cleanly to `lazy`.
         item.tier = PinTier::Lazy;

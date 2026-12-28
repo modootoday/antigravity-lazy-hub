@@ -29,7 +29,12 @@ mod tests {
         }
     }
 
-    fn make_item(id: &str, estimated_tokens: u64, search_hits: u64) -> CatalogItem {
+    fn make_item_on_server(
+        id: &str,
+        server: &str,
+        estimated_tokens: u64,
+        search_hits: u64,
+    ) -> CatalogItem {
         CatalogItem {
             id: id.to_string(),
             kind: CatalogItemKind::McpTool,
@@ -37,7 +42,7 @@ mod tests {
             source: "test".to_string(),
             summary: format!("summary for {id}"),
             description: format!("desc for {id}"),
-            server_name: Some("srv".to_string()),
+            server_name: Some(server.to_string()),
             input_schema: None,
             skill_body: None,
             references: Vec::new(),
@@ -46,6 +51,10 @@ mod tests {
             estimated_tokens,
             search_hits,
         }
+    }
+
+    fn make_item(id: &str, estimated_tokens: u64, search_hits: u64) -> CatalogItem {
+        make_item_on_server(id, "srv", estimated_tokens, search_hits)
     }
 
     #[test]
@@ -98,9 +107,9 @@ mod tests {
         };
         let engine = PinningEngine::new(cfg, 3, 5);
         let items = vec![
-            make_item("c", 200, 0),
-            make_item("a", 300, 0),
-            make_item("b", 250, 0), // overflows 300 + 250 = 550 > 500
+            make_item_on_server("c", "srv-c", 200, 0),
+            make_item_on_server("a", "srv-a", 300, 0),
+            make_item_on_server("b", "srv-b", 250, 0), // overflows 300 + 250 = 550 > 500
         ];
 
         let outcome = engine.classify_all(&items, None);
@@ -132,7 +141,10 @@ mod tests {
         let policy = StubPolicy { decisions };
 
         let engine = PinningEngine::new(cfg, 3, 5);
-        let items = vec![make_item("a-policy", 300, 5), make_item("z-core", 350, 0)];
+        let items = vec![
+            make_item_on_server("a-policy", "srv-a", 300, 5),
+            make_item_on_server("z-core", "srv-z", 350, 0),
+        ];
 
         let outcome = engine.classify_all(&items, Some(&policy));
         let by_id: BTreeMap<&str, PinTier> = outcome
@@ -284,5 +296,151 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert!(captured[1].workspace_markers.is_empty());
         assert_eq!(captured[1].active_profile, None);
+    }
+
+    #[test]
+    fn pass3_sorts_by_hottest_search_hits_then_tokens_then_id() {
+        let cfg = PinningConfig {
+            default_tier: DefaultPinTier::Lazy,
+            pinned: Vec::new(),
+            excluded: Vec::new(),
+            max_pinned_tokens: 250,
+            max_meta_tool_tokens: 400,
+        };
+        let mut decisions = BTreeMap::new();
+        decisions.insert("a-cold".to_string(), PinTier::Pinned);
+        decisions.insert("z-hot".to_string(), PinTier::Pinned);
+        decisions.insert("m-tie-big".to_string(), PinTier::Pinned);
+        decisions.insert("n-tie-small".to_string(), PinTier::Pinned);
+        let policy = StubPolicy { decisions };
+
+        let engine = PinningEngine::new(cfg, 1, 5);
+        let items = vec![
+            make_item_on_server("a-cold", "srv-a", 100, 1),
+            make_item_on_server("z-hot", "srv-z", 120, 10),
+            make_item_on_server("m-tie-big", "srv-m", 200, 5),
+            make_item_on_server("n-tie-small", "srv-n", 100, 5),
+        ];
+
+        let outcome = engine.classify_all(&items, Some(&policy));
+        let by_id: BTreeMap<&str, PinTier> = outcome
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.tier))
+            .collect();
+
+        // z-hot (hits=10, 120 tok) wins first, then n-tie-small (hits=5, 100 tok) fits (220 <= 250),
+        // while m-tie-big (hits=5, 200 tok) and a-cold (hits=1, 100 tok) demote cleanly.
+        assert_eq!(by_id["z-hot"], PinTier::Pinned);
+        assert_eq!(by_id["n-tie-small"], PinTier::Pinned);
+        assert_eq!(by_id["m-tie-big"], PinTier::Lazy);
+        assert_eq!(by_id["a-cold"], PinTier::Lazy);
+        assert_eq!(outcome.summary.pinned_tokens_used, 220);
+    }
+
+    #[test]
+    fn server_level_eager_cost_prevents_overbudget_and_charges_siblings_zero() {
+        // Case 1: Explicit pin of 1 tool on a 5-tool server (5 * 100 = 500) cannot exceed max=300.
+        let cfg_tight = PinningConfig {
+            default_tier: DefaultPinTier::Lazy,
+            pinned: vec!["mcp:big:t1".to_string()],
+            excluded: vec!["mcp:big:excluded".to_string()],
+            max_pinned_tokens: 300,
+            max_meta_tool_tokens: 400,
+        };
+        let engine_tight = PinningEngine::new(cfg_tight, 1, 5);
+        let items = vec![
+            make_item_on_server("mcp:big:t1", "big", 100, 10),
+            make_item_on_server("mcp:big:t2", "big", 100, 9),
+            make_item_on_server("mcp:big:t3", "big", 100, 8),
+            make_item_on_server("mcp:big:t4", "big", 100, 7),
+            make_item_on_server("mcp:big:t5", "big", 100, 6),
+            make_item_on_server("mcp:big:excluded", "big", 1_000, 100),
+            make_item_on_server("mcp:small:s1", "small", 150, 5),
+        ];
+
+        let mut decisions = BTreeMap::new();
+        decisions.insert("mcp:small:s1".to_string(), PinTier::Pinned);
+        let policy = StubPolicy { decisions };
+
+        let out_tight = engine_tight.classify_all(&items, Some(&policy));
+        let tight_by_id: BTreeMap<&str, PinTier> = out_tight
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.tier))
+            .collect();
+        assert_eq!(tight_by_id["mcp:big:t1"], PinTier::Lazy);
+        assert_eq!(tight_by_id["mcp:big:excluded"], PinTier::Excluded);
+        assert_eq!(tight_by_id["mcp:small:s1"], PinTier::Pinned);
+        assert_eq!(out_tight.summary.pinned_tokens_used, 150);
+        assert_eq!(
+            out_tight.summary.demoted_ids,
+            vec!["mcp:big:t1".to_string()]
+        );
+
+        // Case 2: When server total (500, excluding `excluded` 1000) fits in max=600,
+        // first tool pays 500 and sibling tools on the same server pay 0 marginal cost.
+        let cfg_fit = PinningConfig {
+            default_tier: DefaultPinTier::Lazy,
+            pinned: vec!["mcp:big:t1".to_string()],
+            excluded: vec!["mcp:big:excluded".to_string()],
+            max_pinned_tokens: 600,
+            max_meta_tool_tokens: 400,
+        };
+        let mut fit_decisions = BTreeMap::new();
+        fit_decisions.insert("mcp:big:t2".to_string(), PinTier::Pinned);
+        fit_decisions.insert("mcp:big:t3".to_string(), PinTier::Pinned);
+        fit_decisions.insert("mcp:small:s1".to_string(), PinTier::Pinned);
+        let fit_policy = StubPolicy {
+            decisions: fit_decisions,
+        };
+
+        let out_fit = PinningEngine::new(cfg_fit, 1, 5).classify_all(&items, Some(&fit_policy));
+        let fit_by_id: BTreeMap<&str, PinTier> = out_fit
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.tier))
+            .collect();
+        assert_eq!(fit_by_id["mcp:big:t1"], PinTier::Pinned);
+        assert_eq!(fit_by_id["mcp:big:t2"], PinTier::Pinned);
+        assert_eq!(fit_by_id["mcp:big:t3"], PinTier::Pinned);
+        assert_eq!(fit_by_id["mcp:small:s1"], PinTier::Lazy); // 500 + 150 = 650 > 600
+        assert_eq!(out_fit.summary.pinned_tokens_used, 500);
+        assert_eq!(
+            out_fit.summary.demoted_ids,
+            vec!["mcp:small:s1".to_string()]
+        );
+    }
+
+    #[test]
+    fn dynamic_policy_excluded_tool_does_not_inflate_server_total_tokens() {
+        let cfg = PinningConfig {
+            default_tier: DefaultPinTier::Lazy,
+            pinned: vec!["mcp:srv:t1".to_string()],
+            excluded: Vec::new(),
+            max_pinned_tokens: 200,
+            max_meta_tool_tokens: 400,
+        };
+        let mut decisions = BTreeMap::new();
+        decisions.insert("mcp:srv:t2".to_string(), PinTier::Excluded);
+        let policy = StubPolicy { decisions };
+
+        let items = vec![
+            make_item_on_server("mcp:srv:t1", "srv", 100, 1),
+            make_item_on_server("mcp:srv:t2", "srv", 1_000, 10),
+        ];
+
+        let outcome = PinningEngine::new(cfg, 1, 5).classify_all(&items, Some(&policy));
+        let by_id: BTreeMap<&str, PinTier> = outcome
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.tier))
+            .collect();
+
+        assert_eq!(by_id["mcp:srv:t1"], PinTier::Pinned);
+        assert_eq!(by_id["mcp:srv:t2"], PinTier::Excluded);
+        assert_eq!(outcome.summary.pinned_tokens_used, 100);
+        assert_eq!(outcome.summary.excluded_count, 1);
+        assert!(outcome.summary.demoted_ids.is_empty());
     }
 }

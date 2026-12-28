@@ -1,18 +1,19 @@
 use agy_lazy_contracts::{
-    CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ErrorCode, ManagedInventory,
-    McpServerConfig, McpToolDescriptor, McpTransportKind,
+    CacheScope, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ErrorCode,
+    ManagedInventory, McpServerConfig, McpToolDescriptor, McpTransportKind,
 };
 use agy_lazy_discovery::{
-    cache_scope_for_source, current_unix_ms, current_unix_sec, detect_workspace_markers,
-    discover_direct_skill_dirs, discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
-    discover_plugin_rule_demote_targets, estimate_tokens, is_always_on_rule_filename,
-    is_official_marketplace, is_self_server, measure_plugin_rules_bytes,
-    measure_plugin_rules_files, measure_rule_file_effective_bytes, merge_inventory,
-    parse_agy_plugin_list_json, parse_mcp_config, parse_mcp_config_detailed,
+    cache_entry_key, cache_scope_for_source, current_unix_ms, current_unix_sec,
+    detect_workspace_markers, discover_direct_skill_dirs, discover_direct_skill_links,
+    discover_plugin_mcp_proxy_targets, discover_plugin_rule_demote_targets, estimate_tokens,
+    is_always_on_rule_filename, is_official_marketplace, is_self_server,
+    measure_plugin_rules_bytes, measure_plugin_rules_files, measure_rule_file_effective_bytes,
+    merge_inventory, parse_agy_plugin_list_json, parse_mcp_config, parse_mcp_config_detailed,
     parse_plugins_manifest, parse_skill_markdown, parse_skills_manifest,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, AntigravityDiscovery, CacheLookup,
-    DiscoveryOptions, PluginExternalMeta, SchemaCache, CACHE_SCHEMA_VERSION, MAX_CACHE_TTL_MS,
-    OFFICIAL_MARKETPLACES,
+    prune_orphaned_cache_files, read_disabled_plugins_from_config, scan_plugin_capabilities,
+    AntigravityDiscovery, CacheLookup, DiscoveryOptions, PluginExternalMeta, SchemaCache,
+    ServerHealthStore, CACHE_SCHEMA_VERSION, INDEX_STAMP_FILENAME, MAX_CACHE_TTL_MS,
+    OFFICIAL_MARKETPLACES, SERVER_HEALTH_FILENAME,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -2319,4 +2320,242 @@ fn dir_has_executable_scripts_and_protect_executable_skills() {
 
     let unprotected_targets = discover_plugin_skill_vault_targets(&global, &candidates, &[], false);
     assert_eq!(unprotected_targets.len(), 2);
+}
+
+#[test]
+fn expands_plugin_root_in_http_headers_and_uses_conservative_tokens() {
+    let raw = r#"{
+      "mcpServers": {
+        "http-srv": {
+          "url": "https://example.com/${PLUGIN_ROOT}/mcp",
+          "headers": {
+            "X-Plugin-Root": "${PLUGIN_ROOT}/certs/client.pem",
+            "X-Other": "${OTHER_VAR}"
+          }
+        }
+      }
+    }"#;
+    let plugin_root = Path::new("/opt/plugins/demo");
+    let parsed = parse_mcp_config_detailed(raw, "global:plugin:demo", Some(plugin_root))
+        .expect("parse http headers");
+    assert_eq!(parsed.len(), 1);
+    match &parsed[0].config.transport {
+        McpTransportKind::StreamableHttp { url, headers } => {
+            assert_eq!(url, "https://example.com//opt/plugins/demo/mcp");
+            assert_eq!(
+                headers.get("X-Plugin-Root").map(String::as_str),
+                Some("/opt/plugins/demo/certs/client.pem")
+            );
+            assert_eq!(
+                headers.get("X-Other").map(String::as_str),
+                Some("${OTHER_VAR}")
+            );
+        }
+        other => panic!("unexpected transport: {other:?}"),
+    }
+
+    // ceil(8 * 10 / 35) == 3 (conservative 3.5 bytes/token vs legacy ceil(8/4) == 2).
+    assert_eq!(estimate_tokens("12345678"), 3);
+}
+
+#[test]
+fn cache_scope_none_and_session_are_omitted_and_orphan_gc_prunes_files_and_health() {
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let cache = SchemaCache::new(cache_dir.clone(), 3600);
+
+    let srv_mixed = McpServerConfig {
+        name: "mixed".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "bin".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "global".to_string(),
+    };
+    let srv_ephemeral = McpServerConfig {
+        name: "ephemeral".to_string(),
+        transport: McpTransportKind::Stdio {
+            command: "bin2".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+        },
+        source: "global".to_string(),
+    };
+    let make_tool = |name: &str, scope: Option<CacheScope>| McpToolDescriptor {
+        id: format!("mcp:srv:{name}"),
+        server_name: "srv".to_string(),
+        name: name.to_string(),
+        source: "global".to_string(),
+        summary: "s".to_string(),
+        description: "d".to_string(),
+        input_schema: json!({ "type": "object" }),
+        tags: vec![],
+        estimated_tokens: 10,
+        ttl_ms: None,
+        cache_scope: scope,
+    };
+
+    // Ephemeral-only server does not create a cache file or .index-stamp.
+    let none_only = vec![
+        make_tool("t_none", Some(CacheScope::None)),
+        make_tool("t_sess", Some(CacheScope::Session)),
+    ];
+    cache
+        .store(&srv_ephemeral, &none_only, 1_000)
+        .expect("store ephemeral");
+    assert_eq!(cache.lookup(&srv_ephemeral, 1_001), CacheLookup::Miss);
+    assert!(!cache_dir.join(INDEX_STAMP_FILENAME).exists());
+
+    // Mixed server drops None/Session and keeps Public/Private/unspecified.
+    let mixed_tools = vec![
+        make_tool("t_pub", Some(CacheScope::Public)),
+        make_tool("t_priv", Some(CacheScope::Private)),
+        make_tool("t_none", Some(CacheScope::None)),
+        make_tool("t_sess", Some(CacheScope::Session)),
+        make_tool("t_default", None),
+    ];
+    cache
+        .store(&srv_mixed, &mixed_tools, 1_000)
+        .expect("store mixed");
+    match cache.lookup(&srv_mixed, 1_001) {
+        CacheLookup::Hit(tools) => {
+            let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, vec!["t_pub", "t_priv", "t_default"]);
+        }
+        other => panic!("expected Hit, got {other:?}"),
+    }
+
+    // Re-storing srv_mixed with all non-cacheable tools removes stale cache file and updates stamp.
+    cache
+        .store(&srv_mixed, &none_only, 2_000)
+        .expect("store all non-cacheable removes stale file");
+    assert_eq!(cache.lookup(&srv_mixed, 2_001), CacheLookup::Miss);
+    let stamp = fs::read_to_string(cache_dir.join(INDEX_STAMP_FILENAME)).unwrap();
+    assert!(stamp.starts_with("2000000:global:mixed"));
+
+    // Store srv_mixed again, add an orphan <sha>.json, and prune orphans.
+    cache
+        .store(
+            &srv_mixed,
+            &[make_tool("t_pub", Some(CacheScope::Public))],
+            3_000,
+        )
+        .expect("re-store mixed");
+    let valid_key = cache_entry_key("global", "mixed");
+    let orphan_file = cache_dir.join(format!("{}.json", "deadbeef".repeat(8)));
+    fs::write(&orphan_file, "{}").unwrap();
+
+    // Also populate health store so `.server-health.json` exists and is preserved by cache GC.
+    let health = ServerHealthStore::new(cache_dir.clone());
+    assert_eq!(
+        health
+            .prune_stale_servers(&BTreeSet::from(["mixed".to_string()]))
+            .unwrap(),
+        0
+    );
+    health.record_failure("mixed", "err", 3_000, 2, 60).unwrap();
+    health
+        .record_failure("gone-srv", "err", 3_000, 2, 60)
+        .unwrap();
+
+    let valid_keys = BTreeSet::from([valid_key.clone()]);
+    let pruned_cache = prune_orphaned_cache_files(&cache_dir, &valid_keys).unwrap();
+    assert_eq!(pruned_cache, 1);
+    assert!(!orphan_file.exists());
+    assert!(cache_dir.join(format!("{valid_key}.json")).is_file());
+    assert!(cache_dir.join(INDEX_STAMP_FILENAME).is_file());
+    assert!(cache_dir.join(SERVER_HEALTH_FILENAME).is_file());
+
+    let pruned_health = health
+        .prune_stale_servers(&BTreeSet::from(["mixed".to_string()]))
+        .unwrap();
+    assert_eq!(pruned_health, 1);
+    let remaining = health.list_unhealthy(3_001);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].server_name, "mixed");
+
+    // Missing cache dir returns 0 cleanly.
+    assert_eq!(
+        prune_orphaned_cache_files(&tmp.path().join("missing"), &valid_keys).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn detects_commands_workflows_nested_hooks_root_rules_mdc_and_manual_glob_rules() {
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+
+    write_file(&global.join("plugins/cmd-wf/commands/deploy.md"), "# Cmd");
+    write_file(&global.join("plugins/cmd-wf/workflows/ship.md"), "# Wf");
+    write_file(
+        &global.join("plugins/cmd-wf/.antigravity-plugin/hooks.json"),
+        "{}",
+    );
+    write_file(&global.join("plugins/cmd-wf/rules.md"), "# Root rules");
+
+    write_file(&global.join("plugins/mdc-only/rules/cursor.mdc"), "rule");
+
+    write_file(
+        &global.join("plugins/rule-modes/rules/manual.md"),
+        "\u{feff}\n\n---\ntrigger: manual\ndescription: On demand\n---\nHuge manual body\n",
+    );
+    write_file(
+        &global.join("plugins/rule-modes/rules/globbed.md"),
+        "---\ntrigger: glob\nglobs: \"*.rs\"\n---\nRust only\n",
+    );
+    write_file(
+        &global.join("plugins/rule-modes/rules/always.md"),
+        "---\ntrigger: always_on\n---\nAlways\n",
+    );
+    write_file(
+        &global.join("plugins/rule-modes/rules/plain.md"),
+        "# Triggerless\n",
+    );
+
+    let caps = scan_plugin_capabilities(&global, &BTreeMap::new()).expect("scan capabilities");
+    let cmd_wf = caps.iter().find(|c| c.plugin_name == "cmd-wf").unwrap();
+    assert!(cmd_wf.has_commands);
+    assert!(cmd_wf.has_workflows);
+    assert!(cmd_wf.has_hooks);
+    assert!(cmd_wf.has_rules);
+
+    let mdc_only = caps.iter().find(|c| c.plugin_name == "mdc-only").unwrap();
+    assert!(mdc_only.has_rules);
+    assert!(!mdc_only.has_commands);
+    assert!(!mdc_only.has_workflows);
+
+    // `trigger: manual` counts as 0 static bytes in both measure_plugin_rules_* helpers.
+    let manual_raw = fs::read_to_string(global.join("plugins/rule-modes/rules/manual.md")).unwrap();
+    assert_eq!(
+        measure_rule_file_effective_bytes(
+            &global.join("plugins/rule-modes/rules/manual.md"),
+            &manual_raw
+        ),
+        (false, 0)
+    );
+    let files_map = measure_plugin_rules_files(&global, &["rule-modes".to_string()]);
+    let rm_files = files_map.get("rule-modes").unwrap();
+    assert_eq!(
+        rm_files.get("plugins/rule-modes/rules/manual.md").copied(),
+        Some(0)
+    );
+    let bytes_summary = measure_plugin_rules_bytes(&global, &["rule-modes".to_string()]);
+    assert_eq!(bytes_summary.len(), 1);
+    let expected_sum = rm_files.values().sum::<u64>();
+    assert_eq!(bytes_summary[0].2, expected_sum);
+
+    // Only `always_on` and triggerless rules are demotable; `manual` and `glob` are skipped.
+    let demote = discover_plugin_rule_demote_targets(&global, &["rule-modes".to_string()], &[]);
+    let rels: Vec<&str> = demote.iter().map(|t| t.rel_path.as_str()).collect();
+    assert_eq!(
+        rels,
+        vec![
+            "plugins/rule-modes/rules/always.md",
+            "plugins/rule-modes/rules/plain.md",
+        ]
+    );
 }

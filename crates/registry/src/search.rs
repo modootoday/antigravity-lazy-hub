@@ -25,6 +25,7 @@ const TRIGRAM_SCORE_SCALE: f64 = 1.5;
 
 const MAX_SCHEMA_DEPTH: usize = 8;
 const MAX_SCHEMA_TOKENS: usize = 512;
+const MAX_ENUM_ENTRIES_PER_NODE: usize = 32;
 
 pub(crate) struct ScoredItem<'a> {
     pub item: &'a CatalogItem,
@@ -280,19 +281,53 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
         }
     }
 
+    let mut tdwa_query_terms = literal_terms.clone();
     if config.enable_synonyms {
         for lit in &literal_terms {
-            for &syn in synonyms::expand(lit) {
-                if !term_index.contains_key(syn) {
-                    let idx = query_terms.len();
-                    term_index.insert(syn.to_string(), idx);
-                    query_terms.push(QueryTerm {
-                        term: syn.to_string(),
-                        weight: SYNONYM_WEIGHT,
-                        is_literal: false,
-                        trigrams: Vec::new(),
-                        char_len: 0,
-                    });
+            let expanded = synonyms::expand(lit);
+            if !expanded.is_empty() {
+                for &syn in expanded {
+                    if !term_index.contains_key(syn) {
+                        let idx = query_terms.len();
+                        term_index.insert(syn.to_string(), idx);
+                        query_terms.push(QueryTerm {
+                            term: syn.to_string(),
+                            weight: SYNONYM_WEIGHT,
+                            is_literal: false,
+                            trigrams: Vec::new(),
+                            char_len: 0,
+                        });
+                    }
+                }
+            } else {
+                for piece in synonyms::split_hangul_compound(lit) {
+                    if !tdwa_query_terms.iter().any(|t| t == piece) {
+                        tdwa_query_terms.push(piece.to_string());
+                    }
+                    if !term_index.contains_key(piece) {
+                        let idx = query_terms.len();
+                        term_index.insert(piece.to_string(), idx);
+                        query_terms.push(QueryTerm {
+                            term: piece.to_string(),
+                            weight: SYNONYM_WEIGHT,
+                            is_literal: false,
+                            trigrams: Vec::new(),
+                            char_len: 0,
+                        });
+                    }
+                    for &syn in synonyms::expand(piece) {
+                        if !term_index.contains_key(syn) {
+                            let idx = query_terms.len();
+                            term_index.insert(syn.to_string(), idx);
+                            query_terms.push(QueryTerm {
+                                term: syn.to_string(),
+                                weight: SYNONYM_WEIGHT,
+                                is_literal: false,
+                                trigrams: Vec::new(),
+                                char_len: 0,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -329,7 +364,7 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
     };
     let using_external_pack = ext_query_vec.is_some();
     let tdwa_query_vec = if config.enable_semantic_rrf && !using_external_pack {
-        let v = encode_query_tdwa(&literal_terms, config.enable_synonyms);
+        let v = encode_query_tdwa(&tdwa_query_terms, config.enable_synonyms);
         if is_nonzero(&v) {
             Some(v)
         } else {
@@ -345,6 +380,7 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
 
     // Single pass over pre-indexed catalog docs (zero per-doc tokenization or allocation).
     let mut candidates: Vec<CandidateScore<'a>> = Vec::with_capacity(catalog.len());
+    let mut matched_qt = vec![false; query_terms.len()];
     for doc in catalog.values() {
         if doc.item.tier == PinTier::Excluded {
             continue;
@@ -357,6 +393,8 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
                 continue;
             }
         }
+
+        matched_qt.fill(false);
 
         // Field-weighted BM25F score (skipping terms with df == 0).
         let mut bm25 = 0.0f64;
@@ -375,16 +413,18 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
                 }
             }
             if weighted_tf > 0.0 {
+                matched_qt[qt_idx] = true;
                 bm25 +=
                     qt.weight * idf * (weighted_tf * (BM25F_K1 + 1.0)) / (weighted_tf + BM25F_K1);
             }
         }
 
-        // Typo rescue: only fires when doc has zero exact BM25F hit.
+        // Typo rescue: runs per unmatched literal query term (`char_len >= 3`).
         let mut tri = 0.0f64;
-        if bm25 == 0.0 && !doc.all_trigrams.is_empty() {
-            for qt in &query_terms {
-                if !qt.is_literal || qt.char_len < 3 || qt.trigrams.is_empty() {
+        if !doc.all_trigrams.is_empty() {
+            for (qt_idx, qt) in query_terms.iter().enumerate() {
+                if !qt.is_literal || matched_qt[qt_idx] || qt.char_len < 3 || qt.trigrams.is_empty()
+                {
                     continue;
                 }
                 let min_shared = if qt.char_len >= 4 { 2 } else { 1 };
@@ -438,62 +478,35 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
         });
     }
 
-    // Assign 1-based ranks for each active retrieval signal.
+    // Assign 1-based competition ranks for each active retrieval signal so tied scores
+    // share the same rank and `usage_boost` can break genuine ties without overriding deltas.
     let mut order: Vec<usize> = (0..candidates.len()).collect();
 
-    order.sort_by(|&a, &b| {
-        candidates[b]
-            .bm25
-            .total_cmp(&candidates[a].bm25)
-            .then_with(|| {
-                tier_rank(candidates[a].doc.item.tier).cmp(&tier_rank(candidates[b].doc.item.tier))
-            })
-            .then_with(|| candidates[a].doc.item.id.cmp(&candidates[b].doc.item.id))
-    });
-    let mut rank = 1usize;
-    for &idx in &order {
-        if candidates[idx].bm25 > 0.0 {
-            candidates[idx].r_bm25 = Some(rank);
-            rank += 1;
-        }
-    }
+    assign_competition_ranks(
+        &mut candidates,
+        &mut order,
+        |c| c.bm25,
+        |s| s > 0.0,
+        |c, rank| c.r_bm25 = Some(rank),
+    );
 
     if config.enable_semantic_rrf && (using_external_pack || tdwa_query_vec.is_some()) {
-        order.sort_by(|&a, &b| {
-            candidates[b]
-                .sem
-                .total_cmp(&candidates[a].sem)
-                .then_with(|| {
-                    tier_rank(candidates[a].doc.item.tier)
-                        .cmp(&tier_rank(candidates[b].doc.item.tier))
-                })
-                .then_with(|| candidates[a].doc.item.id.cmp(&candidates[b].doc.item.id))
-        });
-        let mut rank = 1usize;
-        for &idx in &order {
-            if candidates[idx].sem >= MIN_COSINE {
-                candidates[idx].r_sem = Some(rank);
-                rank += 1;
-            }
-        }
+        assign_competition_ranks(
+            &mut candidates,
+            &mut order,
+            |c| f64::from(c.sem),
+            |s| s >= f64::from(MIN_COSINE),
+            |c, rank| c.r_sem = Some(rank),
+        );
     }
 
-    order.sort_by(|&a, &b| {
-        candidates[b]
-            .tri
-            .total_cmp(&candidates[a].tri)
-            .then_with(|| {
-                tier_rank(candidates[a].doc.item.tier).cmp(&tier_rank(candidates[b].doc.item.tier))
-            })
-            .then_with(|| candidates[a].doc.item.id.cmp(&candidates[b].doc.item.id))
-    });
-    let mut rank = 1usize;
-    for &idx in &order {
-        if candidates[idx].tri > 0.0 {
-            candidates[idx].r_tri = Some(rank);
-            rank += 1;
-        }
-    }
+    assign_competition_ranks(
+        &mut candidates,
+        &mut order,
+        |c| c.tri,
+        |s| s > 0.0,
+        |c, rank| c.r_tri = Some(rank),
+    );
 
     // Fuse via Reciprocal Rank Fusion (RRF) with exact-match anchor safeguard.
     let k = config.rrf_k.max(1) as f64;
@@ -515,11 +528,12 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
             + c.r_tri.map_or(0.0, |r| RRF_W_TRI / (k + r as f64));
 
         if rrf > 0.0 || c.exact_tier > 0 {
+            let usage_boost = (0.00002 * (1.0 + c.doc.item.search_hits as f64).ln()).min(0.0001);
             results.push((
                 c.exact_tier,
                 ScoredItem {
                     item: &c.doc.item,
-                    score: rrf,
+                    score: rrf + usage_boost,
                 },
             ));
         }
@@ -609,6 +623,27 @@ fn collect_schema_tokens(value: &Value, depth: usize, out: &mut Vec<String>) {
             if let Some(items) = map.get("items") {
                 collect_schema_tokens(items, depth + 1, out);
             }
+            for def_key in ["$defs", "definitions"] {
+                if let Some(Value::Object(defs)) = map.get(def_key) {
+                    for (def_name, def_schema) in defs {
+                        if out.len() >= MAX_SCHEMA_TOKENS {
+                            return;
+                        }
+                        extend_bounded(out, tokenize(def_name));
+                        collect_schema_tokens(def_schema, depth + 1, out);
+                    }
+                }
+            }
+            if let Some(Value::Array(enum_vals)) = map.get("enum") {
+                for val in enum_vals.iter().take(MAX_ENUM_ENTRIES_PER_NODE) {
+                    if out.len() >= MAX_SCHEMA_TOKENS {
+                        return;
+                    }
+                    if let Some(s) = val.as_str() {
+                        extend_bounded(out, tokenize(s));
+                    }
+                }
+            }
             for key in ["anyOf", "oneOf", "allOf"] {
                 if let Some(Value::Array(variants)) = map.get(key) {
                     for variant in variants {
@@ -653,5 +688,36 @@ const fn tier_rank(tier: PinTier) -> u8 {
         PinTier::Pinned => 0,
         PinTier::Lazy => 1,
         PinTier::Excluded => 2,
+    }
+}
+
+fn assign_competition_ranks(
+    candidates: &mut [CandidateScore<'_>],
+    order: &mut [usize],
+    get_score: impl Fn(&CandidateScore<'_>) -> f64,
+    include: impl Fn(f64) -> bool,
+    set_rank: impl Fn(&mut CandidateScore<'_>, usize),
+) {
+    order.sort_by(|&a, &b| {
+        get_score(&candidates[b])
+            .total_cmp(&get_score(&candidates[a]))
+            .then_with(|| {
+                tier_rank(candidates[a].doc.item.tier).cmp(&tier_rank(candidates[b].doc.item.tier))
+            })
+            .then_with(|| candidates[a].doc.item.id.cmp(&candidates[b].doc.item.id))
+    });
+    let mut pos = 0usize;
+    let mut current_rank = 0usize;
+    let mut prev_score: Option<f64> = None;
+    for &idx in order.iter() {
+        let score = get_score(&candidates[idx]);
+        if include(score) {
+            pos += 1;
+            if prev_score.is_none_or(|prev| (prev - score).abs() > 1e-12) {
+                current_rank = pos;
+                prev_score = Some(score);
+            }
+            set_rank(&mut candidates[idx], current_rank);
+        }
     }
 }

@@ -12,11 +12,12 @@ use crate::projection::{
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
     apply_vault_links_restore, apply_vault_restore, detect_duplicate_direct_skill_warnings,
-    gc_unreferenced_blobs, prepare_plugin_skill_vault_plans, prepare_vault_link_plans,
-    prepare_vault_plans, preview_plugin_skill_targets, preview_vault_link_dirs,
-    preview_vault_skill_dirs, remove_vaulted_originals, restore_unlinked_links_best_effort,
-    restore_vault_plans_best_effort, unlink_vaulted_links, validate_plain_dir_name,
-    verify_vault_for_restore, verify_vault_links_for_restore, write_and_verify_vault,
+    gc_unreferenced_blobs, is_reparse_or_symlink, prepare_plugin_skill_vault_plans,
+    prepare_vault_link_plans, prepare_vault_plans, preview_plugin_skill_targets,
+    preview_vault_link_dirs, preview_vault_skill_dirs, remove_vaulted_originals,
+    restore_unlinked_links_best_effort, restore_vault_plans_best_effort, sweep_unreferenced_blobs,
+    unlink_vaulted_links, validate_plain_dir_name, verify_vault_for_restore,
+    verify_vault_links_for_restore, write_and_verify_vault,
 };
 use agy_lazy_contracts::{
     validate_snapshot_id, AdapterConfig, AdapterProjectionPort, AgyLazyError, ErrorCode,
@@ -33,10 +34,26 @@ use std::time::Duration;
 const SNAPSHOT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Estimated static overhead (tokens) introduced by `agy-lazy` meta-tools (`lazy_find`,
-/// `lazy_inspect`, `lazy_call`).
-const META_TOOL_OVERHEAD_TOKENS: u64 = 250;
+/// `lazy_inspect`, `lazy_call`), matching `meta-tool-protocol.sot.md`.
+const META_TOOL_OVERHEAD_TOKENS: u64 = 303;
 /// Estimated static overhead (tokens) for each retained non-meta native MCP server.
 const RETAINED_SERVER_OVERHEAD_TOKENS: u64 = 200;
+
+/// Summary returned by [`AntigravityAdapter::gc_storage`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdapterGcReport {
+    pub history_pruned: usize,
+    pub orphan_baks_pruned: usize,
+    pub blobs_pruned: usize,
+}
+
+fn plugin_name_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
 
 pub const SNAPSHOT_MANIFEST_FILENAME: &str = "snapshot.json";
 pub const INVENTORY_FILENAME: &str = "inventory.json";
@@ -391,6 +408,203 @@ impl AntigravityAdapter {
         }
 
         Ok(changed)
+    }
+
+    /// Prunes expired history snapshots beyond `history_max_snapshots` (min `1`), orphaned
+    /// `*.bak` files in `snapshot_dir`, and unreferenced `vault/blobs/` entries under
+    /// `SnapshotFileLock`. When `dry_run` is `true`, computes counts without mutating disk.
+    pub fn gc_storage(
+        &self,
+        history_max_snapshots: usize,
+        dry_run: bool,
+    ) -> Result<AdapterGcReport, AgyLazyError> {
+        if !self.snapshot_dir.exists() {
+            return Ok(AdapterGcReport::default());
+        }
+        let _lock = SnapshotFileLock::acquire(&self.snapshot_dir, SNAPSHOT_LOCK_TIMEOUT)?;
+
+        let retain_count = history_max_snapshots.max(1);
+        let history_dir = self.snapshot_dir.join(SNAPSHOT_HISTORY_DIR);
+        let mut history_files: Vec<(String, PathBuf)> = Vec::new();
+        if history_dir.is_dir() {
+            verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_HISTORY_DIR)?;
+            let entries = fs::read_dir(&history_dir).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to read snapshot history directory '{}': {err}",
+                        history_dir.display()
+                    ),
+                )
+            })?;
+            for entry_res in entries {
+                let entry = entry_res.map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!("failed to iterate snapshot history: {err}"),
+                    )
+                })?;
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let Some(stem_id) = file_name.strip_suffix(".snapshot.json") else {
+                    continue;
+                };
+                validate_snapshot_id(stem_id)?;
+                let rel = format!("{SNAPSHOT_HISTORY_DIR}/{file_name}");
+                verify_no_symlink_ancestors(&self.snapshot_dir, &rel)?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to stat history snapshot '{}': {err}",
+                            path.display()
+                        ),
+                    )
+                })?;
+                if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+                    continue;
+                }
+                history_files.push((stem_id.to_string(), path));
+            }
+        }
+
+        // Sort descending by snapshot ID/filename (newest first).
+        history_files.sort_by(|a, b| b.0.cmp(&a.0));
+        let split_idx = retain_count.min(history_files.len());
+        let (retained_history, pruned_history) = history_files.split_at(split_idx);
+        let history_pruned = pruned_history.len();
+
+        let mut referenced_baks: HashSet<String> = HashSet::new();
+        let mut referenced_shas: HashSet<String> = HashSet::new();
+        let collect_refs = |manifest_path: &Path,
+                            baks: &mut HashSet<String>,
+                            shas: &mut HashSet<String>|
+         -> Result<(), AgyLazyError> {
+            let bytes = fs::read(manifest_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "failed to read snapshot manifest '{}' during GC: {err}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            let manifest: SnapshotManifest = serde_json::from_slice(&bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "malformed snapshot manifest '{}' during GC: {err}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            for entry in &manifest.entries {
+                if let Some(ref bak) = entry.backup_file {
+                    baks.insert(path_map_key(bak));
+                }
+            }
+            for ve in &manifest.vault_entries {
+                shas.insert(ve.sha256.to_ascii_lowercase());
+                if let Some(blob_name) = ve
+                    .vault_rel_path
+                    .replace('\\', "/")
+                    .strip_prefix("vault/blobs/")
+                {
+                    if !blob_name.is_empty() && !blob_name.contains('/') {
+                        shas.insert(blob_name.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let active_manifest = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        if active_manifest.is_file() {
+            verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
+            collect_refs(&active_manifest, &mut referenced_baks, &mut referenced_shas)?;
+        }
+        for (_, hist_path) in retained_history {
+            collect_refs(hist_path, &mut referenced_baks, &mut referenced_shas)?;
+        }
+
+        if !dry_run {
+            for (_, hist_path) in pruned_history {
+                fs::remove_file(hist_path).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to prune history snapshot '{}': {err}",
+                            hist_path.display()
+                        ),
+                    )
+                })?;
+            }
+        }
+
+        let mut orphan_baks_pruned = 0usize;
+        let snap_entries = fs::read_dir(&self.snapshot_dir).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to read snapshot directory '{}': {err}",
+                    self.snapshot_dir.display()
+                ),
+            )
+        })?;
+        for entry_res in snap_entries {
+            let entry = entry_res.map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to iterate snapshot directory: {err}"),
+                )
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let is_bak = Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bak"));
+            if !is_bak {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to stat backup '{}': {err}", path.display()),
+                )
+            })?;
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+            if !referenced_baks.contains(&path_map_key(name)) {
+                if !dry_run {
+                    fs::remove_file(&path).map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::AdapterIoError,
+                            format!(
+                                "failed to prune orphaned backup '{}': {err}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                }
+                orphan_baks_pruned += 1;
+            }
+        }
+
+        let blobs_pruned = if dry_run {
+            sweep_unreferenced_blobs(&self.snapshot_dir, &referenced_shas, true)?
+        } else {
+            gc_unreferenced_blobs(&self.snapshot_dir)?
+        };
+
+        Ok(AdapterGcReport {
+            history_pruned,
+            orphan_baks_pruned,
+            blobs_pruned,
+        })
     }
 
     fn validate_target_files(&self) -> Result<(), AgyLazyError> {
@@ -1009,17 +1223,17 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         // RC10: Surgical plugin rule demotion (`trigger: model_decision`) and verified-indexable
         // sub-plugin MCP proxying, both backed up verbatim in `snapshot.json` `entries[]`.
-        let disabled_plugin_set: BTreeSet<&str> = protection
+        let disabled_plugin_set: BTreeSet<String> = protection
             .disable_plugins
             .iter()
-            .map(String::as_str)
+            .map(|s| plugin_name_key(s))
             .collect();
         let mut next_backup_idx = self.target_files.len();
 
         if plan.protection.demote_plugin_rules {
             for target in &plan.demote_plugin_rule_targets {
                 if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
-                    || disabled_plugin_set.contains(target.plugin_name.as_str())
+                    || disabled_plugin_set.contains(&plugin_name_key(&target.plugin_name))
                 {
                     continue;
                 }
@@ -1084,7 +1298,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
         if plan.protection.proxy_plugin_mcp_servers {
             for target in &plan.proxy_plugin_mcp_targets {
                 if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
-                    || disabled_plugin_set.contains(target.plugin_name.as_str())
+                    || disabled_plugin_set.contains(&plugin_name_key(&target.plugin_name))
                     || target.server_names.is_empty()
                 {
                     continue;
@@ -1243,8 +1457,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
                                 .protection
                                 .demote_plugin_rules_exclude
                                 .iter()
-                                .any(|ex| ex.trim().eq_ignore_ascii_case(pname));
-                            let is_disabled = disabled_plugin_set.contains(pname);
+                                .any(|ex| plugin_name_key(ex.trim()) == plugin_name_key(pname));
+                            let is_disabled = disabled_plugin_set.contains(&plugin_name_key(pname));
                             if subdir == "rules"
                                 && norm_rel.to_ascii_lowercase().ends_with(".md")
                                 && !is_always_on_name
@@ -2977,9 +3191,9 @@ mod tests {
         assert_eq!(report.would_proxy_servers, vec!["heavy-srv"]);
         assert_eq!(report.would_vault_skills, vec!["loose-skill"]);
         assert_eq!(report.estimated_tokens_before, 5000);
-        // 250 (meta) + 100 (pinned skill) + 200 (1 retained non-meta server) = 550
-        assert_eq!(report.estimated_tokens_after, 550);
-        assert_eq!(report.estimated_tokens_saved, 4450);
+        // 303 (meta) + 100 (pinned skill) + 200 (1 retained non-meta server) = 603
+        assert_eq!(report.estimated_tokens_after, 603);
+        assert_eq!(report.estimated_tokens_saved, 4397);
         assert!(!report.warnings.is_empty());
 
         // Zero mutation assertions:
@@ -5314,5 +5528,223 @@ mod tests {
             ..bad_manifest
         };
         assert!(validate_manifest_strict(&good_manifest).is_ok());
+    }
+
+    #[test]
+    fn protection_includes_has_commands_and_has_workflows_when_enabled() {
+        use agy_lazy_contracts::{PluginCapabilitySummary, ProtectionReason};
+
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["cmd-plugin".to_string(), "wf-plugin".to_string()],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan.plugin_capabilities = vec![
+            PluginCapabilitySummary {
+                plugin_name: "cmd-plugin".to_string(),
+                has_commands: true,
+                ..Default::default()
+            },
+            PluginCapabilitySummary {
+                plugin_name: "wf-plugin".to_string(),
+                has_workflows: true,
+                ..Default::default()
+            },
+        ];
+
+        let eval = evaluate_protection(&plan);
+        assert!(eval.disable_plugins.is_empty());
+        let cmd_reasons = &eval
+            .protected_plugins
+            .iter()
+            .find(|p| p.plugin_name == "cmd-plugin")
+            .unwrap()
+            .reasons;
+        assert_eq!(cmd_reasons, &vec![ProtectionReason::HasCommands]);
+        let wf_reasons = &eval
+            .protected_plugins
+            .iter()
+            .find(|p| p.plugin_name == "wf-plugin")
+            .unwrap()
+            .reasons;
+        assert_eq!(wf_reasons, &vec![ProtectionReason::HasWorkflows]);
+
+        plan.protection.protect_hooks_rules_agents = false;
+        let eval_disabled = evaluate_protection(&plan);
+        assert_eq!(
+            eval_disabled.disable_plugins,
+            vec!["cmd-plugin".to_string(), "wf-plugin".to_string()]
+        );
+    }
+
+    #[test]
+    fn render_demoted_rule_markdown_passes_through_non_utf8_and_trims_leading_blank_lines() {
+        let non_utf8 = b"\xff\xfe---\ntrigger: always_on\n---\n# Binary\n";
+        assert_eq!(render_demoted_rule_markdown(non_utf8, "p"), non_utf8);
+
+        let leading_blanks = b"\xef\xbb\xbf\r\n  \r\n---\r\ntrigger: always_on\r\ndescription: Keep\r\n---\r\n# Title\r\n";
+        let rendered =
+            String::from_utf8(render_demoted_rule_markdown(leading_blanks, "p")).unwrap();
+        assert_eq!(rendered.matches("---\r\n").count(), 2);
+        assert!(rendered.starts_with("---\r\ntrigger: model_decision\r\n"));
+        assert!(rendered.contains("description: Keep\r\n"));
+
+        let already_model_decision =
+            b"\n\n---\ntrigger: model_decision\ndescription: Keep\n---\n# Title\n";
+        assert_eq!(
+            render_demoted_rule_markdown(already_model_decision, "p"),
+            already_model_decision
+        );
+    }
+
+    #[test]
+    fn gc_storage_dry_run_and_live_prunes_old_history_orphan_baks_and_blobs_while_preserving_active_and_newest(
+    ) {
+        use agy_lazy_contracts::VaultSnapshotEntry;
+
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snapshots");
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+
+        // Missing snapshot_dir/history returns zero counts cleanly without creating directories.
+        assert_eq!(
+            adapter.gc_storage(10, true).unwrap(),
+            AdapterGcReport::default()
+        );
+        assert!(!snapshot_dir.exists());
+
+        fs::create_dir_all(snapshot_dir.join(SNAPSHOT_HISTORY_DIR)).unwrap();
+        fs::create_dir_all(snapshot_dir.join("vault").join("blobs")).unwrap();
+
+        let now = Utc::now();
+        let active_bak = "20261228T030000000Z__000_mcp_config.json.bak";
+        let retained_bak = "20261228T020000000Z__000_skills.json.bak";
+        let pruned_bak = "20261228T010000000Z__000_plugins.json.bak";
+        let orphan_bak = "19990101T000000000Z__000_orphan.json.bak";
+        for bak in [active_bak, retained_bak, pruned_bak, orphan_bak] {
+            fs::write(snapshot_dir.join(bak), b"bak").unwrap();
+        }
+
+        let active_sha = "1".repeat(64);
+        let retained_sha = "2".repeat(64);
+        let pruned_sha = "3".repeat(64);
+        let orphan_sha = "4".repeat(64);
+        for sha in [&active_sha, &retained_sha, &pruned_sha, &orphan_sha] {
+            fs::write(snapshot_dir.join("vault").join("blobs").join(sha), b"blob").unwrap();
+        }
+
+        let write_manifest = |path: &Path, id: &str, bak: &str, sha: &str| {
+            let m = SnapshotManifest {
+                version: SNAPSHOT_MANIFEST_VERSION,
+                snapshot_id: id.to_string(),
+                created_at: now,
+                updated_at: now,
+                entries: vec![SnapshotEntry {
+                    relative_path: "mcp_config.json".to_string(),
+                    original_exists: true,
+                    sha256: Some("a".repeat(64)),
+                    backup_file: Some(bak.to_string()),
+                    backed_up_at: now,
+                }],
+                vault_entries: vec![VaultSnapshotEntry {
+                    relative_path: "skills/s/SKILL.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{sha}"),
+                    sha256: sha.to_string(),
+                    size_bytes: 4,
+                    backed_up_at: now,
+                }],
+                vault_links: vec![],
+            };
+            fs::write(path, serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+
+        write_manifest(
+            &snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME),
+            "20261228T030000000Z",
+            active_bak,
+            &active_sha,
+        );
+        write_manifest(
+            &snapshot_dir
+                .join(SNAPSHOT_HISTORY_DIR)
+                .join("20261228T020000000Z.snapshot.json"),
+            "20261228T020000000Z",
+            retained_bak,
+            &retained_sha,
+        );
+        write_manifest(
+            &snapshot_dir
+                .join(SNAPSHOT_HISTORY_DIR)
+                .join("20261228T010000000Z.snapshot.json"),
+            "20261228T010000000Z",
+            pruned_bak,
+            &pruned_sha,
+        );
+
+        // Keep active + newest 1 history snapshot -> prunes 1 old history, 2 baks (pruned_bak + orphan_bak), 2 blobs (pruned_sha + orphan_sha).
+        let dry = adapter.gc_storage(1, true).unwrap();
+        assert_eq!(
+            dry,
+            AdapterGcReport {
+                history_pruned: 1,
+                orphan_baks_pruned: 2,
+                blobs_pruned: 2,
+            }
+        );
+        assert!(snapshot_dir
+            .join(SNAPSHOT_HISTORY_DIR)
+            .join("20261228T010000000Z.snapshot.json")
+            .is_file());
+        assert!(snapshot_dir.join(pruned_bak).is_file());
+        assert!(snapshot_dir
+            .join("vault")
+            .join("blobs")
+            .join(&pruned_sha)
+            .is_file());
+
+        let live = adapter.gc_storage(1, false).unwrap();
+        assert_eq!(live, dry);
+        assert!(!snapshot_dir
+            .join(SNAPSHOT_HISTORY_DIR)
+            .join("20261228T010000000Z.snapshot.json")
+            .exists());
+        assert!(snapshot_dir
+            .join(SNAPSHOT_HISTORY_DIR)
+            .join("20261228T020000000Z.snapshot.json")
+            .is_file());
+        assert!(snapshot_dir.join(active_bak).is_file());
+        assert!(snapshot_dir.join(retained_bak).is_file());
+        assert!(!snapshot_dir.join(pruned_bak).exists());
+        assert!(!snapshot_dir.join(orphan_bak).exists());
+        assert!(snapshot_dir
+            .join("vault")
+            .join("blobs")
+            .join(&active_sha)
+            .is_file());
+        assert!(snapshot_dir
+            .join("vault")
+            .join("blobs")
+            .join(&retained_sha)
+            .is_file());
+        assert!(!snapshot_dir
+            .join("vault")
+            .join("blobs")
+            .join(&pruned_sha)
+            .exists());
+        assert!(!snapshot_dir
+            .join("vault")
+            .join("blobs")
+            .join(&orphan_sha)
+            .exists());
+
+        // Second live GC is a no-op.
+        assert_eq!(
+            adapter.gc_storage(1, false).unwrap(),
+            AdapterGcReport::default()
+        );
     }
 }

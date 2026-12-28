@@ -109,6 +109,11 @@ pub(crate) fn intersect_sorted_u64(a: &[u64], b: &[u64]) -> usize {
     shared
 }
 
+/// Return `true` when `ch` is a precomposed modern Hangul syllable (`U+AC00..=U+D7A3`).
+pub(crate) const fn is_hangul_syllable(ch: char) -> bool {
+    matches!(ch as u32, 0xAC00..=0xD7A3)
+}
+
 /// Return `true` when `ch` belongs to a Hangul, CJK Unified, Kana, or CJK Compatibility block.
 pub(crate) const fn is_cjk_or_hangul(ch: char) -> bool {
     matches!(

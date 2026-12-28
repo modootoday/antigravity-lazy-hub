@@ -11,7 +11,7 @@ pub mod protection;
 pub mod vault;
 
 pub use adapter::{
-    AntigravityAdapter, DEFAULT_GLOBAL_TARGET_FILES, DEFAULT_TARGET_FILES, INVENTORY_FILENAME,
-    SNAPSHOT_MANIFEST_FILENAME,
+    AdapterGcReport, AntigravityAdapter, DEFAULT_GLOBAL_TARGET_FILES, DEFAULT_TARGET_FILES,
+    INVENTORY_FILENAME, SNAPSHOT_MANIFEST_FILENAME,
 };
 pub use protection::{evaluate_protection, ProtectionEvaluation};

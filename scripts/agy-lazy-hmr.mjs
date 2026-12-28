@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -102,21 +103,12 @@ export function defaultInventoryPaths({
       "inventory.json",
     ),
     path.join(
-      home,
-      ".gemini",
-      "config",
-      ".agy-lazy",
-      "cache",
-      ".index-stamp",
-    ),
-    path.join(
       workspaceDir,
       ".agents",
       ".agy-lazy",
       "snapshots",
       "inventory.json",
     ),
-    path.join(workspaceDir, ".agy-lazy", "cache", ".index-stamp"),
   ];
   return [...new Set(candidates)];
 }
@@ -227,12 +219,119 @@ const TOOLS_LIST_CHANGED_NOTIFICATION = JSON.stringify({
   jsonrpc: "2.0",
   method: "notifications/tools/list_changed",
 });
+const TOOLS_LIST_PROBE_ID = "__agy_lazy_hmr_probe_tools_list__";
+const TOOLS_LIST_PROBE_FRAME = JSON.stringify({
+  jsonrpc: "2.0",
+  id: TOOLS_LIST_PROBE_ID,
+  method: "tools/list",
+  params: {},
+});
 const WORKER_CHANGE_REASONS = new Set([
   "plugin-version",
   "binary",
   "path-binary",
   "inventory",
 ]);
+
+function canonicalizeJson(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) {
+        out[key] = canonicalizeJson(value[key]);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeToolsListDigest(result) {
+  if (!result || typeof result !== "object") {
+    return null;
+  }
+  const canonical = JSON.stringify(canonicalizeJson(result));
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+function probeToolsListDigest(child, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    if (
+      !child ||
+      !child.stdin ||
+      !child.stdout ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      resolve(null);
+      return;
+    }
+
+    let settled = false;
+    let timer = null;
+    let onData = null;
+
+    const finish = (digest) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onData && child.stdout) {
+        if (typeof child.stdout.pause === "function") {
+          child.stdout.pause();
+        }
+        child.stdout.removeListener("data", onData);
+        onData = null;
+      }
+      if (typeof child.removeListener === "function") {
+        child.removeListener("exit", onEnd);
+        child.removeListener("error", onEnd);
+      }
+      resolve(digest);
+    };
+
+    const onEnd = () => finish(null);
+
+    const splitter = createNdjsonSplitter((line) => {
+      if (settled) {
+        return;
+      }
+      const msg = parseJsonObjectSafe(line);
+      if (!msg || msg.id !== TOOLS_LIST_PROBE_ID || typeof msg.method === "string") {
+        return;
+      }
+      if (Object.hasOwn(msg, "error") && msg.error != null) {
+        finish(null);
+        return;
+      }
+      finish(computeToolsListDigest(msg.result));
+    }, () => {});
+
+    onData = (chunk) => splitter.push(chunk);
+    child.stdout.on("data", onData);
+    if (typeof child.stdout.resume === "function") {
+      child.stdout.resume();
+    }
+    if (typeof child.once === "function") {
+      child.once("exit", onEnd);
+      child.once("error", onEnd);
+    }
+    timer = setTimeout(() => finish(null), timeoutMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    if (!writeLineSafe(child.stdin, TOOLS_LIST_PROBE_FRAME)) {
+      finish(null);
+    }
+  });
+}
 
 function shouldEmitToolsListChanged(reason) {
   if (typeof reason !== "string" || !reason) {
@@ -528,6 +627,7 @@ export async function runHmrSession({
   pollIntervalMs = 2000,
   drainTimeoutMs = 15_000,
   handshakeTimeoutMs = 10_000,
+  toolsListProbeTimeoutMs = 250,
   inventoryPaths = defaultInventoryPaths({ args }),
   manifestCandidates = DEFAULT_PLUGIN_MANIFEST_CANDIDATES,
   env = process.env,
@@ -560,6 +660,7 @@ export async function runHmrSession({
   let cachedInitializedFrame = state.cachedInitializedFrame ?? null;
   let currentFingerprint = state.currentFingerprint ?? null;
   let lastKnownVersion = state.lastKnownVersion ?? null;
+  let lastToolsListDigest = state.lastToolsListDigest ?? null;
   let crashTimestamps = Array.isArray(state.crashTimestamps)
     ? [...state.crashTimestamps]
     : [];
@@ -584,6 +685,7 @@ export async function runHmrSession({
       : [],
   );
   const inFlightIds = new Map();
+  const toolsListRequestIds = new Set();
   const drainWaiters = [];
 
   const rememberSuppressedFailedId = (key) => {
@@ -615,6 +717,7 @@ export async function runHmrSession({
     suppressedFailedIds: [...suppressedFailedIds],
     currentFingerprint,
     lastKnownVersion,
+    lastToolsListDigest,
     crashTimestamps: [...crashTimestamps],
     loadedHmrStamp,
     failedHmrStamp,
@@ -672,6 +775,13 @@ export async function runHmrSession({
       const key = JSON.stringify(msg.id);
       suppressedFailedIds.delete(key);
       inFlightIds.set(key, msg.id);
+      if (msg.method === "tools/list") {
+        toolsListRequestIds.add(key);
+        while (toolsListRequestIds.size > 1024) {
+          const oldest = toolsListRequestIds.values().next().value;
+          toolsListRequestIds.delete(oldest);
+        }
+      }
     }
   };
 
@@ -712,7 +822,16 @@ export async function runHmrSession({
       msg.id !== null &&
       !msg.method
     ) {
+      if (msg.id === TOOLS_LIST_PROBE_ID) {
+        return;
+      }
       const key = JSON.stringify(msg.id);
+      if (toolsListRequestIds.delete(key) && msg.result && typeof msg.result === "object") {
+        const digest = computeToolsListDigest(msg.result);
+        if (digest !== null) {
+          lastToolsListDigest = digest;
+        }
+      }
       if (suppressedFailedIds.has(key)) {
         suppressedFailedIds.delete(key);
         return;
@@ -890,7 +1009,9 @@ export async function runHmrSession({
     return new Promise((resolve, reject) => {
       const bufferedLines = [];
       let settled = false;
+      let probingTools = false;
       let timer = null;
+      let probeTimer = null;
       let stdoutDataHandler = null;
       let splitter = null;
 
@@ -898,6 +1019,10 @@ export async function runHmrSession({
         if (timer) {
           clearTimeout(timer);
           timer = null;
+        }
+        if (probeTimer) {
+          clearTimeout(probeTimer);
+          probeTimer = null;
         }
         if (child && child.stdout && stdoutDataHandler) {
           if (typeof child.stdout.pause === "function") {
@@ -921,13 +1046,13 @@ export async function runHmrSession({
         reject(err);
       };
 
-      const succeed = () => {
+      const succeed = (toolsListDigest = null) => {
         if (settled) {
           return;
         }
         settled = true;
         cleanup();
-        resolve({ splitter, bufferedLines });
+        resolve({ splitter, bufferedLines, toolsListDigest });
       };
 
       const onError = (err) => {
@@ -937,7 +1062,9 @@ export async function runHmrSession({
       const onExit = (code, signal) => {
         fail(
           new Error(
-            `candidate worker exited during handshake (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            probingTools
+              ? `candidate worker exited during tools/list probe (code=${code ?? "null"}, signal=${signal ?? "null"})`
+              : `candidate worker exited during handshake (code=${code ?? "null"}, signal=${signal ?? "null"})`,
           ),
         );
       };
@@ -962,7 +1089,7 @@ export async function runHmrSession({
             );
             return;
           }
-          succeed();
+          succeed(null);
         }, 20);
         if (typeof quickTimer.unref === "function") {
           quickTimer.unref();
@@ -980,10 +1107,29 @@ export async function runHmrSession({
         }
         const msg = parseJsonObjectSafe(line);
         if (!msg) {
-          fail(new Error("invalid JSON received during initialize handshake"));
+          fail(
+            new Error(
+              probingTools
+                ? "invalid JSON received during tools/list probe"
+                : "invalid JSON received during initialize handshake",
+            ),
+          );
           return;
         }
         if (
+          probingTools &&
+          msg.id === TOOLS_LIST_PROBE_ID &&
+          typeof msg.method !== "string"
+        ) {
+          if (Object.hasOwn(msg, "error") && msg.error != null) {
+            succeed(null);
+            return;
+          }
+          succeed(computeToolsListDigest(msg.result));
+          return;
+        }
+        if (
+          !probingTools &&
           msg.id !== undefined &&
           msg.id !== null &&
           JSON.stringify(msg.id) === expectedInitKey &&
@@ -1000,8 +1146,23 @@ export async function runHmrSession({
           if (cachedInitializedFrame) {
             writeLineSafe(child.stdin, cachedInitializedFrame);
           }
-          // Swallow the synthetic initialize response so the client never sees a duplicate.
-          succeed();
+          // Swallow the synthetic initialize response and probe tools/list for SHA-256 digest gating.
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          probingTools = true;
+          probeTimer = setTimeout(() => succeed(null), toolsListProbeTimeoutMs);
+          if (typeof probeTimer.unref === "function") {
+            probeTimer.unref();
+          }
+          if (!writeLineSafe(child.stdin, TOOLS_LIST_PROBE_FRAME)) {
+            fail(
+              new Error(
+                "failed to write tools/list probe frame to candidate worker",
+              ),
+            );
+          }
           return;
         }
         bufferedLines.push(line);
@@ -1164,6 +1325,28 @@ export async function runHmrSession({
         detachLifecycleHandlers(oldState);
       }
 
+      const nextDigest = handshakeResult.toolsListDigest ?? null;
+      let prevDigest = lastToolsListDigest;
+      if (
+        prevDigest === null &&
+        nextDigest !== null &&
+        oldState &&
+        oldState.child &&
+        Boolean(cachedInitializedFrame || cachedInitializeFrame)
+      ) {
+        prevDigest = await probeToolsListDigest(
+          oldState.child,
+          toolsListProbeTimeoutMs,
+        );
+      }
+      if (nextDigest !== null) {
+        lastToolsListDigest = nextDigest;
+      }
+      const listChangedByDigest =
+        prevDigest !== null && nextDigest !== null
+          ? prevDigest !== nextDigest
+          : shouldEmitToolsListChanged(reason);
+
       const newState = createWorkerState(newChild);
       candidateChild = null;
       activeState = newState;
@@ -1196,7 +1379,7 @@ export async function runHmrSession({
         !newState.retired &&
         !newState.exitHandled &&
         Boolean(cachedInitializedFrame || cachedInitializeFrame) &&
-        shouldEmitToolsListChanged(reason)
+        listChangedByDigest
       ) {
         writeLineSafe(stdout, TOOLS_LIST_CHANGED_NOTIFICATION);
       }
@@ -1274,6 +1457,9 @@ export async function runHmrSession({
         return;
       }
 
+      if (handshakeResult.toolsListDigest !== null) {
+        lastToolsListDigest = handshakeResult.toolsListDigest;
+      }
       const newState = createWorkerState(newChild);
       candidateChild = null;
       activeState = newState;

@@ -70,6 +70,22 @@ fn default_cb_cooldown_sec() -> u64 {
     1800
 }
 
+fn default_history_max_snapshots() -> usize {
+    10
+}
+
+fn default_offload_ttl_hours() -> u64 {
+    24
+}
+
+fn default_offload_max_bytes() -> u64 {
+    52_428_800
+}
+
+fn default_telemetry_max_bytes() -> u64 {
+    10_485_760
+}
+
 /// Canonical configuration matching `schemas/config.schema.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -90,6 +106,8 @@ pub struct AgyLazyConfig {
     pub oauth_broker: Option<OAuthBrokerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_profile: Option<WorkspaceProfileConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
 }
 
 impl Default for AgyLazyConfig {
@@ -106,6 +124,7 @@ impl Default for AgyLazyConfig {
             output_guard: Some(OutputGuardConfig::default()),
             oauth_broker: Some(OAuthBrokerConfig::default()),
             workspace_profile: Some(WorkspaceProfileConfig::default()),
+            storage: Some(StorageConfig::default()),
         }
     }
 }
@@ -469,6 +488,31 @@ impl Default for WorkspaceProfileConfig {
         Self {
             active_profile: None,
             auto_detect: true,
+        }
+    }
+}
+
+/// Storage lifecycle retention and compaction settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StorageConfig {
+    #[serde(default = "default_history_max_snapshots")]
+    pub history_max_snapshots: usize,
+    #[serde(default = "default_offload_ttl_hours")]
+    pub offload_ttl_hours: u64,
+    #[serde(default = "default_offload_max_bytes")]
+    pub offload_max_bytes: u64,
+    #[serde(default = "default_telemetry_max_bytes")]
+    pub telemetry_max_bytes: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            history_max_snapshots: default_history_max_snapshots(),
+            offload_ttl_hours: default_offload_ttl_hours(),
+            offload_max_bytes: default_offload_max_bytes(),
+            telemetry_max_bytes: default_telemetry_max_bytes(),
         }
     }
 }

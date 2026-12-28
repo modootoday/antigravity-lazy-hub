@@ -3,9 +3,9 @@ use agy_lazy_adapter::AntigravityAdapter;
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, CatalogIndexPort, CatalogItem,
     CatalogItemKind, ErrorCode, LuaPolicyConfig, ManagedInventory, McpServerConfig,
-    McpTransportKind, McpTransportPort, PinTier, ProjectionScope, SkillCallContent,
-    SkillDescriptor, SkillResourcePort, SnapshotManifest, TelemetryEvent, TelemetrySinkPort,
-    CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
+    McpTransportKind, McpTransportPort, NoopTelemetrySink, PinTier, ProjectionScope,
+    SkillCallContent, SkillDescriptor, SkillResourcePort, SnapshotManifest, TelemetryEvent,
+    TelemetrySinkPort, CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
 };
 use agy_lazy_discovery::{
     detect_workspace_markers, estimate_tokens, parse_skill_markdown, AntigravityDiscovery,
@@ -13,7 +13,7 @@ use agy_lazy_discovery::{
 };
 use agy_lazy_pinning::{validate_pinning_config, PinningEngine};
 use agy_lazy_policy_lua::{
-    validate_lua_policy_config, LuaPipelineExecutor, LuaPolicyEngine, PipelineLimits,
+    validate_lua_policy_config, CallOptions, LuaPipelineExecutor, LuaPolicyEngine, PipelineLimits,
 };
 use agy_lazy_registry::CatalogRegistry;
 use agy_lazy_router::{
@@ -22,11 +22,12 @@ use agy_lazy_router::{
 use agy_lazy_telemetry::JsonlTelemetrySink;
 use chrono::Utc;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,9 @@ pub struct AppRuntime {
     pub active_profile: Option<String>,
     pub oauth_broker: Option<Arc<OAuthBroker>>,
     pub telemetry: Arc<JsonlTelemetrySink>,
+    #[allow(dead_code)]
+    pub telemetry_sink: Arc<dyn TelemetrySinkPort>,
+    pub offload_dir: PathBuf,
     pub transport: Arc<LazyMcpTransport>,
     pub skill_resources: Arc<dyn SkillResourcePort>,
     pub router: MetaToolRouter,
@@ -331,14 +335,23 @@ impl PipelineRunner for RouterPipelineRunner {
         let script = script.to_string();
         let owned_cwd = cwd.map(std::path::Path::to_path_buf);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_task = Arc::clone(&cancel_flag);
 
         Box::pin(async move {
             let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(250));
             let spawn_fut = tokio::task::spawn_blocking(move || {
                 let input = Value::Object(Map::new());
-                executor.execute(&script, &input, |id, args| {
+                executor.execute(&script, &input, |id, args, opts: CallOptions| {
+                    if cancel_flag_task.load(Ordering::Acquire) {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::RouterTimeout,
+                            "Lua pipeline cancelled after timeout",
+                        ));
+                    }
                     let now = Instant::now();
                     if now >= deadline {
+                        cancel_flag_task.store(true, Ordering::Release);
                         return Err(AgyLazyError::new(
                             ErrorCode::RouterTimeout,
                             "Lua pipeline timed out",
@@ -348,6 +361,23 @@ impl PipelineRunner for RouterPipelineRunner {
                         .saturating_duration_since(now)
                         .as_millis()
                         .clamp(1, u64::MAX as u128) as u64;
+                    let effective_timeout_ms = match opts.timeout_ms {
+                        Some(req) if req > 0 => req.min(remaining_ms),
+                        _ => remaining_ms,
+                    };
+                    let override_cwd = match opts.cwd {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            if raw.chars().any(char::is_control) {
+                                return Err(AgyLazyError::new(
+                                    ErrorCode::SchemaInvalid,
+                                    "pipeline call opts.cwd must not contain control characters",
+                                ));
+                            }
+                            Some(PathBuf::from(raw))
+                        }
+                        _ => None,
+                    };
+                    let effective_cwd = override_cwd.as_deref().or(owned_cwd.as_deref());
 
                     let item = catalog.get(&id).ok_or_else(|| {
                         AgyLazyError::new(
@@ -419,13 +449,27 @@ impl PipelineRunner for RouterPipelineRunner {
                                     ));
                                 }
                             };
-                            match handle.block_on(transport.call_tool(
-                                server,
-                                &item.name,
-                                call_args,
-                                remaining_ms,
-                                owned_cwd.as_deref(),
-                            )) {
+                            let cancel_check = Arc::clone(&cancel_flag_task);
+                            let call_result = handle.block_on(async {
+                                tokio::select! {
+                                    res = transport.call_tool(
+                                        server,
+                                        &item.name,
+                                        call_args,
+                                        effective_timeout_ms,
+                                        effective_cwd,
+                                    ) => res,
+                                    _ = async {
+                                        while !cancel_check.load(Ordering::Acquire) {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                        }
+                                    } => Err(AgyLazyError::new(
+                                        ErrorCode::RouterTimeout,
+                                        "Lua pipeline cancelled after timeout",
+                                    )),
+                                }
+                            });
+                            match call_result {
                                 Ok(outcome) => {
                                     record_pipeline_call_event(
                                         &*telemetry,
@@ -454,6 +498,7 @@ impl PipelineRunner for RouterPipelineRunner {
             let join_res = tokio::time::timeout(outer_timeout, spawn_fut)
                 .await
                 .map_err(|_| {
+                    cancel_flag.store(true, Ordering::Release);
                     AgyLazyError::new(
                         ErrorCode::RouterTimeout,
                         format!("Lua pipeline exceeded wall-clock timeout ({timeout_ms}ms)"),
@@ -534,6 +579,26 @@ impl AppRuntime {
         list_changed_cb: Option<ListChangedCallback>,
         global_config_root_override: Option<PathBuf>,
         trust_file_override: Option<PathBuf>,
+    ) -> Result<Self, AgyLazyError> {
+        Self::load_with_shared_transport(
+            workspace,
+            explicit_config,
+            list_changed_cb,
+            global_config_root_override,
+            trust_file_override,
+            None,
+        )
+    }
+
+    /// Loads [`AppRuntime`] while optionally reusing an existing [`LazyMcpTransport`]
+    /// so in-process live reloads keep unaffected warm downstream MCP sessions alive.
+    pub fn load_with_shared_transport(
+        workspace: PathBuf,
+        explicit_config: Option<PathBuf>,
+        list_changed_cb: Option<ListChangedCallback>,
+        global_config_root_override: Option<PathBuf>,
+        trust_file_override: Option<PathBuf>,
+        shared_transport: Option<Arc<LazyMcpTransport>>,
     ) -> Result<Self, AgyLazyError> {
         let trust_file = trust_file_override
             .unwrap_or_else(|| crate::trust::resolve_trust_file_path(&workspace));
@@ -677,6 +742,34 @@ impl AppRuntime {
             raw_items.push(CatalogItem::from_mcp_tool(tool, PinTier::Lazy));
         }
 
+        let telemetry_path = resolve_telemetry_path(&workspace, &config.telemetry.log_path);
+        let telemetry = Arc::new(JsonlTelemetrySink::new(telemetry_path));
+        let telemetry_sink: Arc<dyn TelemetrySinkPort> = if config.telemetry.enabled {
+            telemetry.clone()
+        } else {
+            Arc::new(NoopTelemetrySink)
+        };
+
+        if config.telemetry.enabled && telemetry.path().is_file() {
+            match telemetry.load_events_lenient() {
+                Ok((events, _skipped)) => {
+                    let hit_counts = count_search_hits(&events);
+                    for item in &mut raw_items {
+                        if let Some(&hits) = hit_counts.get(&item.id) {
+                            item.search_hits = hits;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %telemetry.path().display(),
+                        "failed to hydrate search_hits from telemetry; continuing with zero counts"
+                    );
+                }
+            }
+        }
+
         let ws_profile_cfg = config.workspace_profile.clone().unwrap_or_default();
         let active_profile = ws_profile_cfg
             .active_profile
@@ -724,9 +817,6 @@ impl AppRuntime {
         }
         let catalog_arc: Arc<dyn CatalogIndexPort> = Arc::new(registry);
 
-        let telemetry_path = resolve_telemetry_path(&workspace, &config.telemetry.log_path);
-        let telemetry = Arc::new(JsonlTelemetrySink::new(telemetry_path));
-
         let oauth_cfg = config.oauth_broker.clone().unwrap_or_default();
         let oauth_broker = if oauth_cfg.enabled {
             let auth_dir = resolve_oauth_auth_dir(&workspace);
@@ -735,17 +825,22 @@ impl AppRuntime {
             None
         };
 
-        let mut transport_inner = LazyMcpTransport::new(config.mcp_proxy.clone())?;
-        if is_usable_default_workspace(&workspace) {
-            transport_inner = transport_inner.with_default_cwd(Some(workspace.clone()));
-        }
-        if let Some(ref broker) = oauth_broker {
-            transport_inner = transport_inner.with_oauth_broker(Arc::clone(broker));
-        }
-        if let Some(cb) = list_changed_cb {
-            transport_inner = transport_inner.with_list_changed_callback(cb);
-        }
-        let transport = Arc::new(transport_inner);
+        let transport = match shared_transport {
+            Some(existing) => existing,
+            None => {
+                let mut transport_inner = LazyMcpTransport::new(config.mcp_proxy.clone())?;
+                if is_usable_default_workspace(&workspace) {
+                    transport_inner = transport_inner.with_default_cwd(Some(workspace.clone()));
+                }
+                if let Some(ref broker) = oauth_broker {
+                    transport_inner = transport_inner.with_oauth_broker(Arc::clone(broker));
+                }
+                if let Some(cb) = list_changed_cb {
+                    transport_inner = transport_inner.with_list_changed_callback(cb);
+                }
+                Arc::new(transport_inner)
+            }
+        };
 
         let output_guard_cfg = config.output_guard.clone().unwrap_or_default();
         let offload_dir = output_guard_cfg
@@ -763,7 +858,7 @@ impl AppRuntime {
             })
             .unwrap_or_else(|| workspace.join(DEFAULT_OFFLOAD_REL));
         let output_guard =
-            OutputGuard::from_config(&output_guard_cfg).with_offload_dir(offload_dir);
+            OutputGuard::from_config(&output_guard_cfg).with_offload_dir(offload_dir.clone());
 
         let server_map: BTreeMap<String, McpServerConfig> = servers
             .iter()
@@ -774,7 +869,7 @@ impl AppRuntime {
         let pipeline_runner: Arc<dyn PipelineRunner> = Arc::new(RouterPipelineRunner {
             catalog: Arc::clone(&catalog_arc),
             transport: transport.clone(),
-            telemetry: telemetry.clone(),
+            telemetry: Arc::clone(&telemetry_sink),
             servers: server_map,
             executor: pipeline_executor,
         });
@@ -782,7 +877,7 @@ impl AppRuntime {
         let router = MetaToolRouter::new(
             catalog_arc,
             transport.clone(),
-            telemetry.clone(),
+            Arc::clone(&telemetry_sink),
             servers.clone(),
             config.mcp_proxy.call_timeout_ms,
         )
@@ -801,6 +896,8 @@ impl AppRuntime {
             active_profile,
             oauth_broker,
             telemetry,
+            telemetry_sink,
+            offload_dir,
             transport,
             skill_resources,
             router,
@@ -826,6 +923,19 @@ impl AppRuntime {
             self.global_cache_dir().unwrap_or_else(|| self.cache_dir())
         } else {
             self.cache_dir()
+        }
+    }
+
+    pub fn telemetry_for_scope(&self, scope: ProjectionScope) -> Arc<JsonlTelemetrySink> {
+        let target = resolve_telemetry_path_for_scope(
+            &self.workspace,
+            &self.config.telemetry.log_path,
+            scope,
+        );
+        if target == self.telemetry.path() {
+            Arc::clone(&self.telemetry)
+        } else {
+            Arc::new(JsonlTelemetrySink::new(target))
         }
     }
 
@@ -892,42 +1002,179 @@ impl AppRuntime {
     }
 }
 
-/// Loads `AgyLazyConfig` from an explicit path or default workspace candidates
-/// without resolving relative paths (safe for round-tripping edits back to disk).
-pub fn load_raw_and_validate_config(
-    workspace: &Path,
-    explicit_config: Option<PathBuf>,
-) -> Result<LoadedConfig, AgyLazyError> {
-    let resolved_path = match explicit_config {
-        Some(path) => {
-            if !path.is_file() {
-                return Err(AgyLazyError::new(
-                    ErrorCode::ConfigInvalid,
-                    format!("config file '{}' does not exist", path.display()),
-                ));
+/// Counts per-item hits across `Find.returned_ids`, `Inspect.id`, and successful `Call.id`.
+fn count_search_hits(events: &[TelemetryEvent]) -> HashMap<String, u64> {
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for event in events {
+        match event {
+            TelemetryEvent::Find { returned_ids, .. } => {
+                for id in returned_ids {
+                    *counts.entry(id.clone()).or_insert(0) += 1;
+                }
             }
-            Some(path)
+            TelemetryEvent::Inspect { id, .. } => {
+                *counts.entry(id.clone()).or_insert(0) += 1;
+            }
+            TelemetryEvent::Call { id, ok: true, .. } => {
+                *counts.entry(id.clone()).or_insert(0) += 1;
+            }
+            TelemetryEvent::Call { ok: false, .. } => {}
         }
-        None => DEFAULT_CONFIG_CANDIDATES
-            .iter()
-            .map(|rel| workspace.join(rel))
-            .find(|candidate| candidate.is_file()),
-    };
+    }
+    counts
+}
 
-    let (config, path) = match resolved_path {
-        Some(cfg_path) => {
+pub const DEFAULT_GLOBAL_CONFIG_CANDIDATES: [&str; 2] =
+    [".agy-lazy/config.toml", ".agy-lazy/config.json"];
+
+pub fn default_global_config_path() -> Option<PathBuf> {
+    let global_dir = default_global_config_dir()?;
+    DEFAULT_GLOBAL_CONFIG_CANDIDATES
+        .iter()
+        .map(|rel| global_dir.join(rel))
+        .find(|candidate| candidate.is_file())
+}
+
+pub fn default_workspace_config_path(workspace: &Path) -> Option<PathBuf> {
+    DEFAULT_CONFIG_CANDIDATES
+        .iter()
+        .map(|rel| workspace.join(rel))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Loads a single config file directly without merging layers (safe for atomic round-trip writes).
+pub fn load_single_config_file(
+    explicit_or_target: Option<PathBuf>,
+) -> Result<LoadedConfig, AgyLazyError> {
+    match explicit_or_target {
+        Some(cfg_path) if cfg_path.is_file() => {
             let raw = fs::read_to_string(&cfg_path).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::ConfigInvalid,
                     format!("failed to read config '{}': {err}", cfg_path.display()),
                 )
             })?;
-            let parsed = parse_config_text(&cfg_path, &raw)?;
-            (parsed, Some(cfg_path))
+            let config = parse_config_text(&cfg_path, &raw)?;
+            validate_config_bounds(&config)?;
+            Ok(LoadedConfig {
+                config,
+                path: Some(cfg_path),
+            })
         }
-        None => (AgyLazyConfig::default(), None),
-    };
+        Some(cfg_path) => Ok(LoadedConfig {
+            config: AgyLazyConfig::default(),
+            path: Some(cfg_path),
+        }),
+        None => Ok(LoadedConfig {
+            config: AgyLazyConfig::default(),
+            path: None,
+        }),
+    }
+}
 
+fn parse_config_to_json(path: &Path, raw: &str) -> Result<Value, AgyLazyError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let value = match ext.as_deref() {
+        Some("json") => serde_json::from_str::<Value>(raw).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("invalid JSON config '{}': {err}", path.display()),
+            )
+        })?,
+        Some("toml") => {
+            let tv: toml::Value = toml::from_str(raw).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("invalid TOML config '{}': {err}", path.display()),
+                )
+            })?;
+            serde_json::to_value(tv).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("failed to convert TOML config '{}': {err}", path.display()),
+                )
+            })?
+        }
+        _ => match serde_json::from_str::<Value>(raw) {
+            Ok(v) => v,
+            Err(json_err) => {
+                let tv: toml::Value = toml::from_str(raw).map_err(|toml_err| {
+                    AgyLazyError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "failed to parse config '{}' as JSON ({json_err}) or TOML ({toml_err})",
+                            path.display()
+                        ),
+                    )
+                })?;
+                serde_json::to_value(tv).map_err(|conv_err| {
+                    AgyLazyError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "failed to convert TOML config '{}': {conv_err}",
+                            path.display()
+                        ),
+                    )
+                })?
+            }
+        },
+    };
+    if !value.is_object() {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!("config '{}' must be a JSON/TOML object", path.display()),
+        ));
+    }
+    Ok(value)
+}
+
+fn merge_json_objects(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            for (key, value) in overlay_map {
+                match base_map.get_mut(&key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merge_json_objects(existing, value);
+                    }
+                    _ => {
+                        base_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, other) => *slot = other,
+    }
+}
+
+fn check_layer_schema_version(value: &Value, path: &Path) -> Result<(), AgyLazyError> {
+    if let Some(ver) = value.get("schema_version") {
+        let Some(num) = ver.as_u64() else {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "config '{}' schema_version must be integer {CONFIG_SCHEMA_VERSION}",
+                    path.display()
+                ),
+            ));
+        };
+        if num != u64::from(CONFIG_SCHEMA_VERSION) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "unsupported config schema_version {num} in '{}' (expected {CONFIG_SCHEMA_VERSION})",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates all `schemas/config.schema.json` numeric and string bounds on `config`.
+pub fn validate_config_bounds(config: &AgyLazyConfig) -> Result<(), AgyLazyError> {
     if config.schema_version != CONFIG_SCHEMA_VERSION {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
@@ -939,7 +1186,114 @@ pub fn load_raw_and_validate_config(
     }
 
     validate_pinning_config(&config.pinning)?;
+    validate_unique_strings("pinning.pinned", &config.pinning.pinned, false)?;
+    validate_unique_strings("pinning.excluded", &config.pinning.excluded, false)?;
     validate_lua_policy_config(&config.lua_policy)?;
+
+    let proxy = &config.mcp_proxy;
+    if proxy.idle_timeout_sec > 86_400 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "mcp_proxy.idle_timeout_sec must be in 0..=86400 (got {})",
+                proxy.idle_timeout_sec
+            ),
+        ));
+    }
+    if !(100..=300_000).contains(&proxy.call_timeout_ms) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "mcp_proxy.call_timeout_ms must be in 100..=300000 (got {})",
+                proxy.call_timeout_ms
+            ),
+        ));
+    }
+    if !(1..=64).contains(&proxy.max_concurrent_servers) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "mcp_proxy.max_concurrent_servers must be in 1..=64 (got {})",
+                proxy.max_concurrent_servers
+            ),
+        ));
+    }
+    if proxy.circuit_breaker_threshold > 100 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "mcp_proxy.circuit_breaker_threshold must be in 0..=100 (got {})",
+                proxy.circuit_breaker_threshold
+            ),
+        ));
+    }
+    if proxy.circuit_breaker_cooldown_sec > 86_400 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "mcp_proxy.circuit_breaker_cooldown_sec must be in 0..=86400 (got {})",
+                proxy.circuit_breaker_cooldown_sec
+            ),
+        ));
+    }
+    validate_unique_strings("mcp_proxy.ignore_servers", &proxy.ignore_servers, true)?;
+
+    let tel = &config.telemetry;
+    if !(1..=100).contains(&tel.baseline_turns) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.baseline_turns must be in 1..=100 (got {})",
+                tel.baseline_turns
+            ),
+        ));
+    }
+    if !tel.min_net_savings_ratio.is_finite() || !(0.0..=1.0).contains(&tel.min_net_savings_ratio) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.min_net_savings_ratio must be finite and in 0.0..=1.0 (got {})",
+                tel.min_net_savings_ratio
+            ),
+        ));
+    }
+    if !(1..=100).contains(&tel.promote_after_searches) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.promote_after_searches must be in 1..=100 (got {})",
+                tel.promote_after_searches
+            ),
+        ));
+    }
+    if !tel.decay_half_life_days.is_finite() || tel.decay_half_life_days <= 0.0 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.decay_half_life_days must be finite and > 0.0 (got {})",
+                tel.decay_half_life_days
+            ),
+        ));
+    }
+    if !tel.demote_after_idle_days.is_finite() || tel.demote_after_idle_days < 1.0 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.demote_after_idle_days must be finite and >= 1.0 (got {})",
+                tel.demote_after_idle_days
+            ),
+        ));
+    }
+    if !tel.promote_score_threshold.is_finite() || tel.promote_score_threshold <= 0.0 {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "telemetry.promote_score_threshold must be finite and > 0.0 (got {})",
+                tel.promote_score_threshold
+            ),
+        ));
+    }
+
     if let Some(ref retrieval) = config.retrieval {
         let w = &retrieval.bm25f_weights;
         for (label, val) in [
@@ -955,9 +1309,347 @@ pub fn load_raw_and_validate_config(
                 ));
             }
         }
+        if !(1..=1000).contains(&retrieval.rrf_k) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "retrieval.rrf_k must be in 1..=1000 (got {})",
+                    retrieval.rrf_k
+                ),
+            ));
+        }
+        validate_optional_non_empty(
+            "retrieval.embeddings_path",
+            retrieval.embeddings_path.as_deref(),
+        )?;
     }
 
-    Ok(LoadedConfig { config, path })
+    if let Some(ref og) = config.output_guard {
+        if !(256..=65_536).contains(&og.default_max_result_chars) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "output_guard.default_max_result_chars must be in 256..=65536 (got {})",
+                    og.default_max_result_chars
+                ),
+            ));
+        }
+        validate_optional_non_empty("output_guard.offload_dir", og.offload_dir.as_deref())?;
+    }
+
+    if let Some(ref oauth) = config.oauth_broker {
+        if !(10..=600).contains(&oauth.callback_timeout_sec) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "oauth_broker.callback_timeout_sec must be in 10..=600 (got {})",
+                    oauth.callback_timeout_sec
+                ),
+            ));
+        }
+        if oauth.refresh_skew_sec > 600 {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "oauth_broker.refresh_skew_sec must be in 0..=600 (got {})",
+                    oauth.refresh_skew_sec
+                ),
+            ));
+        }
+    }
+
+    if config.adapter.snapshot_dir.trim().is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            "adapter.snapshot_dir must be non-empty",
+        ));
+    }
+    let prot = &config.adapter.protection;
+    validate_unique_strings(
+        "adapter.protection.vault_plugin_skills_exclude",
+        &prot.vault_plugin_skills_exclude,
+        true,
+    )?;
+    validate_unique_strings(
+        "adapter.protection.demote_plugin_rules_exclude",
+        &prot.demote_plugin_rules_exclude,
+        true,
+    )?;
+    validate_unique_strings(
+        "adapter.protection.proxy_plugin_mcp_exclude",
+        &prot.proxy_plugin_mcp_exclude,
+        true,
+    )?;
+    validate_unique_strings(
+        "adapter.protection.protected_plugins",
+        &prot.protected_plugins,
+        true,
+    )?;
+    validate_unique_strings(
+        "adapter.protection.protected_servers",
+        &prot.protected_servers,
+        true,
+    )?;
+
+    if let Some(ref wp) = config.workspace_profile {
+        validate_optional_non_empty(
+            "workspace_profile.active_profile",
+            wp.active_profile.as_deref(),
+        )?;
+    }
+
+    if let Some(ref storage) = config.storage {
+        if !(1..=100).contains(&storage.history_max_snapshots) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "storage.history_max_snapshots must be in 1..=100 (got {})",
+                    storage.history_max_snapshots
+                ),
+            ));
+        }
+        if !(1..=720).contains(&storage.offload_ttl_hours) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "storage.offload_ttl_hours must be in 1..=720 (got {})",
+                    storage.offload_ttl_hours
+                ),
+            ));
+        }
+        if !(1_048_576..=1_073_741_824).contains(&storage.offload_max_bytes) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "storage.offload_max_bytes must be in 1048576..=1073741824 (got {})",
+                    storage.offload_max_bytes
+                ),
+            ));
+        }
+        if !(65_536..=104_857_600).contains(&storage.telemetry_max_bytes) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "storage.telemetry_max_bytes must be in 65536..=104857600 (got {})",
+                    storage.telemetry_max_bytes
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_unique_strings(
+    field: &str,
+    items: &[String],
+    non_empty: bool,
+) -> Result<(), AgyLazyError> {
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if non_empty && item.trim().is_empty() {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("{field} entries must be non-empty"),
+            ));
+        }
+        if !seen.insert(item.as_str()) {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("{field} contains duplicate entry '{item}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_non_empty(field: &str, value: Option<&str>) -> Result<(), AgyLazyError> {
+    if let Some(s) = value {
+        if s.trim().is_empty() {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("{field} must be non-empty"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct LayeredLoadedConfig {
+    loaded: LoadedConfig,
+    global_path: Option<PathBuf>,
+    workspace_path: Option<PathBuf>,
+    workspace_overlay_json: Option<(Value, PathBuf)>,
+    lua_script_origin: Option<PathBuf>,
+}
+
+fn load_layered_config(
+    workspace: &Path,
+    explicit_config: Option<PathBuf>,
+) -> Result<LayeredLoadedConfig, AgyLazyError> {
+    if let Some(path) = explicit_config {
+        if !path.is_file() {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("config file '{}' does not exist", path.display()),
+            ));
+        }
+        let raw = fs::read_to_string(&path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to read config '{}': {err}", path.display()),
+            )
+        })?;
+        let config = parse_config_text(&path, &raw)?;
+        validate_config_bounds(&config)?;
+        let lua_script_origin = config.lua_policy.script_path.as_ref().map(|_| path.clone());
+        let loaded = LoadedConfig {
+            config,
+            path: Some(path),
+        };
+        return Ok(LayeredLoadedConfig {
+            loaded,
+            global_path: None,
+            workspace_path: None,
+            workspace_overlay_json: None,
+            lua_script_origin,
+        });
+    }
+
+    let global_path = default_global_config_path();
+    let workspace_path = default_workspace_config_path(workspace).filter(|ws_p| {
+        global_path
+            .as_ref()
+            .is_none_or(|g_p| !paths_equal_platform(ws_p, g_p))
+    });
+
+    match (global_path, workspace_path) {
+        (None, None) => Ok(LayeredLoadedConfig {
+            loaded: LoadedConfig {
+                config: AgyLazyConfig::default(),
+                path: None,
+            },
+            global_path: None,
+            workspace_path: None,
+            workspace_overlay_json: None,
+            lua_script_origin: None,
+        }),
+        (Some(g_path), None) => {
+            let raw = fs::read_to_string(&g_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("failed to read global config '{}': {err}", g_path.display()),
+                )
+            })?;
+            let config = parse_config_text(&g_path, &raw)?;
+            validate_config_bounds(&config)?;
+            let lua_script_origin = config
+                .lua_policy
+                .script_path
+                .as_ref()
+                .map(|_| g_path.clone());
+            Ok(LayeredLoadedConfig {
+                loaded: LoadedConfig {
+                    config,
+                    path: Some(g_path.clone()),
+                },
+                global_path: Some(g_path),
+                workspace_path: None,
+                workspace_overlay_json: None,
+                lua_script_origin,
+            })
+        }
+        (None, Some(ws_path)) => {
+            let raw = fs::read_to_string(&ws_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("failed to read config '{}': {err}", ws_path.display()),
+                )
+            })?;
+            let config = parse_config_text(&ws_path, &raw)?;
+            validate_config_bounds(&config)?;
+            let lua_script_origin = config
+                .lua_policy
+                .script_path
+                .as_ref()
+                .map(|_| ws_path.clone());
+            Ok(LayeredLoadedConfig {
+                loaded: LoadedConfig {
+                    config,
+                    path: Some(ws_path.clone()),
+                },
+                global_path: None,
+                workspace_path: Some(ws_path),
+                workspace_overlay_json: None,
+                lua_script_origin,
+            })
+        }
+        (Some(g_path), Some(ws_path)) => {
+            let g_raw = fs::read_to_string(&g_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("failed to read global config '{}': {err}", g_path.display()),
+                )
+            })?;
+            let ws_raw = fs::read_to_string(&ws_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "failed to read workspace config '{}': {err}",
+                        ws_path.display()
+                    ),
+                )
+            })?;
+            let mut g_val = parse_config_to_json(&g_path, &g_raw)?;
+            let ws_val = parse_config_to_json(&ws_path, &ws_raw)?;
+            check_layer_schema_version(&g_val, &g_path)?;
+            check_layer_schema_version(&ws_val, &ws_path)?;
+
+            let ws_sets_lua = ws_val
+                .get("lua_policy")
+                .and_then(|v| v.get("script_path"))
+                .is_some();
+
+            merge_json_objects(&mut g_val, ws_val.clone());
+            let merged_cfg: AgyLazyConfig = serde_json::from_value(g_val).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "invalid merged config ('{}' + '{}'): {err}",
+                        g_path.display(),
+                        ws_path.display()
+                    ),
+                )
+            })?;
+            validate_config_bounds(&merged_cfg)?;
+            let lua_script_origin = merged_cfg.lua_policy.script_path.as_ref().map(|_| {
+                if ws_sets_lua {
+                    ws_path.clone()
+                } else {
+                    g_path.clone()
+                }
+            });
+            Ok(LayeredLoadedConfig {
+                loaded: LoadedConfig {
+                    config: merged_cfg,
+                    path: Some(ws_path.clone()),
+                },
+                global_path: Some(g_path),
+                workspace_path: Some(ws_path.clone()),
+                workspace_overlay_json: Some((ws_val, ws_path)),
+                lua_script_origin,
+            })
+        }
+    }
+}
+
+/// Loads `AgyLazyConfig` from an explicit path or merged global+workspace candidates
+/// without resolving relative paths (safe for validation and read-only inspection).
+pub fn load_raw_and_validate_config(
+    workspace: &Path,
+    explicit_config: Option<PathBuf>,
+) -> Result<LoadedConfig, AgyLazyError> {
+    Ok(load_layered_config(workspace, explicit_config)?.loaded)
 }
 
 fn lexical_norm_path(path: &Path) -> Option<String> {
@@ -1038,22 +1730,31 @@ fn load_and_validate_config_with_trust(
     explicit_config: Option<PathBuf>,
     trust_file_override: Option<&Path>,
 ) -> Result<LoadedConfig, AgyLazyError> {
-    let should_enforce_trust = match explicit_config.as_deref() {
-        None => true,
-        Some(path) => is_path_inside_workspace(path, workspace),
-    };
-    let mut loaded = load_raw_and_validate_config(workspace, explicit_config)?;
-    if should_enforce_trust {
+    let explicit_inside_workspace = explicit_config
+        .as_deref()
+        .is_some_and(|path| is_path_inside_workspace(path, workspace));
+    let is_explicit = explicit_config.is_some();
+    let layered = load_layered_config(workspace, explicit_config)?;
+    let mut loaded = layered.loaded;
+
+    if is_explicit {
+        if explicit_inside_workspace {
+            enforce_untrusted_workspace_config(workspace, &loaded, trust_file_override)?;
+        }
+    } else if let Some((ref ws_val, ref ws_path)) = layered.workspace_overlay_json {
+        enforce_untrusted_workspace_overlay(workspace, ws_val, ws_path, trust_file_override)?;
+    } else if layered.global_path.is_none() && layered.workspace_path.is_some() {
         enforce_untrusted_workspace_config(workspace, &loaded, trust_file_override)?;
     }
 
-    // Resolve relative Lua script_path relative to the config file directory or workspace.
+    // Resolve relative Lua script_path relative to the layer config directory that provided it.
     if let Some(ref script_rel) = loaded.config.lua_policy.script_path {
         let script_path = Path::new(script_rel);
         if script_path.is_relative() {
-            let base = loaded
-                .path
+            let base = layered
+                .lua_script_origin
                 .as_deref()
+                .or(loaded.path.as_deref())
                 .and_then(Path::parent)
                 .unwrap_or(workspace);
             loaded.config.lua_policy.script_path =
@@ -1062,6 +1763,173 @@ fn load_and_validate_config_with_trust(
     }
 
     Ok(loaded)
+}
+
+fn enforce_untrusted_workspace_overlay(
+    workspace: &Path,
+    overlay: &Value,
+    ws_path: &Path,
+    trust_file_override: Option<&Path>,
+) -> Result<(), AgyLazyError> {
+    let resolved_trust;
+    let trust_file = match trust_file_override {
+        Some(p) => p,
+        None => {
+            resolved_trust = crate::trust::resolve_trust_file_path(workspace);
+            &resolved_trust
+        }
+    };
+    if crate::trust::is_workspace_trusted(workspace, trust_file) {
+        return Ok(());
+    }
+
+    let ws_display = workspace.display();
+    for (section, key, label) in [
+        ("pinning", "excluded", "pinning.excluded"),
+        ("lua_policy", "enabled", "lua_policy.enabled"),
+        (
+            "adapter",
+            "verify_checksums_on_restore",
+            "adapter.verify_checksums_on_restore",
+        ),
+        ("adapter", "protection", "adapter.protection"),
+        ("mcp_proxy", "ignore_servers", "mcp_proxy.ignore_servers"),
+        ("telemetry", "enabled", "telemetry.enabled"),
+        ("oauth_broker", "enabled", "oauth_broker.enabled"),
+    ] {
+        if overlay.get(section).and_then(|s| s.get(key)).is_some() {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config sets {label}; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    if overlay
+        .get("discovery")
+        .and_then(|d| d.get("extra_mcp_configs"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config specifies extra_mcp_configs; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if overlay
+        .get("discovery")
+        .and_then(|d| d.get("extra_skill_dirs"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config specifies extra_skill_dirs; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if overlay
+        .get("lua_policy")
+        .and_then(|l| l.get("script_path"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config specifies lua_policy.script_path; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+
+    let ws_agy_lazy = workspace.join(".agy-lazy");
+    let config_base = ws_path.parent().unwrap_or(workspace);
+    for (section, field, label) in [
+        ("retrieval", "embeddings_path", "retrieval.embeddings_path"),
+        ("output_guard", "offload_dir", "output_guard.offload_dir"),
+    ] {
+        if let Some(raw) = overlay
+            .get(section)
+            .and_then(|s| s.get(field))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = Path::new(raw);
+            let resolved = if p.is_relative() {
+                config_base.join(p)
+            } else {
+                p.to_path_buf()
+            };
+            if !crate::trust::is_confined_to_dir(&resolved, &ws_agy_lazy) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "untrusted workspace config {label} ('{raw}') escapes '{ws_display}/.agy-lazy/'; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(raw_log) = overlay
+        .get("telemetry")
+        .and_then(|t| t.get("log_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(raw_log);
+        let resolved = if p.is_relative() {
+            workspace.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if !crate::trust::is_confined_to_dir(&resolved, &ws_agy_lazy) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config telemetry.log_path ('{raw_log}') escapes '{ws_display}/.agy-lazy/'; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    if let Some(raw_snap) = overlay
+        .get("adapter")
+        .and_then(|a| a.get("snapshot_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(raw_snap);
+        let ws_cfg_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
+        let ws_cfg_root_agy_lazy = ws_cfg_root.join(".agy-lazy");
+        let resolved_ws = if p.is_relative() {
+            workspace.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        let resolved_cfg_root = if p.is_relative() {
+            ws_cfg_root.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if !crate::trust::is_confined_to_dir(&resolved_ws, &ws_agy_lazy)
+            || (p.is_relative()
+                && !crate::trust::is_confined_to_dir(&resolved_cfg_root, &ws_cfg_root_agy_lazy))
+        {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config adapter.snapshot_dir ('{raw_snap}') escapes '{ws_display}/.agy-lazy/'; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn enforce_untrusted_workspace_config(
@@ -1272,17 +2140,32 @@ fn parse_config_text(path: &Path, raw: &str) -> Result<AgyLazyConfig, AgyLazyErr
     }
 }
 
-fn resolve_telemetry_path(workspace: &Path, configured: &Option<String>) -> PathBuf {
-    match configured {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() {
-                p
-            } else {
-                workspace.join(p)
-            }
-        }
-        None => workspace.join(DEFAULT_TELEMETRY_REL),
+pub fn resolve_telemetry_path(workspace: &Path, configured: &Option<String>) -> PathBuf {
+    resolve_telemetry_path_for_scope(workspace, configured, ProjectionScope::Global)
+}
+
+pub fn resolve_telemetry_path_for_scope(
+    workspace: &Path,
+    configured: &Option<String>,
+    scope: ProjectionScope,
+) -> PathBuf {
+    if let Some(raw) = configured
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw);
+        return if p.is_absolute() {
+            p
+        } else {
+            workspace.join(p)
+        };
+    }
+    match scope {
+        ProjectionScope::Global => default_global_config_dir()
+            .map(|dir| dir.join(DEFAULT_TELEMETRY_REL))
+            .unwrap_or_else(|| workspace.join(DEFAULT_TELEMETRY_REL)),
+        ProjectionScope::Workspace => workspace.join(DEFAULT_TELEMETRY_REL),
     }
 }
 
@@ -2717,5 +3600,371 @@ mod tests {
             .read_skill_resource("skill:swap", "references/ok.md")
             .unwrap_err();
         assert_eq!(swap_err.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn telemetry_disabled_uses_noop_sink_and_writes_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let log_file = cfg_dir.join("disabled.jsonl");
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "schema_version = 1\n[discovery]\ninclude_workspace = false\ninclude_global = false\n[telemetry]\nenabled = false\nlog_path = \"{}\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+                log_file.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path)).unwrap();
+        let out = app
+            .router
+            .find(agy_lazy_contracts::LazyFindInput {
+                query: "anything".to_string(),
+                kind: agy_lazy_contracts::LazyFindKind::All,
+                source: None,
+                limit: 5,
+                cursor: None,
+                include_schema: false,
+            })
+            .unwrap();
+        assert!(out.items.is_empty());
+        assert!(
+            !log_file.exists(),
+            "telemetry.enabled = false must not create telemetry file"
+        );
+    }
+
+    #[test]
+    fn search_hits_are_hydrated_from_telemetry_before_pinning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join(".agents").join("skills");
+        for name in ["alpha-cold", "beta-hot"] {
+            let dir = skills_root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Skill {name} desc.\n---\n# {name}\n"),
+            )
+            .unwrap();
+        }
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let log_file = cfg_dir.join("tel.jsonl");
+        let now = Utc::now();
+        let events = [
+            TelemetryEvent::Find {
+                timestamp: now,
+                query: "beta".to_string(),
+                returned_ids: vec!["skill:beta-hot".to_string()],
+                estimated_tokens: 10,
+            },
+            TelemetryEvent::Inspect {
+                timestamp: now,
+                id: "skill:beta-hot".to_string(),
+                estimated_tokens: 10,
+            },
+            TelemetryEvent::Call {
+                timestamp: now,
+                id: "skill:beta-hot".to_string(),
+                latency_ms: 1,
+                spawned_cold: false,
+                ok: true,
+            },
+            TelemetryEvent::Call {
+                timestamp: now,
+                id: "skill:alpha-cold".to_string(),
+                latency_ms: 1,
+                spawned_cold: false,
+                ok: false,
+            },
+        ];
+        let mut raw = String::new();
+        for ev in events {
+            raw.push_str(&serde_json::to_string(&ev).unwrap());
+            raw.push('\n');
+        }
+        fs::write(&log_file, raw).unwrap();
+
+        let policy_path = cfg_dir.join("policy.lua");
+        fs::write(
+            &policy_path,
+            "function classify(item, ctx)\n  if item.search_hits >= ctx.promote_after_searches then\n    return 'pinned'\n  end\n  return 'lazy'\nend\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[lua_policy]\nenabled = true\nscript_path = \"policy.lua\"\ninstruction_limit = 100000\nmemory_limit_bytes = 4194304\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/tel.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\npromote_after_searches = 3\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load_with_trust_file(
+            tmp.path().to_path_buf(),
+            Some(cfg_path),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
+        let beta = app
+            .catalog_items
+            .iter()
+            .find(|i| i.id == "skill:beta-hot")
+            .unwrap();
+        let alpha = app
+            .catalog_items
+            .iter()
+            .find(|i| i.id == "skill:alpha-cold")
+            .unwrap();
+        assert_eq!(beta.search_hits, 3);
+        assert_eq!(beta.tier, PinTier::Pinned);
+        assert_eq!(alpha.search_hits, 0);
+        assert_eq!(alpha.tier, PinTier::Lazy);
+    }
+
+    #[test]
+    fn validate_config_bounds_rejects_schema_violations() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "max_concurrent_servers",
+                "schema_version = 1\n[mcp_proxy]\nidle_timeout_sec = 300\ncall_timeout_ms = 10000\nmax_concurrent_servers = 0\n",
+            ),
+            (
+                "rrf_k",
+                "schema_version = 1\n[retrieval]\nrrf_k = 0\n",
+            ),
+            (
+                "default_max_result_chars",
+                "schema_version = 1\n[output_guard]\ndefault_max_result_chars = 100\n",
+            ),
+            (
+                "snapshot_dir",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \"  \"\n",
+            ),
+            (
+                "offload_max_bytes",
+                "schema_version = 1\n[storage]\noffload_max_bytes = 512\n",
+            ),
+            (
+                "baseline_turns",
+                "schema_version = 1\n[telemetry]\nenabled = true\nbaseline_turns = 0\nmin_net_savings_ratio = 0.3\n",
+            ),
+            (
+                "callback_timeout_sec",
+                "schema_version = 1\n[oauth_broker]\ncallback_timeout_sec = 5\n",
+            ),
+            (
+                "mcp_proxy.ignore_servers",
+                "schema_version = 1\n[mcp_proxy]\nidle_timeout_sec = 300\ncall_timeout_ms = 10000\nmax_concurrent_servers = 4\nignore_servers = [\"  \"]\n",
+            ),
+            (
+                "mcp_proxy.ignore_servers",
+                "schema_version = 1\n[mcp_proxy]\nidle_timeout_sec = 300\ncall_timeout_ms = 10000\nmax_concurrent_servers = 4\nignore_servers = [\"dup\", \"dup\"]\n",
+            ),
+            (
+                "pinning.pinned",
+                "schema_version = 1\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:a\", \"skill:a\"]\nexcluded = []\nmax_pinned_tokens = 2000\n",
+            ),
+            (
+                "pinning.excluded",
+                "schema_version = 1\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = [\"skill:x\", \"skill:x\"]\nmax_pinned_tokens = 2000\n",
+            ),
+            (
+                "adapter.protection.vault_plugin_skills_exclude",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nvault_plugin_skills_exclude = [\"\"]\n",
+            ),
+            (
+                "adapter.protection.demote_plugin_rules_exclude",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\ndemote_plugin_rules_exclude = [\"a\", \"a\"]\n",
+            ),
+            (
+                "adapter.protection.proxy_plugin_mcp_exclude",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nproxy_plugin_mcp_exclude = [\" \"]\n",
+            ),
+            (
+                "adapter.protection.protected_plugins",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nprotected_plugins = [\"p\", \"p\"]\n",
+            ),
+            (
+                "adapter.protection.protected_servers",
+                "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nprotected_servers = [\"\"]\n",
+            ),
+            (
+                "retrieval.embeddings_path",
+                "schema_version = 1\n[retrieval]\nembeddings_path = \"\"\n",
+            ),
+            (
+                "output_guard.offload_dir",
+                "schema_version = 1\n[output_guard]\noffload_dir = \"   \"\n",
+            ),
+            (
+                "workspace_profile.active_profile",
+                "schema_version = 1\n[workspace_profile]\nactive_profile = \"\"\n",
+            ),
+        ];
+
+        for (label, toml_src) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg_dir = tmp.path().join(".agy-lazy");
+            fs::create_dir_all(&cfg_dir).unwrap();
+            let cfg_path = cfg_dir.join("config.toml");
+            fs::write(&cfg_path, toml_src).unwrap();
+            let err = load_raw_and_validate_config(tmp.path(), Some(cfg_path)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid, "case={label}");
+            assert!(
+                err.message.contains(label),
+                "expected '{label}' in error message, got: {}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pipeline_runner_rejects_control_char_cwd() {
+        use agy_lazy_contracts::LazyCallInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".agents").join("skills").join("opt-demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: opt-demo\ndescription: Options test.\n---\n# Demo\n",
+        )
+        .unwrap();
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n",
+        )
+        .unwrap();
+        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path)).unwrap();
+        let out = app
+            .router
+            .call(LazyCallInput {
+                id: None,
+                arguments: None,
+                cwd: None,
+                pipeline: Some(
+                    "return call('skill:opt-demo', {}, { cwd = 'bad\\ndir', timeout_ms = 500 })"
+                        .to_string(),
+                ),
+                select: None,
+                max_result_chars: None,
+                timeout_ms: 5_000,
+            })
+            .await;
+        assert!(!out.ok);
+        let err = out.error.expect("expected schema error");
+        assert_eq!(err.code, ErrorCode::SchemaInvalid);
+    }
+
+    #[test]
+    fn layered_config_merge_and_untrusted_overlay_validation() {
+        let mut base = serde_json::json!({
+            "schema_version": 1,
+            "pinning": {
+                "default_tier": "lazy",
+                "pinned": ["skill:global-a"],
+                "excluded": [],
+                "max_pinned_tokens": 1200
+            },
+            "lua_policy": {
+                "enabled": true,
+                "script_path": "global-policy.lua",
+                "instruction_limit": 100000,
+                "memory_limit_bytes": 4194304
+            },
+            "telemetry": {
+                "enabled": true,
+                "baseline_turns": 5,
+                "min_net_savings_ratio": 0.3
+            }
+        });
+        let overlay = serde_json::json!({
+            "pinning": {
+                "pinned": ["skill:ws-b"]
+            },
+            "adapter": {
+                "verify_checksums_on_restore": false
+            }
+        });
+        merge_json_objects(&mut base, overlay.clone());
+        assert_eq!(
+            base["pinning"]["max_pinned_tokens"],
+            serde_json::json!(1200)
+        );
+        assert_eq!(base["pinning"]["pinned"], serde_json::json!(["skill:ws-b"]));
+        assert_eq!(
+            base["adapter"]["verify_checksums_on_restore"],
+            serde_json::json!(false)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let ws_cfg = ws.join(".agy-lazy").join("config.toml");
+        let trust_file = tmp.path().join("trust.json");
+        fs::create_dir_all(ws_cfg.parent().unwrap()).unwrap();
+
+        let safe_overlay = serde_json::json!({
+            "pinning": {
+                "pinned": ["skill:ws-b"],
+                "max_pinned_tokens": 1500
+            },
+            "retrieval": {
+                "rrf_k": 42
+            }
+        });
+        enforce_untrusted_workspace_overlay(&ws, &safe_overlay, &ws_cfg, Some(&trust_file))
+            .expect("safe non-security overlay should pass untrusted check");
+
+        let denied_overlays = [
+            ("adapter.verify_checksums_on_restore", overlay),
+            (
+                "pinning.excluded",
+                serde_json::json!({ "pinning": { "excluded": ["skill:a"] } }),
+            ),
+            (
+                "lua_policy.enabled",
+                serde_json::json!({ "lua_policy": { "enabled": false } }),
+            ),
+            (
+                "adapter.protection",
+                serde_json::json!({ "adapter": { "protection": { "protected_plugins": ["p"] } } }),
+            ),
+            (
+                "mcp_proxy.ignore_servers",
+                serde_json::json!({ "mcp_proxy": { "ignore_servers": ["srv"] } }),
+            ),
+            (
+                "telemetry.enabled",
+                serde_json::json!({ "telemetry": { "enabled": false } }),
+            ),
+            (
+                "oauth_broker.enabled",
+                serde_json::json!({ "oauth_broker": { "enabled": false } }),
+            ),
+            (
+                "extra_mcp_configs",
+                serde_json::json!({ "discovery": { "extra_mcp_configs": ["evil.json"] } }),
+            ),
+        ];
+        for (label, denied) in denied_overlays {
+            let err = enforce_untrusted_workspace_overlay(&ws, &denied, &ws_cfg, Some(&trust_file))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PolicyDenied, "case={label}");
+            assert!(
+                err.message.contains("agy-lazy trust --workspace"),
+                "case={label} msg={}",
+                err.message
+            );
+        }
     }
 }

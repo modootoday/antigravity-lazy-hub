@@ -1,5 +1,5 @@
 use agy_lazy_contracts::{
-    CatalogItem, CatalogItemKind, ErrorCode, PinTier, TelemetryEvent, TelemetrySinkPort,
+    CatalogItem, CatalogItemKind, PinTier, TelemetryEvent, TelemetrySinkPort,
 };
 use agy_lazy_telemetry::{
     compute_break_even_turn, estimate_json_tokens, estimate_text_tokens, JsonlTelemetrySink,
@@ -281,10 +281,31 @@ fn jsonl_sink_creates_parent_dirs_appends_loads_and_rejects_corrupt_lines() {
 
     assert!(log_path.exists());
     let loaded = sink.load_events().unwrap();
-    assert_eq!(loaded, vec![e1, e2, e3]);
+    assert_eq!(loaded, vec![e1.clone(), e2, e3]);
 
-    // Corrupt line returns canonical SchemaInvalid error.
-    fs::write(&log_path, "{not valid json}\n").unwrap();
-    let err = sink.load_events().unwrap_err();
-    assert_eq!(err.code, ErrorCode::SchemaInvalid);
+    // Corrupt lines are skipped leniently without bricking load_events().
+    let corrupt_payload = format!(
+        "{{not valid json}}\n{}\n",
+        serde_json::to_string(&e1).unwrap()
+    );
+    fs::write(&log_path, corrupt_payload).unwrap();
+    let (lenient, skipped) = sink.load_events_lenient().unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(lenient, vec![e1.clone()]);
+    assert_eq!(sink.load_events().unwrap(), vec![e1]);
+}
+
+#[test]
+fn audit_skill_index_tokens_matches_contracts_conservative_estimator() {
+    use agy_lazy_contracts::estimate_tokens_conservative;
+    use agy_lazy_telemetry::PromptAuditCalculator;
+
+    let name = "deploy";
+    let path_hint = "workspace/.agents/skills/deploy/SKILL.md";
+    let desc = "Deploy application safely";
+    let line = format!("- {name} ({path_hint}): {desc}");
+    assert_eq!(
+        PromptAuditCalculator::estimate_skill_index_tokens(name, path_hint, desc),
+        estimate_tokens_conservative(&line).max(1)
+    );
 }

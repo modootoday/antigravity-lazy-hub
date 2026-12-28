@@ -1207,7 +1207,19 @@ fn pure_korean_domain_queries_hit_expected_skills_rank_1() {
             "skill:firebase:firebase-app-hosting-basics",
         ),
         (
+            "파이어베이스배포",
+            "skill:firebase:firebase-app-hosting-basics",
+        ),
+        (
+            "파이어베이스배포에서",
+            "skill:firebase:firebase-app-hosting-basics",
+        ),
+        (
             "안드로이드 앱 빌드 프리뷰",
+            "skill:android-cli-plugin:compose-preview",
+        ),
+        (
+            "안드로이드프리뷰",
             "skill:android-cli-plugin:compose-preview",
         ),
         (
@@ -1230,4 +1242,201 @@ fn pure_korean_domain_queries_hit_expected_skills_rank_1() {
             out.items.iter().map(|i| &i.id).collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn per_term_trigram_rescue_fires_when_other_query_terms_hit_bm25() {
+    let mut reg = CatalogRegistry::new();
+    reg.upsert(make_tool(
+        "mcp:firebase:deploy",
+        "firebase",
+        "deploy",
+        "workspace",
+        "Deploy Firebase services.",
+        &["firebase", "deploy"],
+    ));
+    reg.upsert(make_tool(
+        "mcp:firebase:auth",
+        "firebase",
+        "auth",
+        "workspace",
+        "Manage Firebase auth.",
+        &["firebase", "auth"],
+    ));
+
+    // "firebase" hits BM25F on both docs; "deplyo" is unmatched and must rescue "deploy" via trigram.
+    let out = reg.search(&LazyFindInput {
+        query: "firebase deplyo".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 5,
+        cursor: None,
+        include_schema: false,
+    });
+    assert_eq!(out.items.len(), 2);
+    assert_eq!(out.items[0].id, "mcp:firebase:deploy");
+    assert!(out.items[0].score > out.items[1].score);
+}
+
+#[test]
+fn indexes_schema_defs_definitions_and_bounded_enums() {
+    let mut reg = CatalogRegistry::new();
+    let mut many_enums: Vec<serde_json::Value> = (0..35)
+        .map(|i| serde_json::Value::String(format!("opt{i}")))
+        .collect();
+    many_enums[0] = serde_json::Value::String("firstenumchoice".to_string());
+    many_enums[31] = serde_json::Value::String("thirtysecondchoice".to_string());
+    many_enums[34] = serde_json::Value::String("overflowenummarker".to_string());
+
+    reg.upsert(CatalogItem::from_mcp_tool(
+        McpToolDescriptor {
+            id: "mcp:cloud:configure".to_string(),
+            server_name: "cloud".to_string(),
+            name: "configure".to_string(),
+            source: "workspace".to_string(),
+            summary: "Configure cloud service.".to_string(),
+            description: "Configure cloud service.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "$defs": {
+                    "RolloutStrategy": {
+                        "type": "object",
+                        "properties": {
+                            "canaryPercent": { "type": "integer", "description": "Traffic split ratio." }
+                        }
+                    }
+                },
+                "definitions": {
+                    "LegacyRegion": {
+                        "type": "string",
+                        "enum": ["seoul_kr", "tokyo_jp"]
+                    }
+                },
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": many_enums
+                    }
+                }
+            }),
+            tags: vec![],
+            estimated_tokens: 150,
+            ttl_ms: None,
+            cache_scope: None,
+        },
+        PinTier::Lazy,
+    ));
+
+    for hit_query in ["canary", "seoul", "firstenumchoice", "thirtysecondchoice"] {
+        let out = reg.search(&LazyFindInput {
+            query: hit_query.to_string(),
+            kind: LazyFindKind::All,
+            source: None,
+            limit: 5,
+            cursor: None,
+            include_schema: false,
+        });
+        assert_eq!(out.total, 1, "expected hit for '{hit_query}'");
+    }
+
+    // Enum entries past the 32-entry cap per node are not indexed.
+    let capped = reg.search(&LazyFindInput {
+        query: "overflowenummarker".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 5,
+        cursor: None,
+        include_schema: false,
+    });
+    assert_eq!(capped.total, 0);
+}
+
+#[test]
+fn bounded_usage_boost_breaks_ties_for_hot_tools_without_overriding_rank_deltas() {
+    use agy_lazy_contracts::RetrievalConfig;
+
+    let mut reg = CatalogRegistry::with_retrieval_config(RetrievalConfig {
+        enable_semantic_rrf: false,
+        ..RetrievalConfig::default()
+    });
+
+    let mut cold = make_tool(
+        "mcp:a:cold",
+        "srv",
+        "widget_helper",
+        "workspace",
+        "Render widget helper.",
+        &["widget"],
+    );
+    cold.search_hits = 0;
+
+    let mut hot = make_tool(
+        "mcp:z:hot",
+        "srv",
+        "widget_helper",
+        "workspace",
+        "Render widget helper.",
+        &["widget"],
+    );
+    hot.search_hits = 10_000; // would tie lexicographically behind mcp:a:cold without usage boost
+
+    reg.upsert(cold);
+    reg.upsert(hot);
+
+    let out = reg.search(&LazyFindInput {
+        query: "widget".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 5,
+        cursor: None,
+        include_schema: false,
+    });
+    assert_eq!(out.items.len(), 2);
+    assert_eq!(out.items[0].id, "mcp:z:hot");
+    assert_eq!(out.items[1].id, "mcp:a:cold");
+    // Boost is strictly capped at 0.0001 (below rrf_k=60 rank-1 vs rank-2 delta ~0.00026).
+    assert!(out.items[0].score - out.items[1].score <= 0.0001 + 1e-12);
+    assert!(out.items[0].score > out.items[1].score);
+
+    // A hot tool (`search_hits = 1000`) at BM25F rank 2 must not overtake a cold rank-1 BM25F hit.
+    let mut reg2 = CatalogRegistry::with_retrieval_config(RetrievalConfig {
+        enable_semantic_rrf: false,
+        ..RetrievalConfig::default()
+    });
+
+    let mut rank1_cold = make_tool(
+        "mcp:srv:primary_panel",
+        "srv",
+        "primary_widget_panel",
+        "workspace",
+        "Manage widget panels cleanly.",
+        &["widget", "panel"],
+    );
+    rank1_cold.search_hits = 0;
+
+    let mut rank2_hot = make_tool(
+        "mcp:srv:secondary_panel",
+        "srv",
+        "secondary_panel",
+        "workspace",
+        "Uses widget helper.",
+        &[],
+    );
+    rank2_hot.search_hits = 1_000;
+
+    reg2.upsert(rank1_cold);
+    reg2.upsert(rank2_hot);
+
+    let ranked = reg2.search(&LazyFindInput {
+        query: "widget".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 5,
+        cursor: None,
+        include_schema: false,
+    });
+    assert_eq!(ranked.items.len(), 2);
+    assert_eq!(ranked.items[0].id, "mcp:srv:primary_panel");
+    assert_eq!(ranked.items[1].id, "mcp:srv:secondary_panel");
+    assert!(ranked.items[0].score > ranked.items[1].score);
 }

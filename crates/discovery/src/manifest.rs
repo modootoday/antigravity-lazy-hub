@@ -334,7 +334,10 @@ pub fn parse_mcp_config_detailed(
                         "mcp_config.json server '{name}' {field} must start with http:// or https://"
                     )));
                 }
-                let headers = parse_string_map(spec.get("headers"), name, "headers")?;
+                let headers = parse_string_map(spec.get("headers"), name, "headers")?
+                    .into_iter()
+                    .map(|(k, v)| (k, expand_plugin_root(&v, plugin_root)))
+                    .collect();
                 let remote_https_no_auth = is_remote_https_without_static_auth(&url, &headers);
                 let oauth_managed = server_url_present
                     || has_oauth_obj

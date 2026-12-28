@@ -469,7 +469,19 @@ impl OAuthBroker {
         validate_safe_server_name(server_name)?;
         let lock = self.refresh_lock_for(server_name).await;
         let _guard = lock.lock().await;
-        self.refresh_token_locked(server_name).await
+        self.refresh_token_locked(server_name, false).await
+    }
+
+    /// Forces a refresh of the stored token for `server_name` regardless of `expires_at`
+    /// skew checks (used for reactive retry after HTTP `401 Unauthorized`).
+    pub async fn force_refresh_token(
+        &self,
+        server_name: &str,
+    ) -> Result<StoredToken, AgyLazyError> {
+        validate_safe_server_name(server_name)?;
+        let lock = self.refresh_lock_for(server_name).await;
+        let _guard = lock.lock().await;
+        self.refresh_token_locked(server_name, true).await
     }
 
     /// Returns a valid bearer access token for `server_name`, proactively refreshing
@@ -501,7 +513,7 @@ impl OAuthBroker {
             }
             return Ok(Some(latest.access_token));
         }
-        let refreshed = self.refresh_token_locked(server_name).await?;
+        let refreshed = self.refresh_token_locked(server_name, false).await?;
         Ok(Some(refreshed.access_token))
     }
 
@@ -902,7 +914,11 @@ impl OAuthBroker {
         }
     }
 
-    async fn refresh_token_locked(&self, server_name: &str) -> Result<StoredToken, AgyLazyError> {
+    async fn refresh_token_locked(
+        &self,
+        server_name: &str,
+        force: bool,
+    ) -> Result<StoredToken, AgyLazyError> {
         let _file_lock = self.acquire_refresh_lock(server_name).await?;
 
         let current = self.load_token(server_name)?.ok_or_else(|| {
@@ -911,7 +927,7 @@ impl OAuthBroker {
                 format!("no OAuth token stored for server '{server_name}'"),
             )
         })?;
-        if !current.is_expiring_within(self.config.refresh_skew_sec) {
+        if !force && !current.is_expiring_within(self.config.refresh_skew_sec) {
             return Ok(current);
         }
 

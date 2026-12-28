@@ -9,16 +9,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// Renders a reversible `trigger: model_decision` rule markdown projection while preserving
 /// the full rule body verbatim. Idempotent when the file already declares `model_decision`.
 pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &str) -> Vec<u8> {
-    let raw = String::from_utf8_lossy(original_bytes);
-    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_ref());
+    let Ok(raw) = std::str::from_utf8(original_bytes) else {
+        return original_bytes.to_vec();
+    };
+    let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if without_bom.trim().is_empty() {
         return original_bytes.to_vec();
     }
     let use_crlf = without_bom.contains("\r\n");
     let nl = if use_crlf { "\r\n" } else { "\n" };
     let normalized = without_bom.replace("\r\n", "\n");
+    let mut trimmed_leading = normalized.as_str();
+    while let Some((first, rest)) = trimmed_leading.split_once('\n') {
+        if first.trim().is_empty() {
+            trimmed_leading = rest;
+        } else {
+            break;
+        }
+    }
 
-    if let Some(after_open) = normalized.strip_prefix("---\n") {
+    if let Some(after_open) = trimmed_leading.strip_prefix("---\n") {
         let mut lines: Vec<&str> = Vec::new();
         let mut found_end = false;
         let mut rest_offset = 0usize;

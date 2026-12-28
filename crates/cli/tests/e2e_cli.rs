@@ -605,6 +605,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
+log_path = ".agy-lazy/telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -1044,7 +1045,7 @@ fn test_mcp_stdio_roundtrip_and_lazy_spawn(fixture: &Fixture) {
 fn test_five_turn_token_benchmark(fixture: &Fixture) {
     let output = fixture
         .base_cmd()
-        .args(["report", "--turns", "5"])
+        .args(["report", "--scope", "workspace", "--turns", "5"])
         .output()
         .expect("run report");
     assert!(
@@ -1310,6 +1311,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
+log_path = ".agy-lazy/telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -1714,6 +1716,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
+log_path = ".agy-lazy/telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -2093,6 +2096,7 @@ protected_servers = ["pinned-keep-srv"]
 
 [telemetry]
 enabled = true
+log_path = ".agy-lazy/telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
