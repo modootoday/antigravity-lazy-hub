@@ -1550,6 +1550,7 @@ test(
 
 test("detachChildStdout pauses stdout before removing listener so chunks arriving during async detach/reattach are not dropped", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-pause-"));
+  const keepAlive = setInterval(() => {}, 1000);
   try {
     const tmpHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
     await fsp.writeFile(tmpHmrPath, "export async function runHmrSession() {}\n");
@@ -1594,7 +1595,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
         this.emit("exit", 0, null);
       },
     });
-    fakeChild.stdin.on("end", () => {
+    fakeChild.stdin.on("finish", () => {
       fakeChild.exitCode = 0;
       fakeChild.emit("exit", 0, null);
     });
@@ -1630,13 +1631,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
     );
     bumpMtime(tmpHmrPath, 3);
 
-    const keepAlive = setInterval(() => {}, 1000);
-    let reloadResult;
-    try {
-      reloadResult = await session1Promise;
-    } finally {
-      clearInterval(keepAlive);
-    }
+    const reloadResult = await session1Promise;
     assert.equal(reloadResult.action, "reload_hmr");
 
     const pauseIdx = events.indexOf("pause");
@@ -1684,6 +1679,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
     endBus2();
     assert.deepEqual(await session2Promise, { action: "exit", code: 0 });
   } finally {
+    clearInterval(keepAlive);
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
