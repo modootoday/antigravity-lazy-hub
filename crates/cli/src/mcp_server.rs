@@ -491,39 +491,97 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
 }
 
 fn decode_file_uri_to_dir(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let path_part = raw.strip_prefix("localhost").unwrap_or(raw);
-    let mut bytes = Vec::with_capacity(path_part.len());
-    let raw_bytes = path_part.as_bytes();
+    let rest = uri.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let authority = &rest[..slash];
+    let encoded_path = &rest[slash..];
+
+    // Reject non-local authorities (e.g. `file://evil-host/rel`, `file://attacker/share`).
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if encoded_path.contains(['?', '#']) {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(encoded_path.len());
+    let raw_bytes = encoded_path.as_bytes();
     let mut i = 0;
     while i < raw_bytes.len() {
-        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&raw_bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    bytes.push(val);
-                    i += 3;
-                    continue;
-                }
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len() {
+                return None;
             }
+            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            if val < 0x20 || val == 0x7f {
+                return None;
+            }
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        if raw_bytes[i] < 0x20 || raw_bytes[i] == 0x7f {
+            return None;
         }
         bytes.push(raw_bytes[i]);
         i += 1;
     }
     let decoded = String::from_utf8(bytes).ok()?;
+
+    // Reject UNC / network-share / double-slash prefixes BEFORE touching the filesystem
+    // so crafted URIs can never trigger outbound SMB/NTLM probes on Windows.
+    if decoded.starts_with("//")
+        || decoded.starts_with("/\\")
+        || decoded.starts_with("\\\\")
+        || decoded.starts_with("\\/")
+    {
+        return None;
+    }
+
     #[cfg(windows)]
-    let normalized = {
-        let stripped = decoded
-            .strip_prefix('/')
-            .filter(|rest| {
-                let b = rest.as_bytes();
-                b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-            })
-            .unwrap_or(&decoded);
-        stripped.replace('/', "\\")
+    let candidate = {
+        let b = decoded.as_bytes();
+        if b.len() < 3
+            || b[0] != b'/'
+            || !b[1].is_ascii_alphabetic()
+            || b[2] != b':'
+            || (b.len() > 3 && b[3] != b'/')
+        {
+            return None;
+        }
+        let path_str = decoded[1..].replace('/', "\\");
+        let pb = PathBuf::from(path_str);
+        if !pb.is_absolute() {
+            return None;
+        }
+        let mut comps = pb.components();
+        match comps.next() {
+            Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_)) => {}
+            _ => return None,
+        }
+        if comps.any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return None;
+        }
+        pb
     };
     #[cfg(not(windows))]
-    let normalized = decoded;
-    let candidate = PathBuf::from(normalized);
+    let candidate = {
+        if !decoded.starts_with('/') || decoded.contains('\\') {
+            return None;
+        }
+        let pb = PathBuf::from(&decoded);
+        if !pb.is_absolute()
+            || pb
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        pb
+    };
+
     candidate.is_dir().then_some(candidate)
 }
 
@@ -869,5 +927,48 @@ mod tests {
 
         mock_http.await.unwrap();
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn decode_file_uri_rejects_unc_foreign_authority_traversal_and_control_chars() {
+        for bad in [
+            "file:////attacker.example/share",
+            "file://localhost//attacker.example/share",
+            "file://%2F%2Fattacker.example/share",
+            "file:///%2Fattacker.example/share",
+            "file://localhost/%2Fattacker.example/share",
+            "file://evil-host/rel",
+            "file://attacker.example/share",
+            "file:///C:/Windows/../Users",
+            "file:///C:/Users/test%00",
+            "file:///C:/Users/test\n",
+            "file:///C:/Users?foo=bar",
+            "file:///C:/Users#frag",
+            "https://example.com/dir",
+            "file:///relative",
+        ] {
+            assert!(
+                decode_file_uri_to_dir(bad).is_none(),
+                "expected malicious/invalid URI to be rejected: {bad}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spaced = tmp.path().join("my workspace");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let norm = spaced
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let uri = if norm.starts_with('/') {
+            format!("file://{norm}")
+        } else {
+            format!("file:///{norm}")
+        };
+        let got = decode_file_uri_to_dir(&uri).expect("valid local dir URI must decode");
+        assert_eq!(
+            std::fs::canonicalize(got).unwrap(),
+            std::fs::canonicalize(&spaced).unwrap()
+        );
     }
 }

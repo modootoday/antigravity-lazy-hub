@@ -2,7 +2,7 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Version: `v0.1.1`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, 3-layer HMR MCP launcher, symmetric `agy-lazy plugin` CLI, read-only `SessionStart` drift hook, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+> **Current Version: `v0.1.2`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, 3-layer HMR MCP launcher, symmetric `agy-lazy plugin` CLI, read-only `SessionStart` drift hook, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
 
 ## Install Directly in Google Antigravity (`agy`)
 
@@ -29,7 +29,7 @@ agy-lazy plugin status --scope global # zero-mutation drift check (zero-spawn by
 
 A read-only `SessionStart` hook (`hooks.json` → `scripts/agy-lazy-session-hook.mjs`) runs `agy-lazy plugin status --scope global` once per new session and emits a single inline notice **only** when unabsorbed external plugins/skills/MCP servers are detected (fail-open `{}` otherwise). Nothing is modified automatically until the user asks to absorb/sync.
 
-## Architecture & Highlights (`v0.1.1`)
+## Architecture & Highlights (`v0.1.2`)
 
 Per [[sot:agy-lazy/agy-adapter-contract]], [[adr:agy-lazy/20261227062117]], [[adr:agy-lazy/20261227074000]], and [[plan:agy-lazy/20261227015812]]:
 

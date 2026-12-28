@@ -423,16 +423,7 @@ impl AppRuntime {
         };
 
         let mut transport_inner = LazyMcpTransport::new(config.mcp_proxy.clone())?;
-        let is_home_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .is_some_and(|home| home == workspace);
-        let is_self_plugin = workspace
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase()
-            .contains("/plugins/agy-lazy");
-        if workspace.is_dir() && !is_home_dir && !is_self_plugin {
+        if is_usable_default_workspace(&workspace) {
             transport_inner = transport_inner.with_default_cwd(Some(workspace.clone()));
         }
         if let Some(ref broker) = oauth_broker {
@@ -501,7 +492,7 @@ impl AppRuntime {
     }
 
     pub fn set_client_workspace_cwd(&self, path: PathBuf) {
-        if path.is_dir() {
+        if is_usable_default_workspace(&path) {
             self.transport.set_default_cwd(Some(path));
         }
     }
@@ -728,6 +719,66 @@ fn resolve_telemetry_path(workspace: &Path, configured: &Option<String>) -> Path
         }
         None => workspace.join(DEFAULT_TELEMETRY_REL),
     }
+}
+
+fn normalize_for_boundary_check(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    resolved
+}
+
+fn path_component_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let sa = a.to_string_lossy().replace('\\', "/");
+    let sb = b.to_string_lossy().replace('\\', "/");
+    let ta = sa.trim_end_matches('/');
+    let tb = sb.trim_end_matches('/');
+    path_component_eq(ta, tb)
+}
+
+fn is_self_plugin_path(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| path_component_eq(&w[0], "plugins") && path_component_eq(&w[1], "agy-lazy"))
+}
+
+pub(crate) fn is_usable_default_workspace(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let norm = normalize_for_boundary_check(path);
+    if is_self_plugin_path(&norm) {
+        return false;
+    }
+    let is_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|h| normalize_for_boundary_check(&h))
+        .is_some_and(|h| paths_equal_platform(&norm, &h));
+    !is_home
 }
 
 pub fn default_global_config_dir() -> Option<PathBuf> {
@@ -1695,5 +1746,29 @@ mod tests {
             .catalog_items
             .iter()
             .any(|item| item.id == "mcp:override-srv:ping"));
+    }
+
+    #[test]
+    fn usable_default_workspace_excludes_home_and_exact_self_plugin_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let self_plug = tmp.path().join("plugins").join("agy-lazy");
+        let self_nested = self_plug.join("scripts");
+        let sibling_fork = tmp.path().join("plugins").join("agy-lazy-fork");
+        let normal_repo = tmp.path().join("repo");
+        for d in [&self_plug, &self_nested, &sibling_fork, &normal_repo] {
+            fs::create_dir_all(d).unwrap();
+        }
+        assert!(!is_usable_default_workspace(&self_plug));
+        assert!(!is_usable_default_workspace(&self_nested));
+        assert!(is_usable_default_workspace(&sibling_fork));
+        assert!(is_usable_default_workspace(&normal_repo));
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        {
+            if home.is_dir() {
+                assert!(!is_usable_default_workspace(&home));
+            }
+        }
     }
 }
