@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+Wave 3 release adding self-upgrade UX, plugin-vs-binary version-skew diagnostics, unified OS home precedence, ARM64/offline/proxy installer parity, and supply-chain hardening (SHA-pinned Actions, SPDX 2.3 SBOM, SLSA provenance).
+
+### Added
+- **Self-Upgrade & Version-Skew Diagnostics (`crates/cli/src/upgrade.rs`, `crates/cli/src/commands.rs`, `scripts/agy-lazy-session-hook.mjs`):** Added `agy-lazy upgrade [--version <X.Y.Z>] [--check] [--no-plugin-update] [--base-url <https-url>] [--install-dir] [--plugin-dir]` with HTTPS-only redirect verification, `SHA256SUMS` constant-time checks, archive entry & tar type validation (`--no-same-owner --no-same-permissions`), PowerShell 5.1 fallback, ancestor symlink guards, CSPRNG temp staging, atomic binary swap, and in-place 8-file plugin update (`plugin.json` last). Added `plugin_version_skew` check to `agy-lazy doctor`. Updated `SessionStart` hook to prioritize trusted `v<pluginVersion>` cached binaries and emit a sanitized skew note on mismatch.
+- **8-Target Cross-Platform Installers & Loaders (`wrappers/shell/{install.ps1,install.sh}`, `scripts/agy-lazy-mcp.mjs`, `wrappers/node/`):** Expanded release targets to 8 (`aarch64-pc-windows-msvc` and `aarch64-unknown-linux-musl` added). Added `-AddToPath`, `-BaseUrl` (strict `https://` + manual HTTPS-only redirects), `-ArchivePath` + `-Sha256SumsPath` offline install, and `-Proxy` / env proxy fallback to `install.ps1`; added `AGY_LAZY_BASE_URL`, `AGY_LAZY_ARCHIVE_PATH` + `AGY_LAZY_SHA256SUMS_PATH`, and tar type/path preflight to `install.sh`; honored `AGY_LAZY_BASE_URL` and added 2-retry exponential backoff on transient `5xx`/network errors in Node loaders.
+- **Supply-Chain Hardening (`.github/workflows/{ci,release}.yml`):** Pinned all 10 GitHub Actions `uses:` entries to full 40-hex commit SHAs; added Node bootstrap/wrapper test suite to CI; expanded `release.yml` to 8 targets; generated SPDX 2.3 `SBOM.spdx.json` (covered by `SHA256SUMS`); and attested release artifacts via `actions/attest-build-provenance`.
+
+### Fixed & Refactored
+- **Unified OS Home Precedence & `is_self_server` Dedup (`crates/discovery/src/scanner.rs`, `crates/cli/`):** Consolidated all `HOME`/`USERPROFILE` lookups into `agy_lazy_discovery::resolve_home_dir()` (`USERPROFILE` first on Windows, `HOME` first on Unix) and deduplicated `is_self_server` (also matching `agy-lazy.mjs`).
+- **Canon Alignment (`.spec/`):** Updated `[[sot:agy-lazy/versioning-and-release]]`, `[[sot:agy-lazy/agy-adapter-contract]]`, and `[[adr:agy-lazy/20261226190928]]` to reflect the root plugin bundle, 8 targets, SBOM/SLSA provenance, and `agy-lazy upgrade`.
+
 ## [0.3.0] - 2026-12-28
 
 Wave 2 architectural release closing the telemetry-to-pinning loop, adding in-process live reload and storage GC, upgrading MCP 2025/2026 protocol & transport reliability, and strengthening search, pinning, and Lua pipelines.

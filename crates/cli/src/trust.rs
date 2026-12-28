@@ -94,12 +94,9 @@ pub fn canonical_trust_key(path: &Path) -> String {
 pub fn is_workspace_trusted(workspace: &Path, trust_file: &Path) -> bool {
     let key = canonical_trust_key(workspace);
 
-    for env_key in ["HOME", "USERPROFILE"] {
-        if let Some(home) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let home_path = PathBuf::from(home);
-            if canonical_trust_key(&home_path) == key {
-                return true;
-            }
+    if let Some(home_path) = agy_lazy_discovery::resolve_home_dir() {
+        if canonical_trust_key(&home_path) == key {
+            return true;
         }
     }
 
