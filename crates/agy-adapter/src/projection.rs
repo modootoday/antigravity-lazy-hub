@@ -654,3 +654,113 @@ fn merge_global_config(
 
     Ok(Value::Object(root_obj))
 }
+
+const CATALOG_INDEX_MAX_CHARS: usize = 2200;
+
+/// Renders a compact, deterministic `always_on` catalog hint rule (`<= 2,200 chars`)
+/// so the LLM knows which lazy-loaded plugin domains and proxied MCP servers are
+/// available behind `lazy_find` without restoring full static prompt bloat.
+pub(crate) fn render_catalog_index_markdown(
+    plan: &ProjectionPlan,
+    effective_keep_servers: &BTreeSet<String>,
+) -> Vec<u8> {
+    let mut skills_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in &plan.inventory.skills {
+        if item.name.trim().is_empty() {
+            continue;
+        }
+        let owner = extract_source_plugin(&item.source)
+            .unwrap_or("direct")
+            .to_string();
+        skills_by_owner
+            .entry(owner)
+            .or_default()
+            .insert(item.name.clone());
+    }
+    for vaulted in &plan.inventory.vaulted_skills {
+        let norm = vaulted.source_rel_path.replace('\\', "/");
+        let owner = norm
+            .strip_prefix("plugins/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("direct")
+            .to_string();
+        if !vaulted.name.trim().is_empty() {
+            skills_by_owner
+                .entry(owner)
+                .or_default()
+                .insert(vaulted.name.clone());
+        }
+    }
+    for link in &plan.inventory.vaulted_links {
+        let leaf = link
+            .relative_path
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !leaf.is_empty() {
+            skills_by_owner
+                .entry("direct".to_string())
+                .or_default()
+                .insert(leaf);
+        }
+    }
+
+    let mut proxied_servers: BTreeSet<String> = BTreeSet::new();
+    for srv in &plan.inventory.servers {
+        let name = srv.name.trim();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("agy-lazy")
+            || name.eq_ignore_ascii_case("agy-lazy_hub")
+            || effective_keep_servers.contains(name)
+        {
+            continue;
+        }
+        proxied_servers.insert(name.to_string());
+    }
+
+    let mut out = String::from(
+        "---\ntrigger: always_on\ndescription: Auto-generated compact map of lazy-loaded skills and proxied MCP servers managed by agy-lazy.\n---\n\n# `agy-lazy` Available Lazy Catalog\n\nCall `lazy_find` (with concise English keywords) before handling any matching domain below:\n",
+    );
+
+    if !proxied_servers.is_empty() {
+        let list: Vec<&str> = proxied_servers.iter().map(String::as_str).collect();
+        out.push_str(&format!("- **Proxied MCPs:** {}\n", list.join(", ")));
+    }
+
+    if !skills_by_owner.is_empty() {
+        out.push_str("- **Skills by source:**\n");
+        let owners: Vec<(String, BTreeSet<String>)> = skills_by_owner.into_iter().collect();
+        let total_owners = owners.len();
+        for (idx, (owner, names)) in owners.into_iter().enumerate() {
+            let names_vec: Vec<&str> = names.iter().map(String::as_str).collect();
+            let preview_limit = 6usize;
+            let line = if names_vec.len() > preview_limit {
+                format!(
+                    "  - `{owner}`: {}, +{} more\n",
+                    names_vec[..preview_limit].join(", "),
+                    names_vec.len() - preview_limit
+                )
+            } else {
+                format!("  - `{owner}`: {}\n", names_vec.join(", "))
+            };
+            let reserve = 48usize;
+            if out.chars().count() + line.chars().count() + reserve > CATALOG_INDEX_MAX_CHARS {
+                let remaining = total_owners - idx;
+                out.push_str(&format!("  - ... (+{remaining} more sources)\n"));
+                break;
+            }
+            out.push_str(&line);
+        }
+    }
+
+    if out.chars().count() > CATALOG_INDEX_MAX_CHARS {
+        let mut clipped: String = out.chars().take(CATALOG_INDEX_MAX_CHARS - 1).collect();
+        clipped.push('\n');
+        out = clipped;
+    }
+    out.into_bytes()
+}

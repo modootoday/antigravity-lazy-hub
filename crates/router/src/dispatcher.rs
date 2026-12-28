@@ -27,7 +27,12 @@ tokio::task_local! {
 /// scripts, keeping `agy-lazy-router` free of any `agy-lazy-policy-lua` dependency.
 #[async_trait]
 pub trait PipelineRunner: Send + Sync {
-    async fn run_pipeline(&self, script: &str, timeout_ms: u64) -> Result<Value, AgyLazyError>;
+    async fn run_pipeline(
+        &self,
+        script: &str,
+        timeout_ms: u64,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Value, AgyLazyError>;
 }
 
 /// Orchestrates the 3 unified meta-tools (`lazy_find`, `lazy_inspect`, `lazy_call`)
@@ -342,6 +347,26 @@ impl MetaToolRouter {
             );
         }
 
+        let validated_cwd = match input.cwd.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return LazyCallOutput::failure(
+                        input.id.unwrap_or_default(),
+                        CatalogItemKind::McpTool,
+                        ErrorEnvelope::new(
+                            ErrorCode::SchemaInvalid,
+                            "cwd must be a non-empty path without control characters",
+                        ),
+                        elapsed_ms(start),
+                        Some(false),
+                    );
+                }
+                Some(std::path::PathBuf::from(trimmed))
+            }
+            None => None,
+        };
+
         let (call_id, call_arguments) = match (input.id, input.arguments, input.pipeline) {
             (Some(id), Some(arguments), None) => (id, arguments),
             (None, None, Some(script)) => {
@@ -389,7 +414,10 @@ impl MetaToolRouter {
                     );
                 };
                 match IN_PIPELINE_EXECUTION
-                    .scope(true, runner.run_pipeline(&script, timeout_ms))
+                    .scope(
+                        true,
+                        runner.run_pipeline(&script, timeout_ms, validated_cwd.as_deref()),
+                    )
                     .await
                 {
                     Ok(value) => match self.output_guard.apply(
@@ -551,6 +579,7 @@ impl MetaToolRouter {
                         &item.name,
                         Value::Object(call_arguments),
                         timeout_ms,
+                        validated_cwd.as_deref(),
                     )
                     .await
                 {
@@ -906,6 +935,7 @@ mod tests {
             tool_name: &str,
             arguments: Value,
             timeout_ms: u64,
+            _cwd: Option<&std::path::Path>,
         ) -> Result<McpCallOutcome, AgyLazyError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_timeout {
@@ -1115,6 +1145,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("skill:demo/deploy".to_string()),
                 arguments: Some(skill_args),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: None,
@@ -1134,6 +1165,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/echo".to_string()),
                 arguments: Some(Map::new()),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: None,
@@ -1147,6 +1179,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/echo".to_string()),
                 arguments: Some(Map::new()),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: None,
@@ -1174,6 +1207,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/danger".to_string()),
                 arguments: Some(Map::new()),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: None,
@@ -1191,6 +1225,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/echo".to_string()),
                 arguments: Some(Map::new()),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: None,
@@ -1293,6 +1328,7 @@ mod tests {
             &self,
             script: &str,
             _timeout_ms: u64,
+            _cwd: Option<&std::path::Path>,
         ) -> Result<Value, AgyLazyError> {
             if script == "recurse" {
                 let maybe_router = self.nested_router.lock().unwrap().clone();
@@ -1301,6 +1337,7 @@ mod tests {
                         .call(LazyCallInput {
                             id: None,
                             arguments: None,
+                            cwd: None,
                             pipeline: Some("return 1".to_string()),
                             select: None,
                             max_result_chars: None,
@@ -1342,6 +1379,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/echo".to_string()),
                 arguments: Some(Map::new()),
+                cwd: None,
                 pipeline: Some("return 1".to_string()),
                 select: None,
                 max_result_chars: None,
@@ -1356,6 +1394,7 @@ mod tests {
             .call(LazyCallInput {
                 id: None,
                 arguments: None,
+                cwd: None,
                 pipeline: Some("return call('x')".to_string()),
                 select: Some(vec!["items[].id".to_string()]),
                 max_result_chars: None,
@@ -1374,6 +1413,7 @@ mod tests {
             .call(LazyCallInput {
                 id: None,
                 arguments: None,
+                cwd: None,
                 pipeline: Some("recurse".to_string()),
                 select: None,
                 max_result_chars: None,
@@ -1402,6 +1442,7 @@ mod tests {
             .call(LazyCallInput {
                 id: Some("mcp:demo-mcp/echo".to_string()),
                 arguments: Some(args),
+                cwd: None,
                 pipeline: None,
                 select: None,
                 max_result_chars: Some(300),

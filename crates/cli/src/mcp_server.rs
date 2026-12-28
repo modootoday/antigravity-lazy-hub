@@ -414,21 +414,26 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
-        "initialize" => Some(jsonrpc_ok(
-            req_id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {
-                        "listChanged": true
+        "initialize" => {
+            if let Some(dir) = extract_initialize_workspace_dir(&params) {
+                app.set_client_workspace_cwd(dir);
+            }
+            Some(jsonrpc_ok(
+                req_id,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": true
+                        }
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
                     }
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
-            }),
-        )),
+                }),
+            ))
+        }
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
         "tools/list" => {
             let tools = app.router.list_tools();
@@ -483,6 +488,61 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
             format!("method not found: {method}"),
         )),
     }
+}
+
+fn decode_file_uri_to_dir(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let path_part = raw.strip_prefix("localhost").unwrap_or(raw);
+    let mut bytes = Vec::with_capacity(path_part.len());
+    let raw_bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw_bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    let normalized = {
+        let stripped = decoded
+            .strip_prefix('/')
+            .filter(|rest| {
+                let b = rest.as_bytes();
+                b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            })
+            .unwrap_or(&decoded);
+        stripped.replace('/', "\\")
+    };
+    #[cfg(not(windows))]
+    let normalized = decoded;
+    let candidate = PathBuf::from(normalized);
+    candidate.is_dir().then_some(candidate)
+}
+
+fn extract_initialize_workspace_dir(params: &Value) -> Option<PathBuf> {
+    if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
+        if let Some(dir) = decode_file_uri_to_dir(root_uri) {
+            return Some(dir);
+        }
+    }
+    if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+        for folder in folders {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                if let Some(dir) = decode_file_uri_to_dir(uri) {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {

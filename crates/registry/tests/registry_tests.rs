@@ -492,7 +492,7 @@ fn synonym_clusters_are_disjoint_and_enable_kr_en_recall() {
     use agy_lazy_registry::synonyms;
     use std::collections::HashSet;
 
-    assert_eq!(synonyms::CLUSTERS.len(), 16);
+    assert_eq!(synonyms::CLUSTERS.len(), 34);
     let mut seen = HashSet::new();
     for cluster in synonyms::CLUSTERS {
         for &word in *cluster {
@@ -1148,6 +1148,81 @@ fn benchmark_250_item_synthetic_corpus_under_5ms() {
         assert!(
             elapsed.as_secs_f64() * 1000.0 < 5.0,
             "query '{q}' exceeded 5ms budget: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn pure_korean_domain_queries_hit_expected_skills_rank_1() {
+    let mut reg = CatalogRegistry::new();
+    for (id, name, source, summary, tags) in [
+        (
+            "skill:firebase:firebase-app-hosting-basics",
+            "firebase-app-hosting-basics",
+            "global:plugin:firebase",
+            "Deploys and manages full-stack web applications using Firebase App Hosting.",
+            vec!["firebase", "deploy", "hosting"],
+        ),
+        (
+            "skill:android-cli-plugin:compose-preview",
+            "compose-preview",
+            "global:plugin:android-cli-plugin",
+            "Renders Jetpack Compose @Preview functions for Android apps.",
+            vec!["android", "compose", "preview"],
+        ),
+        (
+            "skill:gemini-api:gemini-omni-flash-api",
+            "gemini-omni-flash-api",
+            "global:plugin:gemini-api",
+            "Generative video editing, image- and video-referenced media generation.",
+            vec!["video", "image", "media", "generate"],
+        ),
+    ] {
+        reg.upsert(CatalogItem {
+            id: id.to_string(),
+            kind: CatalogItemKind::Skill,
+            name: name.to_string(),
+            source: source.to_string(),
+            summary: summary.to_string(),
+            description: summary.to_string(),
+            tier: PinTier::Lazy,
+            estimated_tokens: 100,
+            input_schema: None,
+            skill_body: Some(summary.to_string()),
+            references: vec![],
+            server_name: None,
+            tags: tags.into_iter().map(String::from).collect(),
+            search_hits: 0,
+        });
+    }
+
+    for (query, expected_id) in [
+        (
+            "파이어베이스 배포 설정",
+            "skill:firebase:firebase-app-hosting-basics",
+        ),
+        (
+            "안드로이드 앱 빌드 프리뷰",
+            "skill:android-cli-plugin:compose-preview",
+        ),
+        (
+            "영상 이미지 생성 미디어",
+            "skill:gemini-api:gemini-omni-flash-api",
+        ),
+    ] {
+        let out = reg.search(&LazyFindInput {
+            query: query.to_string(),
+            kind: LazyFindKind::All,
+            source: None,
+            limit: 5,
+            cursor: None,
+            include_schema: false,
+        });
+        assert_eq!(
+            out.items.first().map(|i| i.id.as_str()),
+            Some(expected_id),
+            "query '{query}' returned {:?}",
+            out.items.iter().map(|i| &i.id).collect::<Vec<_>>()
         );
     }
 }

@@ -173,6 +173,11 @@
           "type": "object",
           "additionalProperties": true
         },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional working directory for workspace-scoped stdio MCP servers."
+        },
         "pipeline": {
           "type": "string",
           "minLength": 1,

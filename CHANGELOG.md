@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
+Patch release closing the three real-world natural-language recall and MCP execution gaps uncovered during live `v0.1.0` testing.
+
+### Added
+- **Expanded KR/EN Synonyms & Korean Josa Stripping (`crates/registry/src/synonyms.rs`):** Expanded from 16 to 34 strictly pairwise-disjoint domain clusters (`android`, `preview`, `firebase`, `cloudflare`, `video`, `image`, `audio`, `generate`, `media`, `react`, `performance`, `debug`, `security`, `cloud`, `ai`, `app`, `stack`, `stitch`) and added trailing Korean particle (josa) stripping so pure Korean requests (`"파이어베이스 배포 설정"`, `"안드로이드 앱 빌드 프리뷰"`, `"영상 이미지 생성 미디어"`) rank the right skills #1.
+- **Workspace `cwd` Support for Stdio MCP Servers (`crates/contracts/`, `schemas/meta-tools.schema.json`, `crates/router/`, `crates/cli/`):** Added optional `cwd` to `lazy_call` (`LazyCallInput`, `--cwd` CLI flag), `McpTransportPort::call_tool`, and `PipelineRunner::run_pipeline`; added `default_cwd` auto-detection from MCP `initialize` `rootUri`/`workspaceFolders[0].uri` (excluding bare home and `plugins/agy-lazy`); isolated stdio worker pools per normalized `cwd` so repo-scoped servers like `arks` execute reliably (`1,030` bytes / `295` conservative tokens, still `< 400`).
+- **Auto-Synced Compact Catalog Map & Recall Rule (`crates/agy-adapter/src/projection.rs`, `crates/agy-adapter/src/adapter.rs`, `rules/AGENTS.md`):** Generated `plugins/agy-lazy/rules/catalog-index.md` (`trigger: always_on`, hard-capped `<= 2,200 chars`) during global `sync` and removed cleanly by `restore`; strengthened `rules/AGENTS.md` to call `lazy_find` with English keywords before handling matching domains and pass workspace `cwd` for repo-scoped tools.
+
 ## [0.1.0] - 2026-12-28
 
 First stable pre-1.0 release (**immutable promotion of verified `v0.1.0-rc.16`**, zero functional code changes) per [[sot:agy-lazy/versioning-and-release]].

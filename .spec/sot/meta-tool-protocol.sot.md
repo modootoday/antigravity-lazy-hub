@@ -19,13 +19,13 @@ Governing decisions: [[adr:agy-lazy/20261226190930]], [[adr:agy-lazy/20261227015
 
 ### 1. Minimal Unified Surface (3 Tools)
 
-All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools serialized in byte-canonical ASCII key order (`description`, `inputSchema`, `name`) for Prompt Caching prefix stability. Combined definition overhead is `1,006` bytes (`288` conservative tokens at `ceil(bytes/3.5)`, `198` punct-split tokens), remaining strictly **`< 400 tokens`** (`[[adr:agy-lazy/20261227015809]]`):
+All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools serialized in byte-canonical ASCII key order (`description`, `inputSchema`, `name`) for Prompt Caching prefix stability. Combined definition overhead is `1,030` bytes (`295` conservative tokens at `ceil(bytes/3.5)`), remaining strictly **`< 400 tokens`** (`[[adr:agy-lazy/20261227015809]]`):
 
 | Tool | Purpose | Input Key Fields | Output Key Fields |
 | --- | --- | --- | --- |
 | `lazy_find` | Hybrid search (`BM25F` + TDWA 256-dim dense vectors + `RRF k=60`) across skills and MCP tools | `query`, `kind` (`all`/`skill`/`mcp_tool`), `source`, `limit` (default `5`, max `20`), `cursor`, `include_schema` (default `false`) | `items[]` (`id`, `kind`, `name`, `summary <= 200 chars`, `tier`, `score`, `estimated_tokens`, optional `input_schema`), `total`, `truncated`, `next_cursor` |
 | `lazy_inspect` | Load full `input_schema` (MCP) or `SKILL.md` body (skill) on demand | `id`, `include_examples` (default `false`), `max_chars` (default `8192`) | `id`, `kind`, `name`, `description`, `input_schema` or `skill_body`, `references[]`, `truncated`, `estimated_tokens` |
-| `lazy_call` | Execute a skill runbook lookup, forward an MCP tool call, or run a sandboxed Lua 5.4 pipeline | XOR (`id` + `arguments`) vs `pipeline`; optional `timeout_ms` (default `30000`), `max_result_chars` (`256..=65536`, default `16384`), `select` (`string[]`) | `ok`, `id`, `kind`, `content` or `error`, `latency_ms`, `spawned_cold`, optional `truncated`, `offloaded_path`, `original_chars` |
+| `lazy_call` | Execute a skill runbook lookup, forward an MCP tool call, or run a sandboxed Lua 5.4 pipeline | XOR (`id` + `arguments`) vs `pipeline`; optional `cwd` (`string`), `timeout_ms` (default `30000`), `max_result_chars` (`256..=65536`, default `16384`), `select` (`string[]`) | `ok`, `id`, `kind`, `content` or `error`, `latency_ms`, `spawned_cold`, optional `truncated`, `offloaded_path`, `original_chars` |
 
 ### 2. Deterministic Pagination & Truncation
 

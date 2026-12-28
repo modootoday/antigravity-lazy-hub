@@ -72,14 +72,16 @@ struct RouterPipelineRunner {
 }
 
 impl PipelineRunner for RouterPipelineRunner {
-    fn run_pipeline<'life0, 'life1, 'async_trait>(
+    fn run_pipeline<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         script: &'life1 str,
         timeout_ms: u64,
+        cwd: Option<&'life2 std::path::Path>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, AgyLazyError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
+        'life2: 'async_trait,
         Self: 'async_trait,
     {
         let handle = tokio::runtime::Handle::current();
@@ -89,6 +91,7 @@ impl PipelineRunner for RouterPipelineRunner {
         let servers = self.servers.clone();
         let executor = self.executor.clone();
         let script = script.to_string();
+        let owned_cwd = cwd.map(std::path::Path::to_path_buf);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
         Box::pin(async move {
@@ -183,6 +186,7 @@ impl PipelineRunner for RouterPipelineRunner {
                                 &item.name,
                                 call_args,
                                 remaining_ms,
+                                owned_cwd.as_deref(),
                             )) {
                                 Ok(outcome) => {
                                     record_pipeline_call_event(
@@ -419,6 +423,18 @@ impl AppRuntime {
         };
 
         let mut transport_inner = LazyMcpTransport::new(config.mcp_proxy.clone())?;
+        let is_home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .is_some_and(|home| home == workspace);
+        let is_self_plugin = workspace
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/plugins/agy-lazy");
+        if workspace.is_dir() && !is_home_dir && !is_self_plugin {
+            transport_inner = transport_inner.with_default_cwd(Some(workspace.clone()));
+        }
         if let Some(ref broker) = oauth_broker {
             transport_inner = transport_inner.with_oauth_broker(Arc::clone(broker));
         }
@@ -482,6 +498,12 @@ impl AppRuntime {
             transport,
             router,
         })
+    }
+
+    pub fn set_client_workspace_cwd(&self, path: PathBuf) {
+        if path.is_dir() {
+            self.transport.set_default_cwd(Some(path));
+        }
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -1501,6 +1523,7 @@ mod tests {
             .call(LazyCallInput {
                 id: None,
                 arguments: None,
+                cwd: None,
                 pipeline: Some(
                     "local r = call('skill:pipe-demo', { msg = 'ok' }); return { body = r.instructions, msg = r.arguments.msg }"
                         .to_string(),
