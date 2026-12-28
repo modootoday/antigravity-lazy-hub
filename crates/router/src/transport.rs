@@ -782,10 +782,13 @@ impl LazyMcpTransport {
             }
         }
         let _pending_guard = {
-            let active = self.pool.lock().await.len();
-            let pending = self
-                .pending_spawns
-                .load(std::sync::atomic::Ordering::Acquire);
+            let (active, pending) = {
+                let pool = self.pool.lock().await;
+                let pending = self
+                    .pending_spawns
+                    .load(std::sync::atomic::Ordering::Acquire);
+                (pool.len(), pending)
+            };
             if active.saturating_add(pending) >= max_servers {
                 let _ = self.shutdown_idle().await;
             }

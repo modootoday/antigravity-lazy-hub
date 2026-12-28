@@ -19,7 +19,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[sot:agy-lazy/versioning-and-release]] | `CHANGELOG.md`, `.github/workflows/release.yml`, `.github/rulesets/release-tags-protected.json` | `role:project-owner` | Release preflight |
 | [[sot:agy-lazy/meta-tool-protocol]] | `schemas/meta-tools.schema.json`, `crates/contracts/`, `crates/router/` | `role:project-owner` | Draft 2020-12 CI & workspace tests |
 | [[sot:agy-lazy/hybrid-pinning-policy]] | `schemas/config.schema.json`, `schemas/telemetry-report.schema.json`, `schemas/optimization-plan.schema.json`, `crates/pinning/`, `crates/policy-lua/`, `crates/telemetry/` | `role:project-owner` | Draft 2020-12 CI & Lua security tests |
-| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`, `schemas/inventory.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `.antigravity-plugin/`, `mcp_config.json`, `rules/`, `scripts/`, `assets/`, `wrappers/node/`, `wrappers/shell/` | `role:project-owner` | E2E integration suite & wrapper tests |
+| [[sot:agy-lazy/agy-adapter-contract]] | `schemas/snapshot.schema.json`, `schemas/inventory.schema.json`, `schemas/audit-report.schema.json`, `crates/agy-adapter/`, `crates/discovery/`, `crates/registry/`, `crates/cli/`, `.antigravity-plugin/`, `mcp_config.json`, `hooks.json`, `rules/`, `scripts/`, `assets/`, `wrappers/node/`, `wrappers/shell/` | `role:project-owner` | E2E integration suite & wrapper tests |
 
 ## 2. Architecture Decision Records (`.spec/adr/`)
 
@@ -32,6 +32,8 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[adr:agy-lazy/20261227015807]] | ADR-005: Component-Level Protection, Workspace-Marker Lua Profiles & Reparse-Point Safe Vaulting |
 | [[adr:agy-lazy/20261227015809]] | ADR-006: Hybrid Retrieval (`BM25F` + TDWA + `RRF`), One-Shot Schema, `OutputGuard` & Lua Pipeline Execution |
 | [[adr:agy-lazy/20261227015810]] | ADR-007: MCP 2025/2026 Extensions, Pure-Rust OAuth 2.1 + PKCE Broker & Exponential-Decay LFU Loop |
+| [[adr:agy-lazy/20261227062117]] | ADR-008: Sub-Plugin Skill Vaulting, Real Prompt Audit & Persistent Indexing Circuit Breaker |
+| [[adr:agy-lazy/20261227074000]] | ADR-009: Plugin Rule Demotion & Verified Sub-Plugin MCP Proxying |
 
 ## 3. Roadmaps, Evidence & Changes
 
@@ -40,7 +42,20 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[plan:agy-lazy/20261226190935]] | Phase 0–4 Roadmap: Spec-First Bootstrap to `v1.0.0` GA |
 | [[plan:agy-lazy/20261227015812]] | `v0.1.0-rc.5` Phase 1–3 Full Optimization Suite |
 | [[evidence:agy-lazy/20261226200415]] | `v0.1.0-rc.1` 5-Turn Token Savings & Meta-Tool Overhead Benchmark |
+| [[evidence:agy-lazy/20261226233950]] | `v0.1.0-rc.2` Live Global Audit & Official Marketplace Protection |
+| [[evidence:agy-lazy/20261227004734]] | `v0.1.0-rc.3` Five Global Sync Defects & Live Verification |
+| [[evidence:agy-lazy/20261227013315]] | `v0.1.0-rc.4` Lock-Free Upgrades & HMR Loader Verification |
+| [[evidence:agy-lazy/20261227032357]] | `v0.1.0-rc.5` Phase 1–3 Optimization Benchmark |
 | [[change:agy-lazy/20261226200416]] | `v0.1.0-rc.1` Initial Hybrid Core, Lua Sandbox, Adapter & Thin Wrappers |
+| [[change:agy-lazy/20261226233950]] | `v0.1.0-rc.2` Plugin Protection & Official Marketplace Whitelist |
+| [[change:agy-lazy/20261227004735]] | `v0.1.0-rc.3` Five Global Sync Defects Fixed |
+| [[change:agy-lazy/20261227013316]] | `v0.1.0-rc.4` Lock-Free Windows/POSIX Upgrades & HMR |
+| [[change:agy-lazy/20261227032358]] | `v0.1.0-rc.5` Phase 1–3 Full Optimization Suite |
+| [[change:agy-lazy/20261227043001]] | `v0.1.0-rc.6` Timestamped Snapshot History & Idempotent Restore |
+| [[change:agy-lazy/20261227054301]] | `v0.1.0-rc.7` Global Schema Cache Routing |
+| [[change:agy-lazy/20261227062517]] | `v0.1.0-rc.8` Sub-Plugin Skill Vaulting & Prompt Audit |
+| [[change:agy-lazy/20261227071000]] | `v0.1.0-rc.9` Hardening & Bug-Zero Fixes |
+| [[change:agy-lazy/20261227074100]] | `v0.1.0-rc.10` Plugin Rule Demotion & Sub-Plugin MCP Proxying |
 
 ## 4. Machine-Readable Contracts (`schemas/`)
 
@@ -52,6 +67,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | `schemas/optimization-plan.schema.json` | [[sot:agy-lazy/hybrid-pinning-policy]] | Session-boundary-only Exponential-Decay LFU `OptimizationPlan` & recommendations |
 | `schemas/snapshot.schema.json` | [[sot:agy-lazy/agy-adapter-contract]] | `snapshot.json` manifest created by `sync` and verified by `restore` |
 | `schemas/inventory.schema.json` | [[sot:agy-lazy/agy-adapter-contract]] | `inventory.json` pre-sync managed inventory preventing `sync` -> `serve` self-recursion |
+| `schemas/audit-report.schema.json` | [[sot:agy-lazy/agy-adapter-contract]] | `PromptAuditReport` per-turn Antigravity prompt & KV-Cache token accounting |
 
 ## Maintenance
 

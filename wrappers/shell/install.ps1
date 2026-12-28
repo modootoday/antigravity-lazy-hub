@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "0.1.0-rc.14",
+  [string]$Version = "0.1.0-rc.15",
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin"),
   [string]$PluginDir = (Join-Path $HOME ".gemini\config\plugins\agy-lazy"),
   [switch]$NoPluginUpdate

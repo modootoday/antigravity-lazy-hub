@@ -20,8 +20,9 @@ pub use capabilities::{
     discover_plugin_skill_vault_targets, is_always_on_rule_filename, is_official_marketplace,
     is_plugin_manifest_disabled, load_agy_plugin_metadata, measure_plugin_rules_bytes,
     measure_plugin_rules_files, measure_rule_file_effective_bytes, parse_agy_plugin_list_json,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, PluginExternalMeta,
-    OFFICIAL_MARKETPLACES, PLUGIN_MCP_CONFIG_CANDIDATES,
+    read_disabled_plugins_from_config, scan_plugin_capabilities,
+    strip_partial_auth_overlay_entries_json, PluginExternalMeta, OFFICIAL_MARKETPLACES,
+    PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 pub use frontmatter::{parse_skill_markdown, SkillFrontmatter};
 pub use health::{ServerHealthStore, SERVER_HEALTH_FILENAME};

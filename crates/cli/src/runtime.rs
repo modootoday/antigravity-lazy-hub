@@ -721,8 +721,7 @@ pub fn resolve_oauth_auth_dir(workspace: &Path) -> PathBuf {
 
 /// Ensures every entry in `inventory.vaulted_skills` and `inventory.vaulted_links` is present
 /// in `inventory.skills` with its full runbook body and references loaded from either
-/// content-addressed blobs (`vault/blobs/<sha256>` via `snapshot.json`), legacy vault dirs
-/// (`<snapshot_dir>/<vault_rel_path>`), or verified link target directories.
+/// content-addressed blobs (`vault/blobs/<sha256>` via `snapshot.json`) or verified link target directories.
 fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path, source: &str) {
     let mut skill_idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, skill) in inventory.skills.iter().enumerate() {
@@ -730,7 +729,7 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
     }
 
     // Load `snapshot.json` vault_entries map so content-addressed blobs (`vault/blobs/<sha>`)
-    // and legacy directory layouts both hydrate seamlessly.
+    // hydrate with SHA-256 integrity verification.
     let mut blob_map: BTreeMap<String, (String, String)> = BTreeMap::new();
     let blobs_dir_exists = snapshot_dir.join("vault").join("blobs").is_dir();
     let manifest_path = snapshot_dir.join("snapshot.json");
@@ -755,7 +754,7 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
                     tracing::warn!(
                         path = %manifest_path.display(),
                         error = %err,
-                        "snapshot.json is malformed; falling back to legacy vault directories"
+                        "snapshot.json is malformed; vaulted skills cannot be hydrated"
                     );
                 }
             }
@@ -783,9 +782,7 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
             None => source.to_string(),
         };
 
-        // Preferred path: hydrate from `snapshot.json` vault_entries map (works for both
-        // content-addressed `vault/blobs/<sha256>` and legacy `vault/<src_rel>`).
-        let mut hydrated_from_manifest = false;
+        // Hydrate strictly from content-addressed `vault/blobs/<sha256>` entries in `snapshot.json`.
         let matching_skill_mds: Vec<(String, String, String)> = blob_map
             .iter()
             .filter(|(rel, _)| {
@@ -806,206 +803,107 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
             .map(|(rel, (vrel, sha))| (rel.clone(), vrel.clone(), sha.clone()))
             .collect();
 
-        if !matching_skill_mds.is_empty() {
-            hydrated_from_manifest = true;
-            for (rel_skill_md, vault_rel_file, expected_sha256) in matching_skill_mds {
-                let Some(blob_path) = resolve_vault_file(snapshot_dir, &vault_rel_file) else {
-                    tracing::warn!(
-                        dir_name = %vaulted.dir_name,
-                        vault_rel_path = %vault_rel_file,
-                        "skipping vaulted SKILL.md whose blob is missing or escapes snapshot_dir"
-                    );
-                    continue;
-                };
-                let raw_bytes = match fs::read(&blob_path) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        tracing::warn!(
-                            dir_name = %vaulted.dir_name,
-                            path = %blob_path.display(),
-                            error = %err,
-                            "failed to read vaulted SKILL.md blob"
-                        );
-                        continue;
-                    }
-                };
-                let actual_sha256 = sha256_hex(&raw_bytes);
-                if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
-                    tracing::warn!(
-                        dir_name = %vaulted.dir_name,
-                        path = %blob_path.display(),
-                        expected_sha256 = %expected_sha256,
-                        actual_sha256 = %actual_sha256,
-                        "skipping vaulted SKILL.md blob due to SHA-256 checksum mismatch"
-                    );
-                    continue;
-                }
-                let raw = match String::from_utf8(raw_bytes) {
-                    Ok(text) => text,
-                    Err(err) => {
-                        tracing::warn!(
-                            dir_name = %vaulted.dir_name,
-                            path = %blob_path.display(),
-                            error = %err,
-                            "skipping vaulted SKILL.md blob with invalid UTF-8"
-                        );
-                        continue;
-                    }
-                };
-                let fm = match parse_skill_markdown(&raw) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        tracing::warn!(
-                            dir_name = %vaulted.dir_name,
-                            path = %blob_path.display(),
-                            error = %err,
-                            "failed to parse vaulted SKILL.md blob"
-                        );
-                        continue;
-                    }
-                };
-                let skill_dir_rel = rel_skill_md
-                    .strip_suffix("/SKILL.md")
-                    .unwrap_or(norm_src.as_str());
-                let is_root = skill_dir_rel == norm_src;
-                let fallback_name = if is_root {
-                    vaulted.name.clone()
-                } else {
-                    skill_dir_rel
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&vaulted.name)
-                        .to_string()
-                };
-                let name = fm.name.unwrap_or(fallback_name);
-                let id = match plugin_owner {
-                    Some(plugin) => format!("skill:{plugin}:{name}"),
-                    None => format!("skill:{name}"),
-                };
-                let description = if fm.description.is_empty() && is_root {
-                    vaulted.description.clone()
-                } else {
-                    fm.description
-                };
-                let refs_prefix = format!("{skill_dir_rel}/references/");
-                let mut references: Vec<String> = blob_map
-                    .keys()
-                    .filter(|r| r.starts_with(&refs_prefix))
-                    .filter_map(|r| {
-                        r.strip_prefix(&format!("{skill_dir_rel}/"))
-                            .map(str::to_string)
-                    })
-                    .collect();
-                references.sort();
-
-                let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
-                let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
-                let hydrated = SkillDescriptor {
-                    id: id.clone(),
-                    name,
-                    source: effective_source.clone(),
-                    summary,
-                    description,
-                    body: fm.body,
-                    references,
-                    tags: fm.tags,
-                    estimated_tokens,
-                };
-                if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
-                    if inventory.skills[existing_idx].body.trim().is_empty() {
-                        inventory.skills[existing_idx] = hydrated;
-                    }
-                } else {
-                    let new_idx = inventory.skills.len();
-                    inventory.skills.push(hydrated);
-                    skill_idx_by_id.insert(id, new_idx);
-                }
-            }
-        }
-
-        if hydrated_from_manifest {
-            continue;
-        }
-
-        // Legacy directory fallback when `snapshot.json` has no matching blob entry.
-        let Some(vault_skill_dir) = resolve_vault_skill_dir(snapshot_dir, &vaulted.vault_rel_path)
-        else {
+        if matching_skill_mds.is_empty() {
             tracing::warn!(
                 dir_name = %vaulted.dir_name,
-                vault_rel_path = %vaulted.vault_rel_path,
-                "skipping vaulted skill whose path is missing or escapes snapshot_dir"
+                source_rel_path = %vaulted.source_rel_path,
+                "skipping vaulted skill with no content-addressed blob entry in snapshot.json"
             );
             continue;
-        };
-
-        let mut skill_md_dirs: Vec<(PathBuf, Option<String>)> = Vec::new();
-        if vault_skill_dir.join("SKILL.md").is_file() {
-            skill_md_dirs.push((vault_skill_dir.clone(), Some(vaulted.name.clone())));
-        }
-        // Flat-root plugin vaults (e.g. `android-cli-plugin/skills`) may also contain child skill dirs.
-        if plugin_owner.is_some() && norm_src.ends_with("/skills") {
-            if let Ok(entries) = fs::read_dir(&vault_skill_dir) {
-                let mut child_dirs: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir() && p.join("SKILL.md").is_file())
-                    .collect();
-                child_dirs.sort();
-                for child in child_dirs {
-                    let fallback = child
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string);
-                    skill_md_dirs.push((child, fallback));
-                }
-            }
         }
 
-        for (dir, fallback_name) in skill_md_dirs {
-            let skill_md_path = dir.join("SKILL.md");
-            let raw = match fs::read_to_string(&skill_md_path) {
-                Ok(text) => text,
+        for (rel_skill_md, vault_rel_file, expected_sha256) in matching_skill_mds {
+            let Some(blob_path) = resolve_vault_file(snapshot_dir, &vault_rel_file) else {
+                tracing::warn!(
+                    dir_name = %vaulted.dir_name,
+                    vault_rel_path = %vault_rel_file,
+                    "skipping vaulted SKILL.md whose blob is missing or escapes snapshot_dir"
+                );
+                continue;
+            };
+            let raw_bytes = match fs::read(&blob_path) {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::warn!(
                         dir_name = %vaulted.dir_name,
-                        path = %skill_md_path.display(),
+                        path = %blob_path.display(),
                         error = %err,
-                        "failed to read vaulted SKILL.md"
+                        "failed to read vaulted SKILL.md blob"
                     );
                     continue;
                 }
             };
-
+            let actual_sha256 = sha256_hex(&raw_bytes);
+            if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+                tracing::warn!(
+                    dir_name = %vaulted.dir_name,
+                    path = %blob_path.display(),
+                    expected_sha256 = %expected_sha256,
+                    actual_sha256 = %actual_sha256,
+                    "skipping vaulted SKILL.md blob due to SHA-256 checksum mismatch"
+                );
+                continue;
+            }
+            let raw = match String::from_utf8(raw_bytes) {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::warn!(
+                        dir_name = %vaulted.dir_name,
+                        path = %blob_path.display(),
+                        error = %err,
+                        "skipping vaulted SKILL.md blob with invalid UTF-8"
+                    );
+                    continue;
+                }
+            };
             let fm = match parse_skill_markdown(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     tracing::warn!(
                         dir_name = %vaulted.dir_name,
-                        path = %skill_md_path.display(),
+                        path = %blob_path.display(),
                         error = %err,
-                        "failed to parse vaulted SKILL.md"
+                        "failed to parse vaulted SKILL.md blob"
                     );
                     continue;
                 }
             };
-
-            let name = fm
-                .name
-                .or(fallback_name)
-                .unwrap_or_else(|| vaulted.name.clone());
+            let skill_dir_rel = rel_skill_md
+                .strip_suffix("/SKILL.md")
+                .unwrap_or(norm_src.as_str());
+            let is_root = skill_dir_rel == norm_src;
+            let fallback_name = if is_root {
+                vaulted.name.clone()
+            } else {
+                skill_dir_rel
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&vaulted.name)
+                    .to_string()
+            };
+            let name = fm.name.unwrap_or(fallback_name);
             let id = match plugin_owner {
                 Some(plugin) => format!("skill:{plugin}:{name}"),
                 None => format!("skill:{name}"),
             };
-            let description = if fm.description.is_empty() && dir == vault_skill_dir {
+            let description = if fm.description.is_empty() && is_root {
                 vaulted.description.clone()
             } else {
                 fm.description
             };
-            let references = list_vault_references(&dir);
+            let refs_prefix = format!("{skill_dir_rel}/references/");
+            let mut references: Vec<String> = blob_map
+                .keys()
+                .filter(|r| r.starts_with(&refs_prefix))
+                .filter_map(|r| {
+                    r.strip_prefix(&format!("{skill_dir_rel}/"))
+                        .map(str::to_string)
+                })
+                .collect();
+            references.sort();
+
             let summary = compact_summary(&description, MAX_SUMMARY_CHARS);
             let estimated_tokens = estimate_tokens(&description) + estimate_tokens(&fm.body);
-
             let hydrated = SkillDescriptor {
                 id: id.clone(),
                 name,
@@ -1017,7 +915,6 @@ fn hydrate_vaulted_skills(inventory: &mut ManagedInventory, snapshot_dir: &Path,
                 tags: fm.tags,
                 estimated_tokens,
             };
-
             if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
                 if inventory.skills[existing_idx].body.trim().is_empty() {
                     inventory.skills[existing_idx] = hydrated;
@@ -1155,28 +1052,6 @@ fn resolve_vault_file(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathB
     let canon_root = fs::canonicalize(snapshot_dir).ok()?;
     let canon_candidate = fs::canonicalize(snapshot_dir.join(rel)).ok()?;
     if !canon_candidate.starts_with(&canon_root) || !canon_candidate.is_file() {
-        return None;
-    }
-    Some(canon_candidate)
-}
-
-fn resolve_vault_skill_dir(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathBuf> {
-    if vault_rel_path.is_empty() || vault_rel_path.contains('\0') || vault_rel_path.contains(':') {
-        return None;
-    }
-    let rel = Path::new(vault_rel_path);
-    if rel.is_absolute() {
-        return None;
-    }
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => return None,
-        }
-    }
-    let canon_root = fs::canonicalize(snapshot_dir).ok()?;
-    let canon_candidate = fs::canonicalize(snapshot_dir.join(rel)).ok()?;
-    if !canon_candidate.starts_with(&canon_root) || !canon_candidate.is_dir() {
         return None;
     }
     Some(canon_candidate)
@@ -1435,25 +1310,75 @@ mod tests {
 
     #[test]
     fn hydrate_vaulted_skills_loads_missing_deduplicates_and_rejects_escape() {
-        use agy_lazy_contracts::VaultedSkillEntry;
+        use agy_lazy_contracts::{
+            VaultSnapshotEntry, VaultedSkillEntry, SNAPSHOT_MANIFEST_VERSION,
+        };
 
         let tmp = tempfile::tempdir().unwrap();
         let snapshot_dir = tmp.path().join("snapshots");
-        let vaulted_dir = snapshot_dir.join("vault").join("skills").join("solo-skill");
-        let refs_dir = vaulted_dir.join("references");
-        fs::create_dir_all(&refs_dir).unwrap();
-        fs::write(
-            vaulted_dir.join("SKILL.md"),
-            "---\nname: solo-skill\ndescription: Vaulted runbook description.\ntags: [\"ops\"]\n---\n\n# Solo Runbook\nStep 1.\n",
-        )
-        .unwrap();
-        fs::write(refs_dir.join("guide.md"), "# Guide\n").unwrap();
+        let blobs_dir = snapshot_dir.join("vault").join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
 
-        let existing_dir = snapshot_dir.join("vault").join("skills").join("dup-skill");
-        fs::create_dir_all(&existing_dir).unwrap();
+        let solo_skill_bytes = b"---\nname: solo-skill\ndescription: Vaulted runbook description.\ntags: [\"ops\"]\n---\n\n# Solo Runbook\nStep 1.\n";
+        let solo_sha = sha256_hex(solo_skill_bytes);
+        fs::write(blobs_dir.join(&solo_sha), solo_skill_bytes).unwrap();
+
+        let ref_bytes = b"# Guide\n";
+        let ref_sha = sha256_hex(ref_bytes);
+        fs::write(blobs_dir.join(&ref_sha), ref_bytes).unwrap();
+
+        let dup_bytes = b"---\nname: dup-skill\ndescription: Disk copy.\n---\n\n# Disk\n";
+        let dup_sha = sha256_hex(dup_bytes);
+        fs::write(blobs_dir.join(&dup_sha), dup_bytes).unwrap();
+
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let evil_bytes = b"---\nname: evil-skill\ndescription: Should never load.\n---\n\n# Evil\n";
+        let evil_sha = sha256_hex(evil_bytes);
+        fs::write(outside_dir.join("SKILL.md"), evil_bytes).unwrap();
+
+        let now = Utc::now();
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "snap-test".to_string(),
+            created_at: now,
+            updated_at: now,
+            entries: vec![],
+            vault_entries: vec![
+                VaultSnapshotEntry {
+                    relative_path: "skills/solo-skill/SKILL.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{solo_sha}"),
+                    sha256: solo_sha.clone(),
+                    size_bytes: solo_skill_bytes.len() as u64,
+                    backed_up_at: now,
+                },
+                VaultSnapshotEntry {
+                    relative_path: "skills/solo-skill/references/guide.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{ref_sha}"),
+                    sha256: ref_sha.clone(),
+                    size_bytes: ref_bytes.len() as u64,
+                    backed_up_at: now,
+                },
+                VaultSnapshotEntry {
+                    relative_path: "skills/dup-skill/SKILL.md".to_string(),
+                    vault_rel_path: format!("vault/blobs/{dup_sha}"),
+                    sha256: dup_sha.clone(),
+                    size_bytes: dup_bytes.len() as u64,
+                    backed_up_at: now,
+                },
+                VaultSnapshotEntry {
+                    relative_path: "skills/evil-skill/SKILL.md".to_string(),
+                    vault_rel_path: "../outside/SKILL.md".to_string(),
+                    sha256: evil_sha.clone(),
+                    size_bytes: evil_bytes.len() as u64,
+                    backed_up_at: now,
+                },
+            ],
+            vault_links: vec![],
+        };
         fs::write(
-            existing_dir.join("SKILL.md"),
-            "---\nname: dup-skill\ndescription: Disk copy.\n---\n\n# Disk\n",
+            snapshot_dir.join("snapshot.json"),
+            serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
 
@@ -1469,14 +1394,6 @@ mod tests {
             estimated_tokens: 12,
         };
 
-        let outside_dir = tmp.path().join("outside");
-        fs::create_dir_all(&outside_dir).unwrap();
-        fs::write(
-            outside_dir.join("SKILL.md"),
-            "---\nname: evil-skill\ndescription: Should never load.\n---\n\n# Evil\n",
-        )
-        .unwrap();
-
         let mut inventory = ManagedInventory {
             schema_version: INVENTORY_SCHEMA_VERSION,
             created_at: Utc::now(),
@@ -1491,18 +1408,18 @@ mod tests {
                     name: "solo-skill".to_string(),
                     description: "Vaulted runbook description.".to_string(),
                     source_rel_path: "skills/solo-skill".to_string(),
-                    vault_rel_path: "vault/skills/solo-skill".to_string(),
+                    vault_rel_path: "vault/blobs".to_string(),
                     file_count: 2,
-                    sha256: "a".repeat(64),
+                    sha256: solo_sha,
                 },
                 VaultedSkillEntry {
                     dir_name: "dup-skill".to_string(),
                     name: "dup-skill".to_string(),
                     description: "Disk copy.".to_string(),
                     source_rel_path: "skills/dup-skill".to_string(),
-                    vault_rel_path: "vault/skills/dup-skill".to_string(),
+                    vault_rel_path: "vault/blobs".to_string(),
                     file_count: 1,
-                    sha256: "b".repeat(64),
+                    sha256: dup_sha,
                 },
                 VaultedSkillEntry {
                     dir_name: "evil-skill".to_string(),
@@ -1511,7 +1428,7 @@ mod tests {
                     source_rel_path: "skills/evil-skill".to_string(),
                     vault_rel_path: "../outside".to_string(),
                     file_count: 1,
-                    sha256: "c".repeat(64),
+                    sha256: evil_sha,
                 },
             ],
             vaulted_links: vec![],
