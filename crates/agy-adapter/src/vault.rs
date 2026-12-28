@@ -1935,14 +1935,18 @@ Tag value: Mount Point
     #[test]
     fn resolve_link_probe_path_resolves_relative_target_against_link_parent() {
         use std::path::{Path, PathBuf};
-        let link = Path::new("C:/cfg/skills/my-skill");
+        #[cfg(windows)]
+        let (link_str, abs_str) = ("C:/cfg/skills/my-skill", "D:/external/my-skill");
+        #[cfg(not(windows))]
+        let (link_str, abs_str) = ("/cfg/skills/my-skill", "/external/my-skill");
+        let link = Path::new(link_str);
         let resolved = super::resolve_link_probe_path(link, Path::new("../shared/my-skill"));
-        assert_eq!(resolved, PathBuf::from("C:/cfg/skills/../shared/my-skill"));
+        assert_eq!(resolved, link.parent().unwrap().join("../shared/my-skill"));
 
-        let abs_target = Path::new("D:/external/my-skill");
+        let abs_target = Path::new(abs_str);
         assert_eq!(
             super::resolve_link_probe_path(link, abs_target),
-            PathBuf::from("D:/external/my-skill")
+            PathBuf::from(abs_str)
         );
     }
 
