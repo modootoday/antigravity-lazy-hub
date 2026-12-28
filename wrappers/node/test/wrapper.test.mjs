@@ -214,6 +214,18 @@ test("verifyArchiveChecksum accepts matching digest and fails closed on mismatch
 test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when missing", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-lazy-bin-"));
   try {
+    let binOverride = process.execPath;
+    if (process.platform !== "win32") {
+      // GitHub Actions Linux runners may install /usr/local/bin/node with group-write (0o020).
+      const shimPath = path.join(tmpDir, "node-shim.sh");
+      const escapedExec = process.execPath.replaceAll("'", "'\\''");
+      await fsp.writeFile(shimPath, `#!/bin/sh\nexec '${escapedExec}' "$@"\n`, {
+        mode: 0o755,
+      });
+      await fsp.chmod(shimPath, 0o755);
+      binOverride = shimPath;
+    }
+
     const childCode = [
       'import fs from "node:fs";',
       'const input = fs.readFileSync(0, "utf8").trim();',
@@ -227,7 +239,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [binEntry, "--input-type=module", "-e", childCode, "--", "serve", "--check"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "hello\n",
         encoding: "utf8",
       },
@@ -240,7 +252,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [binEntry, "--input-type=module", "-e", childCode, "--", "--fail"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "boom\n",
         encoding: "utf8",
       },

@@ -565,9 +565,6 @@ function sleepWithAbort(ms, signal) {
       signal?.removeEventListener?.("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer.unref === "function") {
-      timer.unref();
-    }
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }

@@ -142,6 +142,18 @@ test("agy-lazy-mcp.mjs and agy-lazy-hmr.mjs import only Node.js built-in modules
 test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when missing or empty", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-bin-"));
   try {
+    let binOverride = process.execPath;
+    if (process.platform !== "win32") {
+      // GitHub Actions Linux runners may install /usr/local/bin/node with group-write (0o020).
+      const shimPath = path.join(tmpDir, "node-shim.sh");
+      const escapedExec = process.execPath.replaceAll("'", "'\\''");
+      await fsp.writeFile(shimPath, `#!/bin/sh\nexec '${escapedExec}' "$@"\n`, {
+        mode: 0o755,
+      });
+      await fsp.chmod(shimPath, 0o755);
+      binOverride = shimPath;
+    }
+
     const childCode = [
       'import fs from "node:fs";',
       'const input = fs.readFileSync(0, "utf8").trim();',
@@ -155,7 +167,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [launcherPath, "--input-type=module", "-e", childCode, "--", "serve", "--check"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "hello\n",
         encoding: "utf8",
       },
@@ -168,7 +180,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [launcherPath, "--input-type=module", "-e", childCode, "--", "--fail"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "boom\n",
         encoding: "utf8",
       },
@@ -1618,7 +1630,13 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
     );
     bumpMtime(tmpHmrPath, 3);
 
-    const reloadResult = await session1Promise;
+    const keepAlive = setInterval(() => {}, 1000);
+    let reloadResult;
+    try {
+      reloadResult = await session1Promise;
+    } finally {
+      clearInterval(keepAlive);
+    }
     assert.equal(reloadResult.action, "reload_hmr");
 
     const pauseIdx = events.indexOf("pause");
@@ -2105,54 +2123,68 @@ test("agy-lazy-session-hook.mjs fails open on clean/error/missing states and emi
   const mod = await import("../scripts/agy-lazy-session-hook.mjs");
   const { buildSessionStartOutput, runSessionHook } = mod;
 
-  // Clean / invalid states -> exact empty object {}
-  assert.deepEqual(buildSessionStartOutput(null), {});
-  assert.deepEqual(buildSessionStartOutput({ has_drift: false }), {});
-  assert.deepEqual(
-    runSessionHook({ env: { AGY_LAZY_BIN: path.join(os.tmpdir(), "does-not-exist-agy-lazy") } }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 1, stdout: "", error: new Error("timeout") }),
-    }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 0, stdout: "not-json" }),
-    }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 0, stdout: JSON.stringify({ has_drift: false }) }),
-    }),
-    {},
-  );
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hook-bin-"));
+  try {
+    const fakeBin = path.join(
+      tmpDir,
+      process.platform === "win32" ? "agy-lazy.exe" : "agy-lazy",
+    );
+    await fsp.writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    if (process.platform !== "win32") {
+      await fsp.chmod(fakeBin, 0o755);
+    }
 
-  // Drift detected -> exact Antigravity SessionStart protojson (no unknown top-level keys)
-  const driftOut = runSessionHook({
-    env: { AGY_LAZY_BIN: process.execPath },
-    spawnFn: () => ({
-      status: 0,
-      stdout: JSON.stringify({
-        has_drift: true,
-        unabsorbed_plugins: ["new-plugin"],
-        summary: "plugins: new-plugin",
+    // Clean / invalid states -> exact empty object {}
+    assert.deepEqual(buildSessionStartOutput(null), {});
+    assert.deepEqual(buildSessionStartOutput({ has_drift: false }), {});
+    assert.deepEqual(
+      runSessionHook({ env: { AGY_LAZY_BIN: path.join(os.tmpdir(), "does-not-exist-agy-lazy") } }),
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 1, stdout: "", error: new Error("timeout") }),
       }),
-    }),
-  });
-  assert.deepEqual(Object.keys(driftOut), ["injectSteps"]);
-  assert.equal(driftOut.injectSteps.length, 1);
-  const msg = driftOut.injectSteps[0].systemMessage;
-  assert.match(msg.systemMessage, /plugins: new-plugin/);
-  assert.match(msg.systemMessage, /Do NOT run sync automatically/);
-  assert.match(msg.metadata.user_markdown, /plugins: new-plugin/);
-  assert.match(msg.metadata.user_markdown, /agy-lazy sync --scope global --index/);
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 0, stdout: "not-json" }),
+      }),
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 0, stdout: JSON.stringify({ has_drift: false }) }),
+      }),
+      {},
+    );
+
+    // Drift detected -> exact Antigravity SessionStart protojson (no unknown top-level keys)
+    const driftOut = runSessionHook({
+      env: { AGY_LAZY_BIN: fakeBin },
+      spawnFn: () => ({
+        status: 0,
+        stdout: JSON.stringify({
+          has_drift: true,
+          unabsorbed_plugins: ["new-plugin"],
+          summary: "plugins: new-plugin",
+        }),
+      }),
+    });
+    assert.deepEqual(Object.keys(driftOut), ["injectSteps"]);
+    assert.equal(driftOut.injectSteps.length, 1);
+    const msg = driftOut.injectSteps[0].systemMessage;
+    assert.match(msg.systemMessage, /plugins: new-plugin/);
+    assert.match(msg.systemMessage, /Do NOT run sync automatically/);
+    assert.match(msg.metadata.user_markdown, /plugins: new-plugin/);
+    assert.match(msg.metadata.user_markdown, /agy-lazy sync --scope global --index/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("agy-lazy-session-hook.mjs exits cleanly within 2s even when stdin pipe stays open", async () => {
@@ -2346,9 +2378,9 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(winTarget), { recursive: true });
     await fsp.mkdir(path.dirname(winOldRc), { recursive: true });
     await fsp.writeFile(winTarget, "fake");
-    await fsp.writeFile(`${winTarget}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
+    await fsp.writeFile(`${winTarget}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`, { mode: 0o644 });
     await fsp.writeFile(winOldRc, "fake");
-    await fsp.writeFile(`${winOldRc}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
+    await fsp.writeFile(`${winOldRc}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary({ LOCALAPPDATA: localAppData }, "win32", tmpDir),
       winTarget,
@@ -2368,7 +2400,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(macBin), { recursive: true });
     await fsp.writeFile(macBin, "#!/bin/sh\n");
     await fsp.chmod(macBin, 0o755);
-    await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
+    await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
     assert.equal(findCachedLauncherBinary({}, "darwin", macHome), macBin);
 
     // Linux 2-level cache: $XDG_CACHE_HOME/agy-lazy/<tag>/<target>/agy-lazy
@@ -2383,7 +2415,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(linuxBin), { recursive: true });
     await fsp.writeFile(linuxBin, "#!/bin/sh\n");
     await fsp.chmod(linuxBin, 0o755);
-    await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
+    await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary({ XDG_CACHE_HOME: xdgCache }, "linux", tmpDir),
       linuxBin,
@@ -2886,7 +2918,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
     );
 
     // 2. Mismatched .sha256 digest -> rejected
-    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${"0".repeat(64)}\n`);
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${"0".repeat(64)}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
       null,
@@ -2894,7 +2926,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
 
     // 3. Uppercase 64-hex .sha256 -> rejected (requires lowercase 64-hex)
     const upperDigest = sha256Buffer(Buffer.from("unverified-binary")).toUpperCase();
-    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${upperDigest}\n`);
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${upperDigest}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
       null,
@@ -2910,6 +2942,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
     await fsp.writeFile(
       `${validOldBin}.sha256`,
       `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+      { mode: 0o644 },
     );
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
@@ -2933,6 +2966,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
       await fsp.writeFile(
         `${symlinkBin}.sha256`,
         `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+        { mode: 0o644 },
       );
       assert.equal(
         findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
@@ -3214,7 +3248,7 @@ test("session-hook prefers v<pluginVersion> cached binary over newer SemVer tag 
       if (!isWin) {
         await fsp.chmod(bin, 0o755);
       }
-      await fsp.writeFile(`${bin}.sha256`, `${sha256Buffer(Buffer.from(content))}\n`);
+      await fsp.writeFile(`${bin}.sha256`, `${sha256Buffer(Buffer.from(content))}\n`, { mode: 0o644 });
     }
 
     // Without preferredVersion, descending SemVer picks v0.5.0.
