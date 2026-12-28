@@ -10,6 +10,7 @@ description = "Net token savings calculator, break-even estimator, and JSONL rep
 agy-lazy-contracts.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true

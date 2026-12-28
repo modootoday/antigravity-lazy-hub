@@ -1,5 +1,5 @@
 use agy_lazy_contracts::{AgyLazyError, ErrorCode};
-use agy_lazy_policy_lua::{LuaPipelineExecutor, PipelineLimits};
+use agy_lazy_policy_lua::{CallOptions, LuaPipelineExecutor, PipelineLimits};
 use serde_json::{json, Value};
 
 #[test]
@@ -23,7 +23,8 @@ fn multi_call_pipeline_batches_filters_and_transforms() {
 
     let mut seen_ids = Vec::new();
     let out = executor
-        .execute(script, &input, |tool_id, args| {
+        .execute(script, &input, |tool_id, args, opts| {
+            assert_eq!(opts, CallOptions::default());
             seen_ids.push(tool_id.clone());
             assert_eq!(tool_id, "mcp:metrics:get");
             let name = args.get("name").and_then(Value::as_str).unwrap();
@@ -58,7 +59,7 @@ fn pipeline_input_is_readonly_and_returnable() {
 
     // Returning input directly must preserve nested contents via proxy resolution.
     let passthrough = executor
-        .execute("return input", &input, |_id, _args| Ok(json!({})))
+        .execute("return input", &input, |_id, _args, _opts| Ok(json!({})))
         .unwrap();
     assert_eq!(passthrough.value, input);
 
@@ -69,7 +70,7 @@ fn pipeline_input_is_readonly_and_returnable() {
         "input.tags[1] = 'z'; return input",
     ] {
         let err = executor
-            .execute(script, &input, |_id, _args| Ok(json!({})))
+            .execute(script, &input, |_id, _args, _opts| Ok(json!({})))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PolicySandboxError);
     }
@@ -83,7 +84,7 @@ fn pipeline_input_is_readonly_and_returnable() {
             return { keys = keys, tag_count = #input.tags }
             "#,
             &input,
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap();
     assert_eq!(summary.value, json!({ "keys": 2, "tag_count": 2 }));
@@ -107,7 +108,7 @@ fn pipeline_enforces_max_calls_cap() {
             return "ok"
             "#,
             &json!({}),
-            |_id, _args| {
+            |_id, _args, _opts| {
                 dispatched += 1;
                 Ok(json!({ "ok": true }))
             },
@@ -131,7 +132,9 @@ fn pipeline_aborts_infinite_loop_and_oom_bomb() {
     };
     let loop_exec = LuaPipelineExecutor::new(loop_limits).unwrap();
     let err = loop_exec
-        .execute("while true do end", &json!({}), |_id, _args| Ok(json!({})))
+        .execute("while true do end", &json!({}), |_id, _args, _opts| {
+            Ok(json!({}))
+        })
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicySandboxError);
     assert!(
@@ -145,7 +148,7 @@ fn pipeline_aborts_infinite_loop_and_oom_bomb() {
         .execute(
             "while true do pcall(function() while true do end end) end",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(pcall_err.code, ErrorCode::PolicySandboxError);
@@ -171,7 +174,7 @@ fn pipeline_aborts_infinite_loop_and_oom_bomb() {
             return t
             "#,
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(oom_err.code, ErrorCode::PolicySandboxError);
@@ -186,7 +189,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         .execute(
             "local t = {}; t.self = t; return t",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicySandboxError);
@@ -201,7 +204,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         .execute(
             "local a = {}; local b = { a = a }; a.b = b; return a",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicySandboxError);
@@ -211,7 +214,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         .execute(
             "local t = {}; t.loop = t; return call('mcp:srv:x', t)",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicySandboxError);
@@ -221,7 +224,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         .execute(
             "local leaf = { v = 7 }; return { a = leaf, b = leaf }",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap();
     assert_eq!(dag_ok.value, json!({ "a": { "v": 7 }, "b": { "v": 7 } }));
@@ -243,7 +246,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
             return t
             "#,
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(bomb_err.code, ErrorCode::PolicySandboxError);
@@ -261,7 +264,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         return t
         "#,
         &json!({}),
-        |_id, _args| Ok(json!({})),
+        |_id, _args, _opts| Ok(json!({})),
     )
     .unwrap_err();
     assert_eq!(depth_err.code, ErrorCode::PolicySandboxError);
@@ -271,7 +274,7 @@ fn pipeline_rejects_cyclic_tables_deep_nesting_and_dag_bombs() {
         .execute(
             r#"return { data = string.rep("a", 4096) }"#,
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap_err();
     assert_eq!(size_err.code, ErrorCode::PolicySandboxError);
@@ -300,9 +303,11 @@ fn pipeline_blocks_all_14_forbidden_globals_and_coroutine() {
 
     for (name, expr) in checks {
         let out = executor
-            .execute(&format!("return ({expr})"), &json!({}), |_id, _args| {
-                Ok(json!({}))
-            })
+            .execute(
+                &format!("return ({expr})"),
+                &json!({}),
+                |_id, _args, _opts| Ok(json!({})),
+            )
             .unwrap_or_else(|e| panic!("checking {name} failed: {e}"));
         assert_eq!(out.value, json!(true), "global `{name}` was accessible!");
     }
@@ -315,7 +320,7 @@ fn pipeline_blocks_all_14_forbidden_globals_and_coroutine() {
         r#"load("return 1")()"#,
     ] {
         let err = executor
-            .execute(escape, &json!({}), |_id, _args| Ok(json!({})))
+            .execute(escape, &json!({}), |_id, _args, _opts| Ok(json!({})))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PolicySandboxError);
     }
@@ -330,7 +335,7 @@ fn pipeline_preserves_host_errors_isolates_vms_and_validates_limits() {
         .execute(
             r#"return call("mcp:blocked:tool", {})"#,
             &json!({}),
-            |_id, _args| Err(AgyLazyError::new(ErrorCode::PolicyDenied, "blocked")),
+            |_id, _args, _opts| Err(AgyLazyError::new(ErrorCode::PolicyDenied, "blocked")),
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyDenied);
@@ -340,22 +345,24 @@ fn pipeline_preserves_host_errors_isolates_vms_and_validates_limits() {
         .execute(
             "secret_state = 123; return secret_state",
             &json!({}),
-            |_id, _args| Ok(json!({})),
+            |_id, _args, _opts| Ok(json!({})),
         )
         .unwrap();
     assert_eq!(first.value, json!(123));
 
     let second = executor
-        .execute("return secret_state == nil", &json!({}), |_id, _args| {
-            Ok(json!({}))
-        })
+        .execute(
+            "return secret_state == nil",
+            &json!({}),
+            |_id, _args, _opts| Ok(json!({})),
+        )
         .unwrap();
     assert_eq!(second.value, json!(true));
 
     // Reject non-finite numbers, functions, and empty scripts.
     for bad in ["return 1/0", "return 0/0", "return function() end", "   "] {
         let err = executor
-            .execute(bad, &json!({}), |_id, _args| Ok(json!({})))
+            .execute(bad, &json!({}), |_id, _args, _opts| Ok(json!({})))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::PolicySandboxError);
     }
@@ -406,4 +413,136 @@ fn pipeline_preserves_host_errors_isolates_vms_and_validates_limits() {
         .code,
         ErrorCode::ConfigInvalid
     );
+}
+
+#[test]
+fn pipeline_forwards_call_options_and_rejects_invalid_opts() {
+    let executor = LuaPipelineExecutor::with_defaults();
+    let mut seen_opts = Vec::new();
+    let out = executor
+        .execute(
+            r#"
+            local a = call("mcp:fs:read", { path = "a" }, { cwd = "/repo/a", timeout_ms = 5000 })
+            local b = call("mcp:fs:read", { path = "b" }, nil)
+            local c = call("mcp:fs:read", { path = "c" })
+            return { a = a.ok, b = b.ok, c = c.ok }
+            "#,
+            &json!({}),
+            |_id, _args, opts| {
+                seen_opts.push(opts);
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .unwrap();
+
+    assert_eq!(out.calls_made, 3);
+    assert_eq!(
+        seen_opts,
+        vec![
+            CallOptions {
+                cwd: Some("/repo/a".to_string()),
+                timeout_ms: Some(5000),
+            },
+            CallOptions::default(),
+            CallOptions::default(),
+        ]
+    );
+
+    // Invalid opts fail closed with PolicySandboxError.
+    for bad_script in [
+        r#"return call("mcp:fs:read", {}, "bad-opts")"#,
+        r#"return call("mcp:fs:read", {}, { cwd = "" })"#,
+        r#"return call("mcp:fs:read", {}, { cwd = 123 })"#,
+        r#"return call("mcp:fs:read", {}, { timeout_ms = 0 })"#,
+        r#"return call("mcp:fs:read", {}, { timeout_ms = 1.5 })"#,
+        r#"return call("mcp:fs:read", {}, { unknown = true })"#,
+    ] {
+        let err = executor
+            .execute(bad_script, &json!({}), |_id, _args, _opts| Ok(json!({})))
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::PolicySandboxError,
+            "script: {bad_script}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_try_call_catches_dispatcher_errors_without_exposing_pcall() {
+    let executor = LuaPipelineExecutor::with_defaults();
+    let script = r#"
+        local ok1, res1 = try_call("mcp:net:fetch", { url = "https://a" }, { cwd = "/tmp", timeout_ms = 2500 })
+        local ok2, res2 = try_call("mcp:net:fetch", { url = "https://b" }, { timeout_ms = 1000 })
+        return {
+            pcall_nil = (pcall == nil),
+            xpcall_nil = (xpcall == nil),
+            ok1 = ok1,
+            res1 = res1,
+            ok2 = ok2,
+            res2 = res2,
+        }
+    "#;
+
+    let mut seen_opts = Vec::new();
+    let out = executor
+        .execute(script, &json!({}), |_id, args, opts| {
+            seen_opts.push(opts);
+            let url = args.get("url").and_then(Value::as_str).unwrap();
+            if url == "https://a" {
+                Err(AgyLazyError::new(ErrorCode::RouterTimeout, "timed out"))
+            } else {
+                Ok(json!({ "status": 200 }))
+            }
+        })
+        .unwrap();
+
+    assert_eq!(out.calls_made, 2);
+    assert_eq!(
+        seen_opts,
+        vec![
+            CallOptions {
+                cwd: Some("/tmp".to_string()),
+                timeout_ms: Some(2500),
+            },
+            CallOptions {
+                cwd: None,
+                timeout_ms: Some(1000),
+            },
+        ]
+    );
+    assert_eq!(
+        out.value,
+        json!({
+            "pcall_nil": true,
+            "xpcall_nil": true,
+            "ok1": false,
+            "res1": {
+                "code": "AGY_LAZY_ROUTER_TIMEOUT",
+                "message": "timed out",
+                "retryable": true,
+            },
+            "ok2": true,
+            "res2": { "status": 200 },
+        })
+    );
+
+    // try_call still enforces max_calls cap and cannot swallow sandbox errors.
+    let limited = LuaPipelineExecutor::new(PipelineLimits {
+        max_calls: 1,
+        ..PipelineLimits::default()
+    })
+    .unwrap();
+    let cap_err = limited
+        .execute(
+            r#"
+            try_call("mcp:a:b", {})
+            return try_call("mcp:a:b", {})
+            "#,
+            &json!({}),
+            |_id, _args, _opts| Err(AgyLazyError::new(ErrorCode::RouterToolError, "fail")),
+        )
+        .unwrap_err();
+    assert_eq!(cap_err.code, ErrorCode::PolicySandboxError);
+    assert!(cap_err.message.contains("call limit"));
 }

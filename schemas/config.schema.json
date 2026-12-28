@@ -348,6 +348,36 @@
           "default": true
         }
       }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "history_max_snapshots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 10
+        },
+        "offload_ttl_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 720,
+          "default": 24
+        },
+        "offload_max_bytes": {
+          "type": "integer",
+          "minimum": 1048576,
+          "maximum": 1073741824,
+          "default": 52428800
+        },
+        "telemetry_max_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 104857600,
+          "default": 10485760
+        }
+      }
     }
   }
 }

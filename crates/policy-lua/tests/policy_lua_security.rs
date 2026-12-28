@@ -752,3 +752,58 @@ fn default_policy_domain_profiles_activate_union_sleep_and_fallback() {
         PinTier::Pinned
     );
 }
+
+#[test]
+fn sandbox_allows_hyphenated_identifiers_in_patterns_and_amortizes_gc_over_many_items() {
+    let script = r#"
+        function classify(item, ctx)
+            -- Literal `plain = true` and escaped `%-` patterns stay allowed; unescaped multi-hyphen patterns are rejected.
+            local _ = string.find(item.id, "my-plugin-name", 1, true)
+            if string.match(item.id, "-leading") == "-leading" then
+                return "excluded"
+            end
+            if string.find(item.id, "my%-plugin%-name") ~= nil then
+                return "pinned"
+            end
+            return "lazy"
+        end
+    "#;
+    let engine = LuaPolicyEngine::from_source(script, &default_cfg()).unwrap();
+
+    // Run >64 classifications to exercise amortized gc_collect() every 32 items.
+    for i in 0..70 {
+        let item = item_with_source(
+            &format!("skill:my-plugin-name:tool-{i}"),
+            "my-plugin-name",
+            100,
+            5,
+        );
+        assert_eq!(
+            engine.evaluate(&item, &sample_ctx(0, 2000)).unwrap(),
+            PinTier::Pinned
+        );
+    }
+
+    let leading = item_with_source("skill:-leading-flag:x", "test", 100, 1);
+    assert_eq!(
+        engine.evaluate(&leading, &sample_ctx(0, 2000)).unwrap(),
+        PinTier::Excluded
+    );
+
+    // ReDoS patterns like (.*)* and a+b+ remain blocked in policy scripts too.
+    for bad_pat in ["(.*)*", "a+b+"] {
+        let bad_script = format!(
+            r#"
+            function classify(item, ctx)
+                string.match(item.id, "{bad_pat}")
+                return "pinned"
+            end
+            "#
+        );
+        let bad_engine = LuaPolicyEngine::from_source(&bad_script, &default_cfg()).unwrap();
+        let err = bad_engine
+            .evaluate(&sample_item(100, 5), &sample_ctx(0, 2000))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicySandboxError);
+    }
+}

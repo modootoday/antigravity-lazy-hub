@@ -1,7 +1,8 @@
 use crate::frontmatter::parse_err;
-use agy_lazy_contracts::{AgyLazyError, McpServerConfig, McpToolDescriptor};
+use agy_lazy_contracts::{AgyLazyError, CacheScope, McpServerConfig, McpToolDescriptor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,6 +145,33 @@ impl SchemaCache {
         now_unix_ms: u64,
         ttl_ms_override: Option<u64>,
     ) -> Result<(), AgyLazyError> {
+        let scope = normalize_cache_scope(cache_scope);
+        let target = self.entry_path(&scope, &server.name);
+        let cacheable_tools: Vec<McpToolDescriptor> = tools
+            .iter()
+            .filter(|t| !matches!(t.cache_scope, Some(CacheScope::None | CacheScope::Session)))
+            .cloned()
+            .collect();
+
+        if cacheable_tools.is_empty() {
+            let removed = match fs::remove_file(&target) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(parse_err(format!(
+                        "failed to remove stale schema cache file '{}': {err}",
+                        target.display()
+                    )));
+                }
+            };
+            if removed {
+                let stamp_path = self.cache_dir.join(INDEX_STAMP_FILENAME);
+                let stamp_payload = format!("{now_unix_ms}:{scope}:{}\n", server.name);
+                write_atomic(&stamp_path, stamp_payload.as_bytes())?;
+            }
+            return Ok(());
+        }
+
         fs::create_dir_all(&self.cache_dir).map_err(|err| {
             parse_err(format!(
                 "failed to create schema cache dir '{}': {err}",
@@ -151,10 +179,9 @@ impl SchemaCache {
             ))
         })?;
 
-        let scope = normalize_cache_scope(cache_scope);
         let ttl_ms = match ttl_ms_override {
             Some(ms) => ms.min(MAX_CACHE_TTL_MS),
-            None => match tools
+            None => match cacheable_tools
                 .iter()
                 .filter_map(|t| t.ttl_ms)
                 .map(|ms| ms.min(MAX_CACHE_TTL_MS))
@@ -172,7 +199,7 @@ impl SchemaCache {
             config_fingerprint: config_fingerprint(&scope, server),
             cached_at_unix_ms: now_unix_ms,
             ttl_ms,
-            tools: tools.to_vec(),
+            tools: cacheable_tools,
         };
 
         let bytes = serde_json::to_vec_pretty(&entry).map_err(|err| {
@@ -182,7 +209,6 @@ impl SchemaCache {
             ))
         })?;
 
-        let target = self.entry_path(&scope, &server.name);
         write_atomic(&target, &bytes)?;
         let stamp_path = self.cache_dir.join(INDEX_STAMP_FILENAME);
         let stamp_payload = format!("{now_unix_ms}:{scope}:{}\n", server.name);
@@ -190,13 +216,77 @@ impl SchemaCache {
     }
 
     fn entry_path(&self, scope: &str, server_name: &str) -> PathBuf {
-        let mut hasher = Sha256::new();
-        hasher.update(scope.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(server_name.as_bytes());
-        let digest = hex::encode(hasher.finalize());
+        let digest = cache_entry_key(scope, server_name);
         self.cache_dir.join(format!("{digest}.json"))
     }
+}
+
+/// Computes the canonical `<sha256>` stem used for a scoped server entry in `SchemaCache`.
+pub fn cache_entry_key(scope: &str, server_name: &str) -> String {
+    let normalized = normalize_cache_scope(scope);
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(server_name.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Deletes orphaned `<sha>.json` cache files in `cache_dir` whose stem is not present in
+/// `valid_keys`, skipping `.server-health.json`, `.index-stamp`, and other dotfiles.
+pub fn prune_orphaned_cache_files(
+    cache_dir: &Path,
+    valid_keys: &BTreeSet<String>,
+) -> Result<usize, AgyLazyError> {
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(parse_err(format!(
+                "failed to read schema cache dir '{}': {err}",
+                cache_dir.display()
+            )));
+        }
+    };
+
+    let mut pruned = 0usize;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            parse_err(format!(
+                "failed to iterate schema cache dir '{}': {err}",
+                cache_dir.display()
+            ))
+        })?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name == crate::health::SERVER_HEALTH_FILENAME
+            || name == INDEX_STAMP_FILENAME
+            || name.starts_with('.')
+        {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::capabilities::is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        if !valid_keys.contains(stem) {
+            fs::remove_file(&path).map_err(|err| {
+                parse_err(format!(
+                    "failed to delete orphaned schema cache file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
 }
 
 /// Derives a deterministic cache scope key (`global`, `workspace`, `workspace:<id>`, or `extra`)

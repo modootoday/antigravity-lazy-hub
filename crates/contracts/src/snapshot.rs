@@ -63,6 +63,8 @@ pub enum ProtectionReason {
     HasHooks,
     HasRules,
     HasAgents,
+    HasCommands,
+    HasWorkflows,
     HasSidecars,
     HasThemes,
     OfficialMarketplace,
@@ -86,6 +88,10 @@ pub struct PluginCapabilitySummary {
     pub has_rules: bool,
     #[serde(default)]
     pub has_agents: bool,
+    #[serde(default)]
+    pub has_commands: bool,
+    #[serde(default)]
+    pub has_workflows: bool,
     #[serde(default)]
     pub has_sidecars: bool,
     #[serde(default)]

@@ -175,6 +175,9 @@ enum Command {
 
     /// Print telemetry JSON report conforming to `schemas/telemetry-report.schema.json`.
     Report {
+        /// Target telemetry scope (`global` or `workspace`).
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
         /// Override turn count used for static vs hybrid baseline accounting.
         #[arg(long)]
         turns: Option<u64>,
@@ -195,6 +198,9 @@ enum Command {
 
     /// Compute or apply session-boundary Exponential-Decay LFU pinning optimizations.
     Optimize {
+        /// Target telemetry and config scope (`global` or `workspace`).
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
         /// Preview the JSON optimization plan without mutating config (default).
         #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
@@ -204,6 +210,22 @@ enum Command {
         /// Override exponential decay half-life in days.
         #[arg(long)]
         half_life_days: Option<f64>,
+        /// Allow demoting IDs that are explicitly listed in `pinning.pinned`.
+        #[arg(long)]
+        demote_explicit: bool,
+    },
+
+    /// Reclaim expired snapshots, orphaned backups/blobs, stale cache/health entries, offloads, and oversized telemetry.
+    Gc {
+        /// Target projection scope (`global` or `workspace`).
+        #[arg(long, value_enum, default_value = "global")]
+        scope: ScopeArg,
+        /// Target Antigravity config directory (defaults to `<workspace>/.agents` or `~/.gemini/config`).
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        /// Preview GC reclamation counts without deleting or modifying any files.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Inspect detected workspace markers or configure the active domain profile.
@@ -586,9 +608,9 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             app.shutdown_transport().await;
             commands::write_json_stdout(&output)
         }
-        Command::Report { turns } => {
+        Command::Report { scope, turns } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let report = commands::run_report(&app, turns)?;
+            let report = commands::run_report(&app, turns, scope.into())?;
             commands::write_json_stdout(&report)
         }
         Command::Audit {
@@ -601,13 +623,39 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             commands::write_json_stdout(&report)
         }
         Command::Optimize {
+            scope,
             dry_run: _,
             apply,
             half_life_days,
+            demote_explicit,
         } => {
             let app = runtime::AppRuntime::load(workspace, cli.config.clone())?;
-            let plan = commands::run_optimize(&app, cli.config, apply, half_life_days)?;
+            let plan = commands::run_optimize(
+                &app,
+                cli.config,
+                apply,
+                half_life_days,
+                scope.into(),
+                demote_explicit,
+            )?;
             commands::write_json_stdout(&plan)
+        }
+        Command::Gc {
+            scope,
+            config_root,
+            dry_run,
+        } => {
+            let global_override = (scope == ScopeArg::Global)
+                .then(|| config_root.clone())
+                .flatten();
+            let app = runtime::AppRuntime::load_with_overrides(
+                workspace,
+                cli.config,
+                None,
+                global_override,
+            )?;
+            let report = commands::run_gc(&app, scope.into(), config_root, dry_run)?;
+            commands::write_json_stdout(&report)
         }
         Command::Profile { detect: _, set } => match set {
             Some(name) => {

@@ -1,7 +1,7 @@
 use crate::frontmatter::parse_err;
 use agy_lazy_contracts::{AgyLazyError, ServerHealthEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -291,6 +291,26 @@ impl ServerHealthStore {
                 }
             })
             .collect()
+    }
+
+    /// Removes recorded failure entries whose server names are not present in `known_servers`,
+    /// returning the count of pruned server entries.
+    pub fn prune_stale_servers(
+        &self,
+        known_servers: &BTreeSet<String>,
+    ) -> Result<usize, AgyLazyError> {
+        if !self.path.exists() {
+            return Ok(0);
+        }
+        let _lock = self.acquire_lock()?;
+        let mut file = self.load_file()?;
+        let before = file.servers.len();
+        file.servers.retain(|name, _| known_servers.contains(name));
+        let pruned = before.saturating_sub(file.servers.len());
+        if pruned > 0 {
+            self.save_file(&file)?;
+        }
+        Ok(pruned)
     }
 }
 

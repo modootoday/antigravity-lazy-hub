@@ -124,6 +124,20 @@ pub trait TelemetrySinkPort: Send + Sync {
     fn load_events(&self) -> Result<Vec<TelemetryEvent>, AgyLazyError>;
 }
 
+/// No-op telemetry sink used when `telemetry.enabled = false`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTelemetrySink;
+
+impl TelemetrySinkPort for NoopTelemetrySink {
+    fn record_event(&self, _event: &TelemetryEvent) -> Result<(), AgyLazyError> {
+        Ok(())
+    }
+
+    fn load_events(&self) -> Result<Vec<TelemetryEvent>, AgyLazyError> {
+        Ok(Vec::new())
+    }
+}
+
 /// Port for listing and reading companion files belonging to a skill (vaulted or on disk).
 pub trait SkillResourcePort: Send + Sync {
     fn read_skill_resource(&self, skill_id: &str, rel_path: &str) -> Result<Vec<u8>, AgyLazyError>;

@@ -211,8 +211,8 @@ fn empty_and_short_history_never_demote_pinned_items() {
     .unwrap();
     assert!(short_plan.recommendations.is_empty());
 
-    // History span = 14d (>= 14d default) -> brand-new 0-call pinned item (last_used_at = None)
-    // is NOT demoted; only previously-used idle pinned items are eligible for demotion.
+    // History span = 14d (>= 14d default) -> demotion guard is open, so never-used pinned item
+    // (`last_used_at = None`) gets `idle_days = history_span_days` (14.0) and is demoted cleanly.
     let full_events = vec![call_event(now - Duration::days(14), "skill:other", true)];
     let full_plan = TelemetryOptimizer::build_plan(&default_input(
         &catalog,
@@ -222,8 +222,15 @@ fn empty_and_short_history_never_demote_pinned_items() {
         1000,
     ))
     .unwrap();
-    assert!(full_plan.recommendations.is_empty());
-    assert_eq!(full_plan.projected_pinned_tokens, 300);
+    assert_eq!(full_plan.recommendations.len(), 1);
+    assert_eq!(full_plan.recommendations[0].id, "skill:core");
+    assert_eq!(
+        full_plan.recommendations[0].action,
+        OptimizationAction::Demote
+    );
+    assert_eq!(full_plan.recommendations[0].last_used_at, None);
+    assert_eq!(full_plan.recommendations[0].idle_days, Some(14.0));
+    assert_eq!(full_plan.projected_pinned_tokens, 0);
 }
 
 #[test]
@@ -436,29 +443,39 @@ fn rejects_invalid_config_parameters() {
 }
 
 #[test]
-fn zero_call_pinned_item_is_never_demoted_even_with_long_history() {
+fn never_used_pinned_item_demotes_when_guard_open_unless_protected() {
     let now = base_time();
-    let catalog = vec![make_item(
-        "skill:brand_new_pinned",
-        CatalogItemKind::Skill,
-        PinTier::Pinned,
-        200,
-    )];
+    let catalog = vec![
+        make_item(
+            "skill:never_used_pinned",
+            CatalogItemKind::Skill,
+            PinTier::Pinned,
+            200,
+        ),
+        make_item(
+            "skill:protected_never_used",
+            CatalogItemKind::Skill,
+            PinTier::Pinned,
+            250,
+        ),
+    ];
     let events = vec![
         call_event(now - Duration::days(30), "skill:other", true),
-        find_event(now - Duration::days(20), &["skill:brand_new_pinned"]),
+        find_event(now - Duration::days(20), &["skill:never_used_pinned"]),
     ];
-    let protected = BTreeSet::new();
+    let mut protected = BTreeSet::new();
+    protected.insert("skill:protected_never_used".to_string());
 
     let plan =
         TelemetryOptimizer::build_plan(&default_input(&catalog, &events, &protected, now, 1000))
             .unwrap();
-    assert!(
-        plan.recommendations.is_empty(),
-        "0-call pinned item must not be demoted: {:?}",
-        plan.recommendations
-    );
-    assert_eq!(plan.projected_pinned_tokens, 200);
+    assert_eq!(plan.recommendations.len(), 1);
+    let rec = &plan.recommendations[0];
+    assert_eq!(rec.id, "skill:never_used_pinned");
+    assert_eq!(rec.action, OptimizationAction::Demote);
+    assert_eq!(rec.last_used_at, None);
+    assert_eq!(rec.idle_days, Some(30.0));
+    assert_eq!(plan.projected_pinned_tokens, 250);
 }
 
 #[test]

@@ -215,11 +215,17 @@ pub fn scan_plugin_capabilities(
             })
         });
 
-        let has_hooks =
-            plugin_dir.join("hooks.json").is_file() || dir_is_non_empty(&plugin_dir.join("hooks"));
+        let has_hooks = plugin_dir.join("hooks.json").is_file()
+            || plugin_dir
+                .join(".antigravity-plugin")
+                .join("hooks.json")
+                .is_file()
+            || dir_is_non_empty(&plugin_dir.join("hooks"));
         let has_rules =
-            plugin_dir.join("rules.md").is_file() || dir_is_non_empty(&plugin_dir.join("rules"));
+            plugin_dir.join("rules.md").is_file() || dir_has_rule_files(&plugin_dir.join("rules"));
         let has_agents = dir_is_non_empty(&plugin_dir.join("agents"));
+        let has_commands = dir_is_non_empty(&plugin_dir.join("commands"));
+        let has_workflows = dir_is_non_empty(&plugin_dir.join("workflows"));
         let has_sidecars = plugin_dir.join("sidecars").is_dir()
             || plugin_json
                 .as_ref()
@@ -331,6 +337,8 @@ pub fn scan_plugin_capabilities(
             has_hooks,
             has_rules,
             has_agents,
+            has_commands,
+            has_workflows,
             has_sidecars,
             has_themes,
             oauth_managed_servers,
@@ -605,6 +613,40 @@ fn dir_is_non_empty(path: &Path) -> bool {
         .ok()
         .and_then(|mut iter| iter.next())
         .is_some()
+}
+
+fn dir_has_rule_files(dir: &Path) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if dir_has_rule_files(&path) {
+                return true;
+            }
+        } else if meta.file_type().is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("mdc"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn count_plugin_skills(skills_dir: &Path) -> usize {
@@ -884,29 +926,39 @@ fn collect_rule_file_bytes_recursive(
 
 /// Computes `(is_model_decision, effective_bytes)` for a rule markdown file.
 /// Rules with leading YAML frontmatter `trigger: model_decision` inject only a single
-/// conditional pointer line (`- file:///...: <description>`) per turn, except `AGENTS.md`
-/// and `GEMINI.md` which Antigravity always loads unconditionally.
+/// conditional pointer line (`- file:///...: <description>`) per turn, `trigger: manual`
+/// contributes `0` static bytes, and `AGENTS.md`/`GEMINI.md` always load unconditionally.
 pub fn measure_rule_file_effective_bytes(path: &Path, raw: &str) -> (bool, u64) {
     if is_always_on_rule_filename(path) {
         return (false, raw.len() as u64);
     }
     let (trigger, description) = extract_rule_frontmatter(raw);
-    if trigger.as_deref() == Some("model_decision") {
-        let desc = description.as_deref().filter(|d| !d.is_empty());
-        let line_len = match desc {
-            Some(d) => format!("- file:///{}: {d}", path.display()).len() as u64,
-            None => 120u64,
-        };
-        (true, line_len)
-    } else {
-        (false, raw.len() as u64)
+    match trigger.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("manual") => (false, 0),
+        Some("model_decision") => {
+            let desc = description.as_deref().filter(|d| !d.is_empty());
+            let line_len = match desc {
+                Some(d) => format!("- file:///{}: {d}", path.display()).len() as u64,
+                None => 120u64,
+            };
+            (true, line_len)
+        }
+        _ => (false, raw.len() as u64),
     }
 }
 
 fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
     let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let normalized = stripped_bom.replace("\r\n", "\n");
-    let Some(rest) = normalized.strip_prefix("---\n") else {
+    let mut trimmed_leading = normalized.as_str();
+    while let Some((first, rest)) = trimmed_leading.split_once('\n') {
+        if first.trim().is_empty() {
+            trimmed_leading = rest;
+        } else {
+            break;
+        }
+    }
+    let Some(rest) = trimmed_leading.strip_prefix("---\n") else {
         return (None, None);
     };
     let lines: Vec<&str> = rest.lines().collect();
@@ -1115,7 +1167,7 @@ fn collect_demotable_rules_recursive(
                 continue;
             }
             let (trigger, _) = extract_rule_frontmatter(&raw);
-            if trigger.as_deref() == Some("model_decision") {
+            if matches!(trigger.as_deref(), Some(t) if !t.eq_ignore_ascii_case("always_on")) {
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(config_root) {

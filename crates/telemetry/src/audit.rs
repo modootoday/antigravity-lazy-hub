@@ -30,7 +30,7 @@ impl PromptAuditCalculator {
     /// (`- <name> (<path>): <description>`).
     pub fn estimate_skill_index_tokens(name: &str, path_hint: &str, description: &str) -> u64 {
         let line = format!("- {name} ({path_hint}): {description}");
-        Self::estimate_bytes_tokens(line.len() as u64).max(1)
+        agy_lazy_contracts::estimate_tokens_conservative(&line).max(1)
     }
 
     /// Conservative `bytes / 3.5` ceiling token estimator matching `agy-lazy` meta-tool accounting.

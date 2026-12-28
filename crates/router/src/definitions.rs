@@ -96,7 +96,7 @@ pub fn meta_tool_definitions() -> Vec<McpToolDefinition> {
 
 /// Conservative upper-bound token estimate: `ceil(bytes / 3.5)`.
 pub fn estimate_tokens_conservative(text: &str) -> u64 {
-    ((text.len() as f64) / 3.5).ceil() as u64
+    agy_lazy_contracts::estimate_tokens_conservative(text)
 }
 
 /// Whitespace/punctuation token estimate counting alphanumeric words and

@@ -1,7 +1,8 @@
 use crate::runtime::{
-    build_policy_engine, default_global_config_dir, is_self_server, load_and_validate_config,
-    load_raw_and_validate_config, resolve_oauth_auth_dir, AppRuntime, DEFAULT_CACHE_REL,
-    DEFAULT_CONFIG_ROOT_REL,
+    build_policy_engine, default_global_config_dir, default_global_config_path,
+    default_workspace_config_path, is_self_server, load_and_validate_config,
+    load_single_config_file, resolve_oauth_auth_dir, resolve_telemetry_path_for_scope, AppRuntime,
+    DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL, DEFAULT_OFFLOAD_REL,
 };
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, AuthServerStatus, CatalogItem,
@@ -10,21 +11,22 @@ use agy_lazy_contracts::{
     McpServerConfig, McpTransportKind, McpTransportPort, OptimizationAction, OptimizationPlan,
     PinTier, ProjectionPlan, ProjectionScope, PromptAuditReport, PromptBudgetBreakdown,
     ProtectionReason, SnapshotManifest, SnapshotSummary, SyncDryRunReport, TelemetryReport,
-    TelemetrySinkPort, TokenHogCategory, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
+    TokenHogCategory, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
 };
 use agy_lazy_discovery::{
-    cache_scope_for_source, current_unix_ms, detect_workspace_markers, discover_direct_skill_dirs,
-    discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
+    cache_entry_key, cache_scope_for_source, current_unix_ms, detect_workspace_markers,
+    discover_direct_skill_dirs, discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
     discover_plugin_rule_demote_targets, discover_plugin_skill_vault_targets,
     is_plugin_manifest_disabled, load_agy_plugin_metadata, measure_plugin_rules_bytes,
     measure_plugin_rules_files, measure_rule_file_effective_bytes, parse_mcp_config_detailed,
-    parse_skill_markdown, read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup,
-    SchemaCache, ServerHealthStore, PLUGIN_MCP_CONFIG_CANDIDATES,
+    parse_skill_markdown, prune_orphaned_cache_files, read_disabled_plugins_from_config,
+    scan_plugin_capabilities, CacheLookup, SchemaCache, ServerHealthStore, INDEX_STAMP_FILENAME,
+    PLUGIN_MCP_CONFIG_CANDIDATES, SERVER_HEALTH_FILENAME,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions, OAuthBroker};
 use agy_lazy_telemetry::{
-    OptimizationInput, PromptAuditCalculator, PromptAuditInput, TelemetryCalculator,
-    TelemetryInput, TelemetryOptimizer,
+    JsonlTelemetrySink, OptimizationInput, PromptAuditCalculator, PromptAuditInput,
+    TelemetryCalculator, TelemetryInput, TelemetryOptimizer,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -751,8 +753,9 @@ pub async fn run_call(
 pub fn run_report(
     app: &AppRuntime,
     turns_override: Option<u64>,
+    scope: ProjectionScope,
 ) -> Result<TelemetryReport, AgyLazyError> {
-    let events = app.telemetry.load_events()?;
+    let (events, _skipped) = app.telemetry_for_scope(scope).load_events_lenient()?;
     let defs = meta_tool_definitions();
     let defs_json = serde_json::to_string(&defs).unwrap_or_else(|_| "[]".to_string());
     let meta_tool_tokens = estimate_tokens_conservative(&defs_json);
@@ -766,6 +769,230 @@ pub fn run_report(
         events: &events,
         generated_at: Utc::now(),
     }))
+}
+
+/// Summary JSON emitted by `agy-lazy gc`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GcReport {
+    pub scope: String,
+    pub dry_run: bool,
+    pub adapter: agy_lazy_adapter::AdapterGcReport,
+    pub offload_files_pruned: usize,
+    pub offload_bytes_reclaimed: u64,
+    pub cache_files_pruned: usize,
+    pub health_entries_pruned: usize,
+    pub telemetry_compacted: bool,
+}
+
+/// Reclaims expired snapshots/backups/blobs, offloads, orphaned schema cache files,
+/// stale server health entries, and oversized telemetry JSONL logs.
+pub fn run_gc(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<GcReport, AgyLazyError> {
+    let storage = app.config.storage.clone().unwrap_or_default();
+    let config_root = app.resolve_config_root(scope, config_root_override.clone())?;
+    let adapter = app.adapter(config_root.clone(), scope);
+    let adapter_report = adapter.gc_storage(storage.history_max_snapshots, dry_run)?;
+
+    let offload_dir = match scope {
+        ProjectionScope::Global => config_root.join(DEFAULT_OFFLOAD_REL),
+        ProjectionScope::Workspace => app.offload_dir.clone(),
+    };
+    let (offload_files_pruned, offload_bytes_reclaimed) = sweep_offload_dir(
+        &offload_dir,
+        storage.offload_ttl_hours,
+        storage.offload_max_bytes,
+        dry_run,
+    )?;
+
+    let cache_dir = if let Some(override_root) = config_root_override {
+        override_root.join(DEFAULT_CACHE_REL)
+    } else {
+        match scope {
+            ProjectionScope::Global => config_root.join(DEFAULT_CACHE_REL),
+            ProjectionScope::Workspace => app.cache_dir(),
+        }
+    };
+    let mut valid_keys: BTreeSet<String> = BTreeSet::new();
+    let mut known_servers: BTreeSet<String> = BTreeSet::new();
+    for server in &app.servers {
+        if source_matches_scope(&server.source, scope) {
+            let cs = cache_scope_for_source(&server.source);
+            valid_keys.insert(cache_entry_key(&cs, &server.name));
+            known_servers.insert(server.name.clone());
+        }
+    }
+
+    let cache_files_pruned = if dry_run {
+        count_orphaned_cache_files(&cache_dir, &valid_keys)
+    } else {
+        prune_orphaned_cache_files(&cache_dir, &valid_keys)?
+    };
+    let health = ServerHealthStore::new(cache_dir);
+    let health_entries_pruned = if dry_run {
+        let now_ms = current_unix_ms();
+        health
+            .list_unhealthy(now_ms)
+            .into_iter()
+            .filter(|e| !known_servers.contains(&e.server_name))
+            .count()
+    } else {
+        health.prune_stale_servers(&known_servers)?
+    };
+
+    let sink = app.telemetry_for_scope(scope);
+    let telemetry_compacted = if dry_run {
+        fs::metadata(sink.path())
+            .map(|m| m.len() > storage.telemetry_max_bytes)
+            .unwrap_or(false)
+    } else {
+        sink.compact_if_oversized(storage.telemetry_max_bytes)?
+    };
+
+    Ok(GcReport {
+        scope: scope.as_str().to_string(),
+        dry_run,
+        adapter: adapter_report,
+        offload_files_pruned,
+        offload_bytes_reclaimed,
+        cache_files_pruned,
+        health_entries_pruned,
+        telemetry_compacted,
+    })
+}
+
+fn count_orphaned_cache_files(cache_dir: &Path, valid_keys: &BTreeSet<String>) -> usize {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name == SERVER_HEALTH_FILENAME || name == INDEX_STAMP_FILENAME || name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        if !valid_keys.contains(stem) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn sweep_offload_dir(
+    offload_dir: &Path,
+    ttl_hours: u64,
+    max_bytes: u64,
+    dry_run: bool,
+) -> Result<(usize, u64), AgyLazyError> {
+    match fs::symlink_metadata(offload_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "refusing to sweep offload dir '{}': path is a symlink, reparse point, or not a directory",
+                        offload_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to inspect offload dir '{}': {err}",
+                    offload_dir.display()
+                ),
+            ));
+        }
+    }
+    let now = std::time::SystemTime::now();
+    let ttl = std::time::Duration::from_secs(ttl_hours.saturating_mul(3600));
+    let mut survivors: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut to_remove: Vec<(PathBuf, u64)> = Vec::new();
+
+    let entries = fs::read_dir(offload_dir).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to read offload dir '{}': {err}",
+                offload_dir.display()
+            ),
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to iterate offload dir '{}': {err}",
+                    offload_dir.display()
+                ),
+            )
+        })?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let expired = now.duration_since(modified).is_ok_and(|age| age > ttl);
+        if expired {
+            to_remove.push((path, size));
+        } else {
+            survivors.push((path, size, modified));
+        }
+    }
+
+    survivors.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut total_bytes: u64 = survivors
+        .iter()
+        .map(|(_, sz, _)| *sz)
+        .fold(0u64, u64::saturating_add);
+    for (path, size, _) in survivors {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        total_bytes = total_bytes.saturating_sub(size);
+        to_remove.push((path, size));
+    }
+
+    let mut pruned = 0usize;
+    let mut reclaimed = 0u64;
+    for (path, size) in to_remove {
+        if !dry_run {
+            fs::remove_file(&path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to remove offload file '{}': {err}", path.display()),
+                )
+            })?;
+        }
+        pruned += 1;
+        reclaimed = reclaimed.saturating_add(size);
+    }
+
+    Ok((pruned, reclaimed))
 }
 
 pub fn run_doctor(
@@ -787,39 +1014,54 @@ pub fn run_doctor(
 
     // 1. Config validation + Lua policy sandbox check.
     let loaded = load_and_validate_config(&workspace, explicit_config);
-    let (config_ok, config_detail, lua_ok, lua_detail, custom_meta_limit, adapter_cfg) =
-        match loaded {
-            Ok(cfg) => {
-                let meta_limit = cfg.config.pinning.max_meta_tool_tokens;
-                let lua_res = build_policy_engine(&cfg.config.lua_policy);
-                let (l_ok, l_msg) = match lua_res {
-                    Ok(_) => (
-                        true,
-                        if cfg.config.lua_policy.script_path.is_some()
-                            && cfg.config.lua_policy.enabled
-                        {
-                            "Lua 5.4 policy script compiled inside sandbox".to_string()
-                        } else {
-                            "Lua 5.4 policy disabled (no script configured)".to_string()
-                        },
-                    ),
-                    Err(err) => (false, err.message),
-                };
-                let msg = match cfg.path {
-                    Some(ref p) => format!("loaded {}", p.display()),
-                    None => "using built-in default configuration".to_string(),
-                };
-                (true, msg, l_ok, l_msg, meta_limit, cfg.config.adapter)
-            }
-            Err(err) => (
-                false,
-                format!("{}: {}", err.code.as_str(), err.message),
-                false,
-                "skipped due to invalid config".to_string(),
-                400,
-                agy_lazy_contracts::AdapterConfig::default(),
-            ),
-        };
+    let (
+        config_ok,
+        config_detail,
+        lua_ok,
+        lua_detail,
+        custom_meta_limit,
+        adapter_cfg,
+        telemetry_log_path,
+    ) = match loaded {
+        Ok(cfg) => {
+            let meta_limit = cfg.config.pinning.max_meta_tool_tokens;
+            let lua_res = build_policy_engine(&cfg.config.lua_policy);
+            let (l_ok, l_msg) = match lua_res {
+                Ok(_) => (
+                    true,
+                    if cfg.config.lua_policy.script_path.is_some() && cfg.config.lua_policy.enabled
+                    {
+                        "Lua 5.4 policy script compiled inside sandbox".to_string()
+                    } else {
+                        "Lua 5.4 policy disabled (no script configured)".to_string()
+                    },
+                ),
+                Err(err) => (false, err.message),
+            };
+            let msg = match cfg.path {
+                Some(ref p) => format!("loaded {}", p.display()),
+                None => "using built-in default configuration".to_string(),
+            };
+            (
+                true,
+                msg,
+                l_ok,
+                l_msg,
+                meta_limit,
+                cfg.config.adapter,
+                cfg.config.telemetry.log_path,
+            )
+        }
+        Err(err) => (
+            false,
+            format!("{}: {}", err.code.as_str(), err.message),
+            false,
+            "skipped due to invalid config".to_string(),
+            400,
+            agy_lazy_contracts::AdapterConfig::default(),
+            None,
+        ),
+    };
     if !config_ok || !lua_ok {
         all_ok = false;
     }
@@ -942,6 +1184,48 @@ pub fn run_doctor(
         "ok": true,
         "open_circuits": open_circuits
     }));
+
+    // 6. Telemetry log health check (size, valid events, skipped corrupt lines).
+    let telemetry_path = resolve_telemetry_path_for_scope(&workspace, &telemetry_log_path, scope);
+    let telemetry_exists = telemetry_path.is_file();
+    let telemetry_size = fs::metadata(&telemetry_path).map(|m| m.len()).unwrap_or(0);
+    let telemetry_check = if telemetry_exists {
+        match JsonlTelemetrySink::new(telemetry_path.clone()).load_events_lenient() {
+            Ok((events, skipped)) => json!({
+                "name": "telemetry",
+                "ok": true,
+                "path": telemetry_path.display().to_string(),
+                "exists": true,
+                "size_bytes": telemetry_size,
+                "event_count": events.len(),
+                "skipped_corrupt_lines": skipped
+            }),
+            Err(err) => json!({
+                "name": "telemetry",
+                "ok": false,
+                "path": telemetry_path.display().to_string(),
+                "exists": true,
+                "size_bytes": telemetry_size,
+                "event_count": 0,
+                "skipped_corrupt_lines": 0,
+                "error": format!("{}: {}", err.code.as_str(), err.message)
+            }),
+        }
+    } else {
+        json!({
+            "name": "telemetry",
+            "ok": true,
+            "path": telemetry_path.display().to_string(),
+            "exists": false,
+            "size_bytes": 0,
+            "event_count": 0,
+            "skipped_corrupt_lines": 0
+        })
+    };
+    if telemetry_check.get("ok").and_then(Value::as_bool) == Some(false) {
+        all_ok = false;
+    }
+    checks.push(telemetry_check);
 
     json!({
         "ok": all_ok,
@@ -1437,15 +1721,24 @@ fn is_valid_backup_filename(name: &str) -> bool {
 /// Builds a session-boundary [`OptimizationPlan`] using Exponential-Decay LFU and,
 /// when `apply` is `true`, updates `pinning.pinned` atomically in the config file
 /// for the next session (never mutating an active MCP server).
+///
+/// Explicitly pinned IDs from `config.pinning.pinned` are protected from demotion unless
+/// `demote_explicit` is `true`.
 pub fn run_optimize(
     app: &AppRuntime,
     explicit_config: Option<PathBuf>,
     apply: bool,
     half_life_days_override: Option<f64>,
+    scope: ProjectionScope,
+    demote_explicit: bool,
 ) -> Result<OptimizationPlan, AgyLazyError> {
-    let events = app.telemetry.load_events()?;
-    let report = run_report(app, None)?;
-    let protected_ids = BTreeSet::new();
+    let (events, _skipped) = app.telemetry_for_scope(scope).load_events_lenient()?;
+    let report = run_report(app, None, scope)?;
+    let protected_ids: BTreeSet<String> = if demote_explicit {
+        BTreeSet::new()
+    } else {
+        app.config.pinning.pinned.iter().cloned().collect()
+    };
     let half_life_days =
         half_life_days_override.unwrap_or(app.config.telemetry.decay_half_life_days);
 
@@ -1463,10 +1756,20 @@ pub fn run_optimize(
     })?;
 
     if apply && !plan.recommendations.is_empty() {
-        let mut loaded = load_raw_and_validate_config(&app.workspace, explicit_config)?;
-        let target_path = loaded
-            .path
-            .unwrap_or_else(|| app.workspace.join(".agy-lazy").join("config.toml"));
+        let target_path = match explicit_config {
+            Some(path) => path,
+            None => match scope {
+                ProjectionScope::Global => default_global_config_path().unwrap_or_else(|| {
+                    default_global_config_dir()
+                        .unwrap_or_else(|| app.workspace.clone())
+                        .join(".agy-lazy")
+                        .join("config.toml")
+                }),
+                ProjectionScope::Workspace => default_workspace_config_path(&app.workspace)
+                    .unwrap_or_else(|| app.workspace.join(".agy-lazy").join("config.toml")),
+            },
+        };
+        let mut loaded = load_single_config_file(Some(target_path.clone()))?;
 
         let demoted: BTreeSet<&str> = plan
             .recommendations
@@ -1541,10 +1844,10 @@ pub fn run_profile_set(
         ));
     }
 
-    let mut loaded = load_raw_and_validate_config(workspace, explicit_config)?;
-    let target_path = loaded
-        .path
+    let target_path = explicit_config
+        .or_else(|| default_workspace_config_path(workspace))
         .unwrap_or_else(|| workspace.join(".agy-lazy").join("config.toml"));
+    let mut loaded = load_single_config_file(Some(target_path.clone()))?;
     let mut profile_cfg = loaded
         .config
         .workspace_profile
@@ -1766,6 +2069,7 @@ fn write_config_atomic(target: &Path, config: &AgyLazyConfig) -> Result<(), AgyL
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agy_lazy_contracts::TelemetrySinkPort;
 
     #[test]
     fn derive_profiles_matches_default_lua_rules() {
@@ -1800,7 +2104,9 @@ mod tests {
 
         let cfg_path = tmp.path().join(".agy-lazy").join("config.toml");
         assert!(cfg_path.is_file());
-        let loaded = load_raw_and_validate_config(tmp.path(), None).unwrap();
+        let loaded =
+            load_single_config_file(Some(tmp.path().join(".agy-lazy").join("config.toml")))
+                .unwrap();
         assert_eq!(
             loaded
                 .config
@@ -1815,7 +2121,15 @@ mod tests {
     fn optimize_dry_run_produces_session_boundary_plan_without_mutating_config() {
         let tmp = tempfile::tempdir().unwrap();
         let app = AppRuntime::load(tmp.path().to_path_buf(), None).unwrap();
-        let plan = run_optimize(&app, None, false, Some(3.5)).unwrap();
+        let plan = run_optimize(
+            &app,
+            None,
+            false,
+            Some(3.5),
+            ProjectionScope::Workspace,
+            false,
+        )
+        .unwrap();
         assert_eq!(plan.half_life_days, 3.5);
         assert_eq!(
             plan.apply_timing,
@@ -1854,11 +2168,11 @@ mod tests {
         let cfg_path = cfg_dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:stale-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n",
+            "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:stale-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
 
-        let app = AppRuntime::load(tmp.path().to_path_buf(), None).unwrap();
+        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path.clone())).unwrap();
         let now = Utc::now();
         // Seed old event so demotion guard opens (> 14 days span).
         app.telemetry
@@ -1882,14 +2196,22 @@ mod tests {
                 .unwrap();
         }
 
-        let plan = run_optimize(&app, None, true, None).unwrap();
+        let plan = run_optimize(
+            &app,
+            Some(cfg_path.clone()),
+            true,
+            None,
+            ProjectionScope::Workspace,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             plan.apply_timing,
             agy_lazy_contracts::ApplyTiming::SessionBoundary
         );
         assert!(plan.recommendations.len() >= 2);
 
-        let updated = load_raw_and_validate_config(tmp.path(), None).unwrap();
+        let updated = load_single_config_file(Some(cfg_path)).unwrap();
         assert!(updated
             .config
             .pinning
@@ -2206,5 +2528,219 @@ mod tests {
             !proxied_servers.contains("excl-srv"),
             "pre-cached protected-plugin server must never be proxied: {proxied_servers:?}"
         );
+    }
+
+    #[test]
+    fn optimize_protects_explicit_pinned_unless_demote_explicit_is_set() {
+        use agy_lazy_contracts::TelemetryEvent;
+        use chrono::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        let skill_dir = tmp.path().join(".agents").join("skills").join("keep-me");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: keep-me\ndescription: Explicitly pinned.\n---\n# Keep\n",
+        )
+        .unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:keep-me\"]\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path.clone())).unwrap();
+        app.telemetry
+            .record_event(&TelemetryEvent::Call {
+                timestamp: Utc::now() - Duration::days(20),
+                id: "skill:keep-me".to_string(),
+                latency_ms: 1,
+                spawned_cold: false,
+                ok: true,
+            })
+            .unwrap();
+
+        let protected_plan = run_optimize(
+            &app,
+            Some(cfg_path.clone()),
+            false,
+            None,
+            ProjectionScope::Workspace,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !protected_plan
+                .recommendations
+                .iter()
+                .any(|r| r.id == "skill:keep-me" && r.action == OptimizationAction::Demote),
+            "explicitly pinned item must be protected by default: {protected_plan:?}"
+        );
+
+        let demote_plan = run_optimize(
+            &app,
+            Some(cfg_path),
+            false,
+            None,
+            ProjectionScope::Workspace,
+            true,
+        )
+        .unwrap();
+        assert!(
+            demote_plan
+                .recommendations
+                .iter()
+                .any(|r| r.id == "skill:keep-me" && r.action == OptimizationAction::Demote),
+            "expected demotion when demote_explicit = true: {demote_plan:?}"
+        );
+    }
+
+    #[test]
+    fn run_gc_dry_run_and_live_reclaim_offload_cache_health_and_telemetry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let cfg_dir = ws.join(".agy-lazy");
+        let offload_dir = cfg_dir.join("offload");
+        let cache_dir = cfg_dir.join("cache");
+        let snap_dir = ws.join(".agents").join(".agy-lazy").join("snapshots");
+        fs::create_dir_all(&offload_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let offload_file = offload_dir.join("huge.json");
+        fs::write(&offload_file, vec![b'a'; 1_200_000]).unwrap();
+        let orphan_cache = cache_dir.join("deadbeef0000.json");
+        fs::write(&orphan_cache, b"{}").unwrap();
+        let health = ServerHealthStore::new(cache_dir.clone());
+        health
+            .record_failure("ghost-server", "boom", current_unix_ms(), 2, 1800)
+            .unwrap();
+
+        let tel_path = cfg_dir.join("telemetry.jsonl");
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "event": "find",
+                "timestamp": Utc::now().to_rfc3339(),
+                "query": "x".repeat(200),
+                "returned_ids": [],
+                "estimated_tokens": 50
+            }))
+            .unwrap()
+        );
+        fs::write(&tel_path, line.repeat(300)).unwrap();
+        assert!(fs::metadata(&tel_path).unwrap().len() > 65_536);
+
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load(ws.clone(), Some(cfg_path.clone())).unwrap();
+        let dry = run_gc(&app, ProjectionScope::Workspace, None, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.offload_files_pruned, 1);
+        assert_eq!(dry.offload_bytes_reclaimed, 1_200_000);
+        assert_eq!(dry.cache_files_pruned, 1);
+        assert_eq!(dry.health_entries_pruned, 1);
+        assert!(dry.telemetry_compacted);
+        assert!(offload_file.exists());
+        assert!(orphan_cache.exists());
+
+        let live = run_gc(&app, ProjectionScope::Workspace, None, false).unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.offload_files_pruned, 1);
+        assert_eq!(live.cache_files_pruned, 1);
+        assert_eq!(live.health_entries_pruned, 1);
+        assert!(live.telemetry_compacted);
+        assert!(!offload_file.exists());
+        assert!(!orphan_cache.exists());
+        assert!(health.list_unhealthy(current_unix_ms()).is_empty());
+        assert!(fs::metadata(&tel_path).unwrap().len() <= 65_536);
+
+        // Doctor telemetry check reports valid event count + skipped corrupt lines.
+        fs::write(&tel_path, format!("{line}{{bad-json\n")).unwrap();
+        let doctor = run_doctor(ws, Some(cfg_path), ProjectionScope::Workspace, None);
+        let tel_check = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "telemetry")
+            .unwrap();
+        assert_eq!(tel_check["ok"], json!(true));
+        assert_eq!(tel_check["exists"], json!(true));
+        assert_eq!(tel_check["event_count"], json!(1));
+        assert_eq!(tel_check["skipped_corrupt_lines"], json!(1));
+        assert!(tel_check["size_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn run_gc_scopes_offload_dir_and_refuses_non_directory_offload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let ws_offload = ws.join(".agy-lazy").join("offload");
+        let global_root = tmp.path().join("global");
+        let global_offload = global_root.join(DEFAULT_OFFLOAD_REL);
+        fs::create_dir_all(&ws_offload).unwrap();
+        fs::create_dir_all(&global_offload).unwrap();
+        fs::create_dir_all(ws.join(".agents").join(".agy-lazy").join("snapshots")).unwrap();
+        fs::create_dir_all(global_root.join(".agy-lazy").join("snapshots")).unwrap();
+
+        let ws_file = ws_offload.join("ws.json");
+        fs::write(&ws_file, vec![b'w'; 1_200_000]).unwrap();
+        let global_file = global_offload.join("global.json");
+        fs::write(&global_file, vec![b'g'; 1_200_000]).unwrap();
+
+        let cfg_path = ws.join(".agy-lazy").join("config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
+        )
+        .unwrap();
+
+        let app = AppRuntime::load_with_overrides(
+            ws.clone(),
+            Some(cfg_path),
+            None,
+            Some(global_root.clone()),
+        )
+        .unwrap();
+        let global_gc = run_gc(
+            &app,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(global_gc.offload_files_pruned, 1);
+        assert!(!global_file.exists());
+        assert!(
+            ws_file.exists(),
+            "global gc must not sweep workspace offload"
+        );
+
+        // Regular file in place of offload dir fails closed with PolicyDenied.
+        let file_offload = tmp.path().join("not-a-dir");
+        fs::write(&file_offload, b"x").unwrap();
+        let err = sweep_offload_dir(&file_offload, 24, 1_048_576, false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+
+        // Symlink in place of offload dir fails closed with PolicyDenied (when OS permits symlink creation).
+        let target_dir = tmp.path().join("real-offload");
+        let link_offload = tmp.path().join("link-offload");
+        fs::create_dir_all(&target_dir).unwrap();
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&target_dir, &link_offload);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_dir(&target_dir, &link_offload);
+        if symlink_res.is_ok() {
+            let err = sweep_offload_dir(&link_offload, 24, 1_048_576, false).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PolicyDenied);
+        }
     }
 }

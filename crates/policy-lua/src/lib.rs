@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 pub use pipeline::{
-    LuaPipelineExecutor, PipelineLimits, PipelineResult, DEFAULT_PIPELINE_MAX_CALLS,
+    CallOptions, LuaPipelineExecutor, PipelineLimits, PipelineResult, DEFAULT_PIPELINE_MAX_CALLS,
     DEFAULT_PIPELINE_MAX_RESULT_BYTES, DEFAULT_PIPELINE_MAX_VALUE_DEPTH, MAX_PIPELINE_MAX_CALLS,
     MAX_PIPELINE_MAX_RESULT_BYTES, MAX_PIPELINE_MAX_VALUE_DEPTH,
 };

@@ -420,14 +420,9 @@ impl CatalogDiscoveryPort for AntigravityDiscovery {
     }
 }
 
-/// Deterministic token estimator (`ceil(chars / 4)`) for catalog items.
+/// Conservative upper-bound token estimator (`ceil(utf8_bytes / 3.5)`) for catalog items.
 pub fn estimate_tokens(text: &str) -> u64 {
-    let chars = text.chars().count();
-    if chars == 0 {
-        0
-    } else {
-        chars.div_ceil(4) as u64
-    }
+    agy_lazy_contracts::estimate_tokens_conservative(text)
 }
 
 /// Returns `true` when an MCP server entry points back to `agy-lazy` itself, preventing

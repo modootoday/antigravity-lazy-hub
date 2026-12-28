@@ -160,10 +160,15 @@ impl TelemetryOptimizer {
                         "idle_days",
                         &item.id,
                     )?),
-                    None => None,
+                    None => match history_span_days {
+                        Some(span) => {
+                            Some(ensure_finite_non_negative(span, "idle_days", &item.id)?)
+                        }
+                        None => None,
+                    },
                 };
 
-                let Some(days) = last_used_at.and(idle_days) else {
+                let Some(days) = idle_days else {
                     continue;
                 };
                 if days < input.demote_after_idle_days

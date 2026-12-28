@@ -5,9 +5,17 @@ use crate::sandbox::{
 use agy_lazy_contracts::{AgyLazyError, ErrorCode, LuaPolicyConfig};
 use mlua::{ChunkMode, Lua, Table, Value};
 use serde_json::{Map, Number, Value as JsonValue};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Optional per-call execution overrides passed as the 3rd argument to `call`/`try_call`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallOptions {
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
 
 pub const DEFAULT_PIPELINE_MAX_CALLS: usize = 16;
 pub const MAX_PIPELINE_MAX_CALLS: usize = 64;
@@ -93,8 +101,9 @@ pub struct PipelineResult {
 ///
 /// Each call to [`LuaPipelineExecutor::execute`] creates a fresh VM with the same
 /// stripped stdlib, forbidden globals, instruction hook, and memory limit as
-/// [`crate::LuaPolicyEngine`], injects read-only `input` and a single host function
-/// `call(id, args)`, and drops the VM upon return to prevent cross-call state leakage.
+/// [`crate::LuaPolicyEngine`], injects read-only `input` and host functions
+/// `call(id, args, opts)` and `try_call(id, args, opts)`, and drops the VM upon
+/// return to prevent cross-call state leakage.
 #[derive(Debug, Clone)]
 pub struct LuaPipelineExecutor {
     limits: PipelineLimits,
@@ -134,7 +143,7 @@ impl LuaPipelineExecutor {
         mut dispatcher: F,
     ) -> Result<PipelineResult, AgyLazyError>
     where
-        F: FnMut(String, JsonValue) -> Result<JsonValue, AgyLazyError>,
+        F: FnMut(String, JsonValue, CallOptions) -> Result<JsonValue, AgyLazyError>,
     {
         self.limits.validate()?;
         if script.trim().is_empty() {
@@ -165,55 +174,72 @@ impl LuaPipelineExecutor {
         let max_depth = self.limits.max_value_depth;
         let max_result_bytes = self.limits.max_result_bytes;
         let readonly_key = &vm.readonly_metatable;
+        let dispatcher_cell = RefCell::new(&mut dispatcher);
 
         vm.instructions_used.store(0, Ordering::Relaxed);
 
         let eval_result: mlua::Result<JsonValue> = vm.lua.scope(|scope| {
             let calls_counter = Arc::clone(&calls_made);
-            let call_fn = scope.create_function_mut(
-                move |lua, (id, args): (String, Option<Value>)| -> mlua::Result<Value> {
-                    if id.trim().is_empty() {
-                        return Err(mlua::Error::RuntimeError(
-                            "call(id, args): id must be a non-empty string".to_string(),
-                        ));
-                    }
-
-                    // Increment before dispatching so failed calls also count toward the cap.
-                    let prev = calls_counter.fetch_add(1, Ordering::Relaxed);
-                    if prev >= max_calls {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "pipeline call limit exceeded ({max_calls})"
-                        )));
-                    }
-
-                    let args_json = match args {
-                        None | Some(Value::Nil) => JsonValue::Object(Map::new()),
-                        Some(val) => {
-                            let mut visited = HashSet::new();
-                            let mut bytes_used = 0usize;
-                            lua_to_json(
-                                lua,
-                                readonly_key,
-                                &val,
-                                0,
-                                max_depth,
-                                max_result_bytes,
-                                &mut visited,
-                                &mut bytes_used,
-                            )
-                            .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?
-                        }
-                    };
-
-                    let response = dispatcher(id, args_json)
-                        .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
+            let call_disp = &dispatcher_cell;
+            let call_fn = scope.create_function(
+                move |lua,
+                      (id, args, opts): (String, Option<Value>, Option<Value>)|
+                      -> mlua::Result<Value> {
+                    let response = dispatch_pipeline_call(
+                        lua,
+                        readonly_key,
+                        &calls_counter,
+                        max_calls,
+                        max_depth,
+                        max_result_bytes,
+                        call_disp,
+                        id,
+                        args,
+                        opts,
+                    )?
+                    .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
 
                     json_to_lua(lua, None, &response, 0, max_depth)
                         .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))
                 },
             )?;
 
+            let try_calls_counter = Arc::clone(&calls_made);
+            let try_call_disp = &dispatcher_cell;
+            let try_call_fn = scope.create_function(
+                move |lua,
+                      (id, args, opts): (String, Option<Value>, Option<Value>)|
+                      -> mlua::Result<(bool, Value)> {
+                    match dispatch_pipeline_call(
+                        lua,
+                        readonly_key,
+                        &try_calls_counter,
+                        max_calls,
+                        max_depth,
+                        max_result_bytes,
+                        try_call_disp,
+                        id,
+                        args,
+                        opts,
+                    )? {
+                        Ok(response) => {
+                            let val = json_to_lua(lua, None, &response, 0, max_depth)
+                                .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
+                            Ok((true, val))
+                        }
+                        Err(err) => {
+                            let err_tbl = lua.create_table()?;
+                            err_tbl.set("code", err.code.as_str())?;
+                            err_tbl.set("message", err.message.as_str())?;
+                            err_tbl.set("retryable", err.retryable)?;
+                            Ok((false, Value::Table(err_tbl)))
+                        }
+                    }
+                },
+            )?;
+
             vm.lua.globals().raw_set("call", call_fn)?;
+            vm.lua.globals().raw_set("try_call", try_call_fn)?;
 
             let returned: Value = vm
                 .lua
@@ -279,6 +305,139 @@ impl LuaPipelineExecutor {
             calls_made: total_calls,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pipeline_call<F>(
+    lua: &Lua,
+    readonly_key: &mlua::RegistryKey,
+    calls_counter: &Arc<AtomicUsize>,
+    max_calls: usize,
+    max_depth: usize,
+    max_result_bytes: usize,
+    dispatcher_cell: &RefCell<&mut F>,
+    id: String,
+    args: Option<Value>,
+    opts: Option<Value>,
+) -> mlua::Result<Result<JsonValue, AgyLazyError>>
+where
+    F: FnMut(String, JsonValue, CallOptions) -> Result<JsonValue, AgyLazyError>,
+{
+    if id.trim().is_empty() {
+        return Err(mlua::Error::RuntimeError(
+            "call(id, args, opts): id must be a non-empty string".to_string(),
+        ));
+    }
+
+    // Increment before dispatching so failed calls also count toward the cap.
+    let prev = calls_counter.fetch_add(1, Ordering::Relaxed);
+    if prev >= max_calls {
+        return Err(mlua::Error::RuntimeError(format!(
+            "pipeline call limit exceeded ({max_calls})"
+        )));
+    }
+
+    let args_json = match args {
+        None | Some(Value::Nil) => JsonValue::Object(Map::new()),
+        Some(val) => {
+            let mut visited = HashSet::new();
+            let mut bytes_used = 0usize;
+            lua_to_json(
+                lua,
+                readonly_key,
+                &val,
+                0,
+                max_depth,
+                max_result_bytes,
+                &mut visited,
+                &mut bytes_used,
+            )
+            .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?
+        }
+    };
+
+    let call_opts = parse_call_options(lua, readonly_key, opts)?;
+    let mut disp = dispatcher_cell.try_borrow_mut().map_err(|_| {
+        mlua::Error::RuntimeError("re-entrant pipeline dispatcher invocation".to_string())
+    })?;
+    Ok((**disp)(id, args_json, call_opts))
+}
+
+fn parse_call_options(
+    lua: &Lua,
+    readonly_key: &mlua::RegistryKey,
+    opts: Option<Value>,
+) -> mlua::Result<CallOptions> {
+    let Some(val) = opts else {
+        return Ok(CallOptions::default());
+    };
+    if matches!(val, Value::Nil) {
+        return Ok(CallOptions::default());
+    }
+    let Value::Table(tbl) = val else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "call(id, args, opts): opts must be a table, got {}",
+            val.type_name()
+        )));
+    };
+    let backing = resolve_readonly_backing(lua, readonly_key, &tbl)
+        .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
+    let mut parsed = CallOptions::default();
+
+    for pair in backing.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        let Value::String(k_str) = k else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "call opts keys must be strings, got {}",
+                k.type_name()
+            )));
+        };
+        let key_name = k_str.to_str()?;
+        match &*key_name {
+            "cwd" => match v {
+                Value::Nil => parsed.cwd = None,
+                Value::String(s) => {
+                    let cwd = s.to_str()?.to_owned();
+                    if cwd.trim().is_empty() {
+                        return Err(mlua::Error::RuntimeError(
+                            "call opts.cwd must not be empty".to_string(),
+                        ));
+                    }
+                    parsed.cwd = Some(cwd);
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "call opts.cwd must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            },
+            "timeout_ms" => match v {
+                Value::Nil => parsed.timeout_ms = None,
+                Value::Integer(i) => {
+                    if i <= 0 {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "call opts.timeout_ms must be > 0, got {i}"
+                        )));
+                    }
+                    parsed.timeout_ms = Some(i as u64);
+                }
+                other => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "call opts.timeout_ms must be an integer, got {}",
+                        other.type_name()
+                    )));
+                }
+            },
+            other => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "unknown call option `{other}`"
+                )));
+            }
+        }
+    }
+
+    Ok(parsed)
 }
 
 fn unwrap_pipeline_error(err: &mlua::Error) -> AgyLazyError {

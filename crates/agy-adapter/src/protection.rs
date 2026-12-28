@@ -54,6 +54,12 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
             if cap.has_agents {
                 reasons.insert(ProtectionReason::HasAgents);
             }
+            if cap.has_commands {
+                reasons.insert(ProtectionReason::HasCommands);
+            }
+            if cap.has_workflows {
+                reasons.insert(ProtectionReason::HasWorkflows);
+            }
             if cap.has_sidecars {
                 reasons.insert(ProtectionReason::HasSidecars);
             }

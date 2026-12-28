@@ -1,5 +1,6 @@
 use crate::definitions::{
-    meta_tool_definitions, McpToolDefinition, META_TOOL_CALL, META_TOOL_FIND, META_TOOL_INSPECT,
+    estimate_tokens_conservative, meta_tool_definitions, McpToolDefinition, META_TOOL_CALL,
+    META_TOOL_FIND, META_TOOL_INSPECT,
 };
 use crate::output_guard::{truncate_chars, OutputGuard};
 use agy_lazy_contracts::{
@@ -172,19 +173,9 @@ impl MetaToolRouter {
             .items
             .iter()
             .map(|item| {
-                let base = item
-                    .estimated_tokens
-                    .unwrap_or_else(|| estimate_str_tokens(&item.summary));
-                let schema_tokens = item
-                    .input_schema
-                    .as_ref()
-                    .map(|s| {
-                        serde_json::to_string(s)
-                            .map(|txt| estimate_str_tokens(&txt))
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0);
-                base + schema_tokens
+                serde_json::to_string(item)
+                    .map(|serialized| estimate_tokens_conservative(&serialized))
+                    .unwrap_or_else(|_| estimate_tokens_conservative(&item.summary))
             })
             .sum();
         let returned_ids = output.items.iter().map(|i| i.id.clone()).collect();
@@ -938,7 +929,7 @@ fn bound_json_object(value: Value, max_chars: usize) -> (Map<String, Value>, boo
 }
 
 fn estimate_str_tokens(text: &str) -> u64 {
-    ((text.len() as f64) / 3.5).ceil() as u64
+    estimate_tokens_conservative(text)
 }
 
 fn non_empty_option(s: String) -> Option<String> {
@@ -2005,6 +1996,59 @@ mod tests {
                 assert_eq!(*latency_ms, 17);
                 assert!(*spawned_cold);
                 assert!(!ok);
+            }
+            other => panic!("unexpected telemetry event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn find_telemetry_uses_serialized_result_tokens_not_full_body_estimate() {
+        let huge_body_item = CatalogItem::from_skill(
+            SkillDescriptor {
+                id: "skill:demo/huge".to_string(),
+                name: "huge".to_string(),
+                source: "global".to_string(),
+                summary: "short summary".to_string(),
+                description: "Short description".to_string(),
+                body: "x".repeat(100_000),
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 50_000,
+            },
+            PinTier::Lazy,
+        );
+        let telemetry = Arc::new(MockTelemetry::default());
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(vec![huge_body_item])),
+            Arc::new(MockTransport::new(false)),
+            telemetry.clone(),
+            vec![],
+            30_000,
+        );
+
+        let found = router
+            .find(LazyFindInput {
+                query: "huge".to_string(),
+                kind: LazyFindKind::All,
+                source: None,
+                limit: 5,
+                cursor: None,
+                include_schema: false,
+            })
+            .expect("find ok");
+        assert_eq!(found.items.len(), 1);
+        let expected_tokens =
+            estimate_tokens_conservative(&serde_json::to_string(&found.items[0]).unwrap());
+        assert!(expected_tokens < 200);
+
+        let events = telemetry.load_events().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TelemetryEvent::Find {
+                estimated_tokens, ..
+            } => {
+                assert_eq!(*estimated_tokens, expected_tokens);
+                assert!(*estimated_tokens < 200);
             }
             other => panic!("unexpected telemetry event: {other:?}"),
         }

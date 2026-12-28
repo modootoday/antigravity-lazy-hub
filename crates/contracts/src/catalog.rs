@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Unified conservative upper-bound token estimator: `ceil(utf8_bytes / 3.5)`.
+pub fn estimate_tokens_conservative(text: &str) -> u64 {
+    ((text.len() as u64).saturating_mul(10)).div_ceil(35)
+}
+
 /// Kind of indexed catalog entry matching `schemas/meta-tools.schema.json#/$defs/itemKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
