@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
+First stable pre-1.0 release (**immutable promotion of verified `v0.1.0-rc.16`**, zero functional code changes) per [[sot:agy-lazy/versioning-and-release]].
+
+### Highlights
+- **Hybrid Lazy-Loading Core & 3 Unified Meta-Tools:** Bounded-context Rust workspace (`#![forbid(unsafe_code)]`, `#![deny(warnings, dead_code, unused_imports, deprecated)]`) exposing `lazy_find`, `lazy_inspect`, and `lazy_call` within `< 400` static prompt tokens (`288` live), backed by `BM25F` + TDWA 256-dim dense vectors + `RRF (k=60)`, `OutputGuard`, and sandboxed Lua 5.4 `pipeline` execution.
+- **Non-Destructive Antigravity Adapter & Content-Addressed Snapshots:** `SNAPSHOT_MANIFEST_VERSION = 2` with pure `vault/blobs/<sha256>` storage (Zero-Legacy verified), timestamped history restore (`restore --list` / `restore --snapshot <id>`), surgical sub-plugin skill vaulting, reversible `trigger: model_decision` plugin rule demotion (`AGENTS.md`/`GEMINI.md` exempted), verified-indexable sub-plugin MCP proxying, and official marketplace protection.
+- **3-Layer Zero-Drop HMR MCP Launcher:** Keeps Antigravity's stdio pipe open across binary upgrades, plugin updates, `inventory.json` / `.index-stamp` changes, and self-reloading HMR updates with drain-time `initialize` queuing, post-swap respawn recovery, duplicate response suppression, and manual HTTPS redirect verification.
+- **Symmetric `agy-lazy plugin` CLI & Read-Only `SessionStart` Drift Hook:** Mirrors `agy plugin` (`install`, `uninstall`, `list`, `enable`, `disable`, `import`, `validate`, `status`) with strict arg-injection guards, one-step absorption, self-plugin protections, and a fail-open `SessionStart` hook supporting native-first Windows `.exe`/`.cmd` (`ComSpec /d /s /c`) and 2-level SemVer-sorted multi-OS launcher caches.
+- **OAuth 2.1 + PKCE Broker, Telemetry & Audit:** Pure-Rust OAuth 2.1 + PKCE (`S256`) broker, scope-partitioned `SchemaCache` v2 with persistent circuit breaking, Exponential-Decay LFU `optimize`, and `audit` per-turn prompt / KV-Cache token accounting.
+
+### Verification (Promoted from `v0.1.0-rc.16`)
+- `specfold --no-local check` & `specfold check --guards`: `0 error(s), 0 warning(s)` (34/34 docs)
+- Draft 2020-12 JSON Schemas: `7/7 OK`
+- `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`: `212 passed, 0 failed`
+- `node --test tests/plugin-bootstrap.test.mjs wrappers/node/test/wrapper.test.mjs`: `43/43 pass`
+- Independent `RC16 Delta Verifier` (`pro`): `VERDICT: PASS` (`FINDINGS: NONE`)
+- Live workstation verification: `blobs=429, non_blobs=0`, `doctor --scope global` (`ok: true`), `plugin status --scope global` (`has_drift: false`), `SessionStart` hook (`{}`, `exit=0`).
+
 ## [0.1.0-rc.16] - 2026-12-28
 
 Sixteenth prerelease candidate closing every finding from the `v0.1.0-rc.15` independent delta audit ahead of immutable promotion to `v0.1.0`.
