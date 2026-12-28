@@ -1440,3 +1440,182 @@ fn bounded_usage_boost_breaks_ties_for_hot_tools_without_overriding_rank_deltas(
     assert_eq!(ranked.items[1].id, "mcp:srv:secondary_panel");
     assert!(ranked.items[0].score > ranked.items[1].score);
 }
+
+#[test]
+fn cursor_rejects_stale_catalog_epoch_on_add_remove_or_update() {
+    let build_base_items = || {
+        (0..5)
+            .map(|i| {
+                make_skill(
+                    &format!("skill:ep-{i}"),
+                    &format!("ep-{i}"),
+                    "workspace",
+                    "Epoch pagination skill",
+                    &["epoch"],
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut reg_v1 = CatalogRegistry::new();
+    for item in build_base_items() {
+        reg_v1.upsert(item);
+    }
+    let epoch_v1 = reg_v1.catalog_epoch();
+
+    let req = LazyFindInput {
+        query: "epoch".to_string(),
+        kind: LazyFindKind::All,
+        source: None,
+        limit: 2,
+        cursor: None,
+        include_schema: false,
+    };
+    let page1 = reg_v1.search(&req);
+    assert_eq!(page1.total, 5);
+    assert!(page1.truncated);
+    let cursor_v1 = page1.next_cursor.expect("page 1 cursor");
+
+    // Matching catalog v1 continues paginating cleanly.
+    let page2 = reg_v1.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req.clone()
+    });
+    assert_eq!(page2.items.len(), 2);
+    assert!(page2.truncated);
+
+    // Reloading identical items in reversed insertion order produces the same epoch
+    // and keeps the cursor valid.
+    let mut reg_reloaded = CatalogRegistry::new();
+    for item in build_base_items().into_iter().rev() {
+        reg_reloaded.upsert(item);
+    }
+    assert_eq!(reg_reloaded.catalog_epoch(), epoch_v1);
+    let reloaded_page2 = reg_reloaded.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req.clone()
+    });
+    assert_eq!(reloaded_page2.items.len(), 2);
+
+    // Adding an item changes epoch and rejects cursor from catalog v1.
+    let mut reg_added = reg_v1.clone();
+    reg_added.upsert(make_skill(
+        "skill:ep-added",
+        "ep-added",
+        "workspace",
+        "Epoch pagination skill",
+        &["epoch"],
+    ));
+    assert_ne!(reg_added.catalog_epoch(), epoch_v1);
+    let stale_after_add = reg_added.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req.clone()
+    });
+    assert!(stale_after_add.items.is_empty());
+    assert!(!stale_after_add.truncated);
+    assert!(stale_after_add.next_cursor.is_none());
+
+    // Updating an item (e.g. token count or summary) changes epoch and rejects cursor.
+    let mut reg_updated = reg_v1.clone();
+    let mut updated = make_skill(
+        "skill:ep-0",
+        "ep-0",
+        "workspace",
+        "Epoch pagination skill",
+        &["epoch"],
+    );
+    updated.estimated_tokens += 42;
+    reg_updated.upsert(updated);
+    assert_ne!(reg_updated.catalog_epoch(), epoch_v1);
+    let stale_after_update = reg_updated.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req.clone()
+    });
+    assert!(stale_after_update.items.is_empty());
+    assert!(!stale_after_update.truncated);
+    assert!(stale_after_update.next_cursor.is_none());
+
+    // Updating only search_hits also changes epoch and rejects cursor.
+    let mut reg_hits = reg_v1.clone();
+    let mut hits_item = make_skill(
+        "skill:ep-1",
+        "ep-1",
+        "workspace",
+        "Epoch pagination skill",
+        &["epoch"],
+    );
+    hits_item.search_hits = 7;
+    reg_hits.upsert(hits_item);
+    assert_ne!(reg_hits.catalog_epoch(), epoch_v1);
+    let stale_after_hits = reg_hits.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req.clone()
+    });
+    assert!(stale_after_hits.items.is_empty());
+    assert!(stale_after_hits.next_cursor.is_none());
+
+    // Reloading without an item (removal) changes epoch and rejects cursor.
+    let mut reg_removed = CatalogRegistry::new();
+    for item in build_base_items().into_iter().skip(1) {
+        reg_removed.upsert(item);
+    }
+    assert_ne!(reg_removed.catalog_epoch(), epoch_v1);
+    let stale_after_remove = reg_removed.search(&LazyFindInput {
+        cursor: Some(cursor_v1.clone()),
+        ..req
+    });
+    assert!(stale_after_remove.items.is_empty());
+    assert!(!stale_after_remove.truncated);
+    assert!(stale_after_remove.next_cursor.is_none());
+
+    // Changing only MCP tool input_schema / term-frequency distribution updates epoch.
+    let mut reg_schema_a = reg_v1.clone();
+    let mut t_a = make_tool("mcp:srv:s1", "srv", "s1", "workspace", "Schema tool", &[]);
+    t_a.input_schema = Some(json!({
+        "type": "object",
+        "properties": {"alpha": {"description": "alpha beta"}}
+    }));
+    reg_schema_a.upsert(t_a);
+    let epoch_schema_a = reg_schema_a.catalog_epoch();
+
+    let mut reg_schema_b = reg_v1.clone();
+    let mut t_b = make_tool("mcp:srv:s1", "srv", "s1", "workspace", "Schema tool", &[]);
+    t_b.input_schema = Some(json!({
+        "type": "object",
+        "properties": {"alpha": {"description": "beta beta"}}
+    }));
+    reg_schema_b.upsert(t_b);
+    assert_ne!(reg_schema_a.catalog_epoch(), reg_schema_b.catalog_epoch());
+    assert_ne!(epoch_schema_a, epoch_v1);
+
+    // Installing/clearing an embeddings pack updates epoch.
+    let mut vec_a = vec![0.0f32; 32];
+    vec_a[0] = 1.0;
+    let pack = agy_lazy_registry::EmbeddingsPack::from_json_str(
+        &json!({
+            "version": 1,
+            "model": "epoch-test-32",
+            "dimensions": 32,
+            "normalized": true,
+            "items": {"skill:ep-1": vec_a}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut reg_emb = reg_v1.clone();
+    reg_emb.set_embeddings_pack(pack);
+    assert_ne!(reg_emb.catalog_epoch(), epoch_v1);
+    reg_emb.clear_embeddings_pack();
+    assert_eq!(reg_emb.catalog_epoch(), epoch_v1);
+
+    // Changing RetrievalConfig updates epoch.
+    let mut reg_cfg = CatalogRegistry::with_retrieval_config(agy_lazy_contracts::RetrievalConfig {
+        rrf_k: 42,
+        ..agy_lazy_contracts::RetrievalConfig::default()
+    });
+    for item in build_base_items() {
+        reg_cfg.upsert(item);
+    }
+    assert_ne!(reg_cfg.catalog_epoch(), epoch_v1);
+    let _ = cursor_v1;
+}

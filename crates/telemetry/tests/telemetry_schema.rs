@@ -309,3 +309,108 @@ fn audit_skill_index_tokens_matches_contracts_conservative_estimator() {
         estimate_tokens_conservative(&line).max(1)
     );
 }
+
+#[test]
+fn server_level_eager_accounting_matches_pinning_engine_semantics() {
+    let ts = Utc.with_ymd_and_hms(2026, 12, 26, 19, 45, 0).unwrap();
+    let make_srv_tool = |id: &str, srv: &str, tier: PinTier, tokens: u64| CatalogItem {
+        id: id.to_string(),
+        kind: CatalogItemKind::McpTool,
+        name: id.to_string(),
+        source: "test".to_string(),
+        summary: "summary".to_string(),
+        description: "description".to_string(),
+        server_name: Some(srv.to_string()),
+        input_schema: None,
+        skill_body: None,
+        references: Vec::new(),
+        tags: Vec::new(),
+        tier,
+        estimated_tokens: tokens,
+        search_hits: 0,
+    };
+
+    // Server "big" has 3 non-excluded tools (100 + 150 + 250 = 500) + 1 excluded tool (1000).
+    // Pinning 2 of its tools exposes "big" eagerly ONCE (500 tokens, zero double-counting).
+    // Server "cold" has no pinned tools (0 tokens).
+    // Skill "skill:core" pays its own tokens (120).
+    // Expected pinned_per_turn = 500 + 120 = 620.
+    // Expected all_static_per_turn = 500 + 300 + 120 = 920.
+    let catalog = vec![
+        make_srv_tool("mcp:big:t1", "big", PinTier::Pinned, 100),
+        make_srv_tool("mcp:big:t2", "big", PinTier::Pinned, 150),
+        make_srv_tool("mcp:big:t3", "big", PinTier::Lazy, 250),
+        make_srv_tool("mcp:big:excluded", "big", PinTier::Excluded, 1_000),
+        make_srv_tool("mcp:cold:c1", "cold", PinTier::Lazy, 300),
+        make_item(
+            "skill:core",
+            CatalogItemKind::Skill,
+            PinTier::Pinned,
+            120,
+            0,
+        ),
+    ];
+
+    let report = TelemetryCalculator::build_report(&TelemetryInput {
+        turns: 3,
+        meta_tool_tokens_per_turn: 200,
+        promote_after_searches: 3,
+        catalog: &catalog,
+        events: &[],
+        generated_at: ts,
+    });
+
+    assert_eq!(report.baseline_static_tokens, 3 * 920);
+    let breakdown = report.breakdown.as_ref().unwrap();
+    assert_eq!(breakdown.pinned_tokens_total, Some(3 * 620));
+    assert_eq!(breakdown.meta_tool_tokens_total, Some(3 * 200));
+    assert_eq!(report.hybrid_tokens, 3 * (620 + 200));
+}
+
+#[test]
+fn duplicate_returned_ids_in_single_find_event_count_once() {
+    let ts = Utc.with_ymd_and_hms(2026, 12, 26, 19, 45, 0).unwrap();
+    let catalog = vec![make_item(
+        "skill:a",
+        CatalogItemKind::Skill,
+        PinTier::Lazy,
+        100,
+        0,
+    )];
+    let events = vec![
+        TelemetryEvent::Find {
+            timestamp: ts,
+            query: "dup".to_string(),
+            returned_ids: vec!["skill:a".to_string(), "skill:a".to_string()],
+            estimated_tokens: 40,
+        },
+        TelemetryEvent::Find {
+            timestamp: ts,
+            query: "dup2".to_string(),
+            returned_ids: vec!["skill:a".to_string()],
+            estimated_tokens: 40,
+        },
+    ];
+
+    // Total unique-per-event hits = 2 (1 from first Find + 1 from second Find), NOT 3.
+    let report_thresh_3 = TelemetryCalculator::build_report(&TelemetryInput {
+        turns: 1,
+        meta_tool_tokens_per_turn: 100,
+        promote_after_searches: 3,
+        catalog: &catalog,
+        events: &events,
+        generated_at: ts,
+    });
+    assert!(report_thresh_3.pin_candidates.is_empty());
+
+    let report_thresh_2 = TelemetryCalculator::build_report(&TelemetryInput {
+        turns: 1,
+        meta_tool_tokens_per_turn: 100,
+        promote_after_searches: 2,
+        catalog: &catalog,
+        events: &events,
+        generated_at: ts,
+    });
+    assert_eq!(report_thresh_2.pin_candidates.len(), 1);
+    assert_eq!(report_thresh_2.pin_candidates[0].search_hits, 2);
+}

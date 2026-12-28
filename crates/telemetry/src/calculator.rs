@@ -1,9 +1,63 @@
 use agy_lazy_contracts::{
-    CatalogItem, PinCandidate, PinTier, TelemetryBreakdown, TelemetryEvent, TelemetryReport,
-    TELEMETRY_SCHEMA_VERSION,
+    CatalogItem, CatalogItemKind, PinCandidate, PinTier, TelemetryBreakdown, TelemetryEvent,
+    TelemetryReport, TELEMETRY_SCHEMA_VERSION,
 };
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Precomputed server-level eager token accounting matching `PinningEngine`:
+/// pinning any MCP tool on a server exposes all non-excluded MCP tools sharing `server_name`.
+/// Skills and MCP tools without `server_name` are billed individually by `estimated_tokens`.
+pub(crate) struct ServerEagerAccounting<'a> {
+    pub(crate) server_total_tokens: BTreeMap<&'a str, u64>,
+    pub(crate) pinned_servers: BTreeSet<&'a str>,
+    pub(crate) server_pinned_counts: BTreeMap<&'a str, usize>,
+    pub(crate) total_pinned_tokens: u64,
+}
+
+impl<'a> ServerEagerAccounting<'a> {
+    pub(crate) fn from_catalog(catalog: &'a [CatalogItem]) -> Self {
+        let mut server_total_tokens: BTreeMap<&'a str, u64> = BTreeMap::new();
+        let mut pinned_servers: BTreeSet<&'a str> = BTreeSet::new();
+        let mut server_pinned_counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut total_pinned_tokens: u64 = 0;
+
+        for item in catalog {
+            if item.tier == PinTier::Excluded {
+                continue;
+            }
+            match (item.kind, item.server_name.as_deref()) {
+                (CatalogItemKind::McpTool, Some(srv)) => {
+                    let entry = server_total_tokens.entry(srv).or_insert(0);
+                    *entry = entry.saturating_add(item.estimated_tokens);
+                    if item.tier == PinTier::Pinned {
+                        pinned_servers.insert(srv);
+                        *server_pinned_counts.entry(srv).or_insert(0) += 1;
+                    }
+                }
+                _ => {
+                    if item.tier == PinTier::Pinned {
+                        total_pinned_tokens =
+                            total_pinned_tokens.saturating_add(item.estimated_tokens);
+                    }
+                }
+            }
+        }
+
+        for srv in &pinned_servers {
+            if let Some(&srv_total) = server_total_tokens.get(srv) {
+                total_pinned_tokens = total_pinned_tokens.saturating_add(srv_total);
+            }
+        }
+
+        Self {
+            server_total_tokens,
+            pinned_servers,
+            server_pinned_counts,
+            total_pinned_tokens,
+        }
+    }
+}
 
 /// Pure input payload for computing a [`TelemetryReport`].
 #[derive(Debug, Clone)]
@@ -39,12 +93,8 @@ impl TelemetryCalculator {
             .map(|item| item.estimated_tokens)
             .fold(0u64, u64::saturating_add);
 
-        let pinned_per_turn: u64 = input
-            .catalog
-            .iter()
-            .filter(|item| item.tier == PinTier::Pinned)
-            .map(|item| item.estimated_tokens)
-            .fold(0u64, u64::saturating_add);
+        let pinned_per_turn =
+            ServerEagerAccounting::from_catalog(input.catalog).total_pinned_tokens;
 
         let mut search_turn_tokens_total: u64 = 0;
         let mut lazy_loaded_tokens_total: u64 = 0;
@@ -59,8 +109,11 @@ impl TelemetryCalculator {
                 } => {
                     search_turn_tokens_total =
                         search_turn_tokens_total.saturating_add(*estimated_tokens);
+                    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
                     for id in returned_ids {
-                        *observed_find_hits.entry(id.as_str()).or_insert(0) += 1;
+                        if seen_ids.insert(id.as_str()) {
+                            *observed_find_hits.entry(id.as_str()).or_insert(0) += 1;
+                        }
                     }
                 }
                 TelemetryEvent::Inspect {
