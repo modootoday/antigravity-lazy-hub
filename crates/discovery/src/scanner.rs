@@ -426,31 +426,64 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// Resolves the user's home directory from environment variables, preferring
-/// `USERPROFILE` on Windows and `HOME` on non-Windows platforms, skipping empty values.
+/// `USERPROFILE` (then `HOMEDRIVE`+`HOMEPATH` fallback when `USERPROFILE`/`HOME` are unset or blank)
+/// on Windows and `HOME` on non-Windows platforms, trimming whitespace.
 pub fn resolve_home_dir() -> Option<PathBuf> {
     resolve_home_dir_from(
         cfg!(windows),
         std::env::var_os("HOME").as_deref(),
         std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOMEDRIVE").as_deref(),
+        std::env::var_os("HOMEPATH").as_deref(),
     )
+}
+
+fn non_blank_os_path(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = value?;
+    if let Some(s) = raw.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    } else if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
 }
 
 fn resolve_home_dir_from(
     is_windows: bool,
     home: Option<&std::ffi::OsStr>,
     userprofile: Option<&std::ffi::OsStr>,
+    homedrive: Option<&std::ffi::OsStr>,
+    homepath: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     let ordered = if is_windows {
         [userprofile, home]
     } else {
         [home, userprofile]
     };
-    ordered
-        .into_iter()
-        .flatten()
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .next()
+    if let Some(found) = ordered.into_iter().find_map(non_blank_os_path) {
+        return Some(found);
+    }
+    if is_windows {
+        if let (Some(drive), Some(path)) = (
+            homedrive
+                .and_then(|v| v.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            homepath
+                .and_then(|v| v.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            return Some(PathBuf::from(format!("{drive}{path}")));
+        }
+    }
+    None
 }
 
 /// Returns `true` when an MCP server entry points back to `agy-lazy` itself, preventing
@@ -472,7 +505,21 @@ pub fn is_self_server(server: &McpServerConfig) -> bool {
         }
         let is_js_runtime = matches!(
             cmd_base.as_str(),
-            "node" | "node.exe" | "bun" | "bun.exe" | "deno" | "deno.exe"
+            "node" | "node.exe" | "node.cmd" | "bun" | "bun.exe" | "deno" | "deno.exe"
+        );
+        let is_wrapper_cmd = matches!(
+            cmd_base.as_str(),
+            "cmd"
+                | "cmd.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+                | "sh"
+                | "bash"
+                | "env"
+                | "npx"
+                | "npx.cmd"
         );
         for arg in args {
             let arg_base = file_basename_lower(arg);
@@ -482,10 +529,27 @@ pub fn is_self_server(server: &McpServerConfig) -> bool {
             if is_js_runtime
                 && matches!(
                     arg_base.as_str(),
-                    "agy-lazy" | "agy-lazy.exe" | "agy-lazy.mjs"
+                    "agy-lazy"
+                        | "agy-lazy.exe"
+                        | "agy-lazy.cmd"
+                        | "agy-lazy.bat"
+                        | "agy-lazy.ps1"
+                        | "agy-lazy.mjs"
                 )
             {
                 return true;
+            }
+            if is_wrapper_cmd {
+                if invokes_agy_lazy(&arg_base) {
+                    return true;
+                }
+                for sub in arg.split(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`')
+                }) {
+                    if !sub.is_empty() && invokes_agy_lazy(sub) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -493,11 +557,13 @@ pub fn is_self_server(server: &McpServerConfig) -> bool {
 }
 
 fn file_basename_lower(raw: &str) -> String {
-    let normalized = raw.replace('\\', "/").to_ascii_lowercase();
-    normalized
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    let normalized = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let without_trailing = normalized.trim_end_matches('/');
+    without_trailing
         .rsplit('/')
         .next()
-        .unwrap_or(normalized.as_str())
+        .unwrap_or(without_trailing)
         .to_string()
 }
 
@@ -505,7 +571,12 @@ fn invokes_agy_lazy(token: &str) -> bool {
     let base = file_basename_lower(token);
     matches!(
         base.as_str(),
-        "agy-lazy" | "agy-lazy.exe" | "agy-lazy-mcp.mjs"
+        "agy-lazy"
+            | "agy-lazy.exe"
+            | "agy-lazy.cmd"
+            | "agy-lazy.bat"
+            | "agy-lazy.ps1"
+            | "agy-lazy-mcp.mjs"
     )
 }
 
@@ -618,6 +689,20 @@ fn scan_skills_parent(
         let folder_name = subdir.file_name().and_then(|n| n.to_str());
         match load_skill_from_dir(&subdir, source, plugin_name) {
             Ok(skill) => {
+                // Evaluate deny rules across {name, folder_name, id} FIRST before include_only.
+                let denied =
+                    filter.is_explicitly_denied_for_path(base_path, &skill.name, Some(&skill.id))
+                        || folder_name.is_some_and(|f| {
+                            f != skill.name
+                                && filter.is_explicitly_denied_for_path(
+                                    base_path,
+                                    f,
+                                    Some(&skill.id),
+                                )
+                        });
+                if denied {
+                    continue;
+                }
                 let allowed_by_name =
                     filter.allows_for_path(base_path, &skill.name, Some(&skill.id));
                 let allowed_by_folder = folder_name.is_some_and(|f| {
@@ -904,25 +989,53 @@ mod tests {
         let home = OsStr::new("/home/unix");
         let profile = OsStr::new(r"C:\Users\win");
         let empty = OsStr::new("");
+        let blank = OsStr::new("   ");
+        let padded = OsStr::new("  /home/trimmed  ");
 
         assert_eq!(
-            resolve_home_dir_from(true, Some(home), Some(profile)),
+            resolve_home_dir_from(true, Some(home), Some(profile), None, None),
             Some(PathBuf::from(profile))
         );
         assert_eq!(
-            resolve_home_dir_from(true, Some(home), Some(empty)),
+            resolve_home_dir_from(true, Some(home), Some(empty), None, None),
             Some(PathBuf::from(home))
         );
         assert_eq!(
-            resolve_home_dir_from(false, Some(home), Some(profile)),
+            resolve_home_dir_from(
+                true,
+                Some(blank),
+                Some(blank),
+                Some(OsStr::new("D:")),
+                Some(OsStr::new(r"\Users\alt"))
+            ),
+            Some(PathBuf::from(r"D:\Users\alt"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(false, Some(home), Some(profile), None, None),
             Some(PathBuf::from(home))
         );
         assert_eq!(
-            resolve_home_dir_from(false, Some(empty), Some(profile)),
+            resolve_home_dir_from(false, Some(empty), Some(profile), None, None),
             Some(PathBuf::from(profile))
         );
-        assert_eq!(resolve_home_dir_from(true, Some(empty), None), None);
-        assert_eq!(resolve_home_dir_from(false, None, Some(empty)), None);
+        assert_eq!(
+            resolve_home_dir_from(false, Some(padded), None, None, None),
+            Some(PathBuf::from("/home/trimmed"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(true, Some(empty), None, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_home_dir_from(
+                false,
+                None,
+                Some(empty),
+                Some(OsStr::new("C:")),
+                Some(OsStr::new(r"\Users\x"))
+            ),
+            None
+        );
     }
 
     #[test]
@@ -947,6 +1060,41 @@ mod tests {
             &["serve"]
         )));
         assert!(is_self_server(&stdio_server(
+            "custom-quoted-shim",
+            r#""C:\bin\agy-lazy.cmd""#,
+            &["serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-bat",
+            r"C:\bin\agy-lazy.bat",
+            &["serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-ps1",
+            "pwsh",
+            &["-Command", r"& 'C:\bin\agy-lazy.ps1' serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-cmd",
+            "cmd.exe",
+            &["/c", "agy-lazy serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-sh",
+            "sh",
+            &["-c", "'/usr/local/bin/agy-lazy' serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-env",
+            "env",
+            &["FOO=1", "agy-lazy", "serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom-npx",
+            "npx",
+            &["-y", "agy-lazy", "serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
             "custom",
             "node.exe",
             &[r"C:\plugins\scripts\agy-lazy-mcp.mjs", "serve"]
@@ -966,5 +1114,46 @@ mod tests {
             "node",
             &["/plugins/agy-lazy/other.mjs"]
         )));
+    }
+
+    #[test]
+    fn skills_json_exclude_wins_across_name_folder_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("folder-alias");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: display-name\ndescription: test\n---\nbody\n",
+        )
+        .unwrap();
+
+        let deny_folder = parse_skills_manifest(
+            r#"{ "include_only": ["display-name"], "exclude": ["folder-alias"] }"#,
+        )
+        .unwrap();
+        assert!(
+            scan_skills_parent(dir.path(), "workspace", None, &deny_folder, "skills")
+                .unwrap()
+                .is_empty()
+        );
+
+        let deny_name = parse_skills_manifest(
+            r#"{ "include_only": ["folder-alias"], "exclude": ["display-name"] }"#,
+        )
+        .unwrap();
+        assert!(
+            scan_skills_parent(dir.path(), "workspace", None, &deny_name, "skills")
+                .unwrap()
+                .is_empty()
+        );
+
+        let allow_folder =
+            parse_skills_manifest(r#"{ "include_only": ["folder-alias"] }"#).unwrap();
+        assert_eq!(
+            scan_skills_parent(dir.path(), "workspace", None, &allow_folder, "skills")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

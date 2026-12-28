@@ -113,18 +113,112 @@ pub fn is_workspace_trusted(workspace: &Path, trust_file: &Path) -> bool {
 
 /// Records `workspace` as trusted in `trust_file`.
 pub fn trust_workspace(workspace: &Path, trust_file: &Path) -> Result<Vec<String>, AgyLazyError> {
-    let mut store = load_store(trust_file)?;
-    store.workspaces.insert(canonical_trust_key(workspace));
-    save_store(trust_file, &store)?;
-    Ok(store.workspaces.into_iter().collect())
+    with_trust_lock(trust_file, || {
+        let mut store = load_store(trust_file)?;
+        store.workspaces.insert(canonical_trust_key(workspace));
+        save_store(trust_file, &store)?;
+        Ok(store.workspaces.into_iter().collect())
+    })
 }
 
 /// Removes `workspace` from `trust_file`.
 pub fn revoke_workspace(workspace: &Path, trust_file: &Path) -> Result<Vec<String>, AgyLazyError> {
-    let mut store = load_store(trust_file)?;
-    store.workspaces.remove(&canonical_trust_key(workspace));
-    save_store(trust_file, &store)?;
-    Ok(store.workspaces.into_iter().collect())
+    with_trust_lock(trust_file, || {
+        let mut store = load_store(trust_file)?;
+        store.workspaces.remove(&canonical_trust_key(workspace));
+        save_store(trust_file, &store)?;
+        Ok(store.workspaces.into_iter().collect())
+    })
+}
+
+fn trust_lock_path(trust_file: &Path) -> PathBuf {
+    let mut name = trust_file
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(TRUST_FILENAME));
+    name.push(".lock");
+    trust_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(name)
+}
+
+fn with_trust_lock<T>(
+    trust_file: &Path,
+    f: impl FnOnce() -> Result<T, AgyLazyError>,
+) -> Result<T, AgyLazyError> {
+    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed to create trust store directory '{}': {err}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+    let lock_path = trust_lock_path(trust_file);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "trust store lock '{}' is a symlink, reparse point, or non-file",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts.open(&lock_path).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to open trust store lock '{}': {err}",
+                lock_path.display()
+            ),
+        )
+    })?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "timed out acquiring trust store lock '{}'",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed acquiring trust store lock '{}': {err}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let result = f();
+    let _ = lock_file.unlock();
+    result
 }
 
 /// Lists all explicitly trusted workspace keys from `trust_file`.
@@ -484,5 +578,44 @@ mod tests {
         assert_eq!(list3.len(), 1);
         assert!(!is_workspace_trusted(&ws1, &trust_file));
         assert!(is_workspace_trusted(&ws2, &trust_file));
+    }
+
+    #[test]
+    fn trust_workspace_uses_advisory_lock_for_concurrent_updates_and_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trust_file = tmp.path().join("trusted-workspaces.json");
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        // Concurrent trust operations must not drop either workspace.
+        let tf1 = trust_file.clone();
+        let tf2 = trust_file.clone();
+        let a = ws_a.clone();
+        let b = ws_b.clone();
+        let t1 = std::thread::spawn(move || trust_workspace(&a, &tf1).unwrap());
+        let t2 = std::thread::spawn(move || trust_workspace(&b, &tf2).unwrap());
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(is_workspace_trusted(&ws_a, &trust_file));
+        assert!(is_workspace_trusted(&ws_b, &trust_file));
+
+        // External advisory lock must cause contention error instead of racing.
+        let lock_path = trust_lock_path(&trust_file);
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        let ws_c = tmp.path().join("ws-c");
+        fs::create_dir_all(&ws_c).unwrap();
+        let err = trust_workspace(&ws_c, &trust_file).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdapterIoError);
+        assert!(err.message.contains("timed out acquiring trust store lock"));
+        held.unlock().unwrap();
     }
 }

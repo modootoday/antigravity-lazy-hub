@@ -438,7 +438,7 @@ fn parse_selectors(selectors: &[String]) -> Result<Vec<Vec<PathSegment>>, AgyLaz
 fn apply_parsed_selectors(root: &Value, parsed: &[Vec<PathSegment>]) -> Value {
     let mut acc: Option<Value> = None;
     for segments in parsed {
-        if let Some(fragment) = extract_path(root, segments) {
+        if let Some(fragment) = extract_path(root, segments, parsed, 0) {
             acc = Some(match acc {
                 Some(existing) => merge_values(existing, fragment),
                 None => fragment,
@@ -473,34 +473,66 @@ fn project_select(root: &Value, selectors: &[String]) -> Result<Value, AgyLazyEr
     Ok(apply_parsed_selectors(root, &parsed))
 }
 
-fn extract_path(value: &Value, segments: &[PathSegment]) -> Option<Value> {
-    let Some((first, rest)) = segments.split_first() else {
+fn should_preserve_wildcard_indices(
+    all_selectors: &[Vec<PathSegment>],
+    prefix: &[PathSegment],
+) -> bool {
+    let depth = prefix.len();
+    all_selectors.iter().any(|segs| {
+        segs.len() > depth
+            && matches!(segs[depth], PathSegment::Index(_))
+            && segs[..depth].iter().zip(prefix.iter()).all(|(a, b)| {
+                a == b
+                    || matches!(
+                        (a, b),
+                        (PathSegment::Index(_), PathSegment::Wildcard)
+                            | (PathSegment::Wildcard, PathSegment::Index(_))
+                    )
+            })
+    })
+}
+
+fn extract_path(
+    value: &Value,
+    full_segments: &[PathSegment],
+    all_selectors: &[Vec<PathSegment>],
+    depth: usize,
+) -> Option<Value> {
+    let Some((first, _rest)) = full_segments[depth..].split_first() else {
         return Some(value.clone());
     };
 
     match (first, value) {
         (PathSegment::Key(key), Value::Object(map)) => {
             let child = map.get(key)?;
-            let extracted = extract_path(child, rest)?;
+            let extracted = extract_path(child, full_segments, all_selectors, depth + 1)?;
             let mut out = Map::new();
             out.insert(key.clone(), extracted);
             Some(Value::Object(out))
         }
         (PathSegment::Index(idx), Value::Array(items)) => {
             let child = items.get(*idx)?;
-            let extracted = extract_path(child, rest)?;
+            let extracted = extract_path(child, full_segments, all_selectors, depth + 1)?;
             let mut out = vec![Value::Null; *idx];
             out.push(extracted);
             Some(Value::Array(out))
         }
         (PathSegment::Wildcard, Value::Array(items)) => {
-            let mut out = Vec::new();
+            let preserve_indices =
+                should_preserve_wildcard_indices(all_selectors, &full_segments[..depth]);
+            let mut out = Vec::with_capacity(items.len());
+            let mut found_any = false;
             for item in items {
-                if let Some(extracted) = extract_path(item, rest) {
-                    out.push(extracted);
+                match extract_path(item, full_segments, all_selectors, depth + 1) {
+                    Some(extracted) => {
+                        found_any = true;
+                        out.push(extracted);
+                    }
+                    None if preserve_indices => out.push(Value::Null),
+                    None => {}
                 }
             }
-            if out.is_empty() {
+            if !found_any {
                 None
             } else {
                 Some(Value::Array(out))
@@ -580,6 +612,15 @@ fn build_structural_summary(value: &Value) -> Value {
     }
 }
 
+fn shrink_preview_budget(preview_budget: usize, overshoot: usize) -> usize {
+    if preview_budget == 0 {
+        return 0;
+    }
+    // Cap step size so heavily escaped JSON shrinks smoothly instead of dropping to 0 on iter 1.
+    let step = overshoot.max(1).min((preview_budget / 2).max(1));
+    preview_budget.saturating_sub(step)
+}
+
 fn build_offloaded_envelope(
     path: &str,
     bytes: usize,
@@ -619,7 +660,7 @@ fn build_offloaded_envelope(
                 return candidate;
             }
             let overshoot = len - max_chars;
-            preview_budget = preview_budget.saturating_sub(overshoot.max(1));
+            preview_budget = shrink_preview_budget(preview_budget, overshoot);
         }
     }
 
@@ -672,7 +713,7 @@ fn build_truncated_envelope(
             return candidate;
         }
         let overshoot = len - max_chars;
-        preview_budget = preview_budget.saturating_sub(overshoot.max(1));
+        preview_budget = shrink_preview_budget(preview_budget, overshoot);
     }
 }
 
@@ -1066,5 +1107,52 @@ mod tests {
             out.content["structuredContent"],
             json!({"items": [{"id": "k1"}, {"id": "k2"}]})
         );
+    }
+
+    #[test]
+    fn select_wildcard_mixed_with_index_preserves_alignment_with_missing_fields() {
+        let guard = OutputGuard::default();
+        let payload = json!({
+            "items": [
+                {"name": "alpha"},
+                {"id": "b", "name": "beta"}
+            ]
+        });
+
+        for selectors in [
+            vec!["items[].id".to_string(), "items.1.name".to_string()],
+            vec!["items.1.name".to_string(), "items[].id".to_string()],
+        ] {
+            let out = guard
+                .apply("mcp:demo:align", payload.clone(), Some(&selectors), None)
+                .expect("select ok");
+            assert!(out.content["items"][0].is_null());
+            assert_eq!(out.content["items"][1]["id"], "b");
+            assert_eq!(out.content["items"][1]["name"], "beta");
+        }
+    }
+
+    #[test]
+    fn heavily_escaped_json_shrinks_preview_smoothly_instead_of_zeroing() {
+        let escaped_raw = "\"".repeat(400);
+        let env = build_truncated_envelope(escaped_raw.chars().count(), &escaped_raw, 256);
+        let preview = env["preview"].as_str().expect("preview string");
+        assert!(
+            !preview.is_empty(),
+            "preview must shrink smoothly instead of collapsing to empty string"
+        );
+        assert!(serde_json::to_string(&env).unwrap().chars().count() <= 256);
+
+        let off = build_offloaded_envelope(
+            "/tmp/a.json",
+            400,
+            400,
+            json!({"type": "string"}),
+            &escaped_raw,
+            256,
+        );
+        let off_preview = off["preview"].as_str().expect("offload preview string");
+        assert!(!off_preview.is_empty());
+        assert!(serde_json::to_string(&off).unwrap().chars().count() <= 256);
     }
 }

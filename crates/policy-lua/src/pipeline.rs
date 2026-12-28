@@ -157,12 +157,15 @@ impl LuaPipelineExecutor {
             self.limits.instruction_limit,
             self.limits.memory_limit_bytes,
         )?;
+        let mut input_bytes_used = 0usize;
         let input_val = json_to_lua(
             &vm.lua,
             Some(&vm.readonly_metatable),
             input,
             0,
             self.limits.max_value_depth,
+            self.limits.max_result_bytes,
+            &mut input_bytes_used,
         )?;
         vm.lua
             .globals()
@@ -199,8 +202,17 @@ impl LuaPipelineExecutor {
                     )?
                     .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
 
-                    json_to_lua(lua, None, &response, 0, max_depth)
-                        .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))
+                    let mut resp_bytes_used = 0usize;
+                    json_to_lua(
+                        lua,
+                        None,
+                        &response,
+                        0,
+                        max_depth,
+                        max_result_bytes,
+                        &mut resp_bytes_used,
+                    )
+                    .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))
                 },
             )?;
 
@@ -223,17 +235,21 @@ impl LuaPipelineExecutor {
                         opts,
                     )? {
                         Ok(response) => {
-                            let val = json_to_lua(lua, None, &response, 0, max_depth)
-                                .map_err(|err| mlua::Error::ExternalError(Arc::new(err)))?;
-                            Ok((true, val))
+                            let mut resp_bytes_used = 0usize;
+                            match json_to_lua(
+                                lua,
+                                None,
+                                &response,
+                                0,
+                                max_depth,
+                                max_result_bytes,
+                                &mut resp_bytes_used,
+                            ) {
+                                Ok(val) => Ok((true, val)),
+                                Err(err) => Ok((false, make_lua_error_table(lua, &err)?)),
+                            }
                         }
-                        Err(err) => {
-                            let err_tbl = lua.create_table()?;
-                            err_tbl.set("code", err.code.as_str())?;
-                            err_tbl.set("message", err.message.as_str())?;
-                            err_tbl.set("retryable", err.retryable)?;
-                            Ok((false, Value::Table(err_tbl)))
-                        }
+                        Err(err) => Ok((false, make_lua_error_table(lua, &err)?)),
                     }
                 },
             )?;
@@ -468,12 +484,22 @@ fn find_external_agy_error(err: &mlua::Error) -> Option<AgyLazyError> {
     }
 }
 
+fn make_lua_error_table(lua: &Lua, err: &AgyLazyError) -> mlua::Result<Value> {
+    let err_tbl = lua.create_table()?;
+    err_tbl.set("code", err.code.as_str())?;
+    err_tbl.set("message", err.message.as_str())?;
+    err_tbl.set("retryable", err.retryable)?;
+    Ok(Value::Table(err_tbl))
+}
+
 fn json_to_lua(
     lua: &Lua,
     readonly_key: Option<&mlua::RegistryKey>,
     value: &JsonValue,
     depth: usize,
     max_depth: usize,
+    max_bytes: usize,
+    bytes_used: &mut usize,
 ) -> Result<Value, AgyLazyError> {
     if depth > max_depth {
         return Err(AgyLazyError::new(
@@ -483,9 +509,16 @@ fn json_to_lua(
     }
 
     match value {
-        JsonValue::Null => Ok(Value::Nil),
-        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+        JsonValue::Null => {
+            add_bytes(bytes_used, 4, max_bytes)?;
+            Ok(Value::Nil)
+        }
+        JsonValue::Bool(b) => {
+            add_bytes(bytes_used, if *b { 4 } else { 5 }, max_bytes)?;
+            Ok(Value::Boolean(*b))
+        }
         JsonValue::Number(n) => {
+            add_bytes(bytes_used, 8, max_bytes)?;
             if let Some(i) = n.as_i64() {
                 Ok(Value::Integer(i))
             } else if let Some(u) = n.as_u64() {
@@ -505,13 +538,26 @@ fn json_to_lua(
                 ))
             }
         }
-        JsonValue::String(s) => Ok(Value::String(lua.create_string(s).map_err(sandbox_err)?)),
+        JsonValue::String(s) => {
+            add_bytes(bytes_used, s.len().saturating_add(2), max_bytes)?;
+            Ok(Value::String(lua.create_string(s).map_err(sandbox_err)?))
+        }
         JsonValue::Array(items) => {
+            add_bytes(bytes_used, 2, max_bytes)?;
             let tbl = lua
                 .create_table_with_capacity(items.len(), 0)
                 .map_err(sandbox_err)?;
             for (idx, item) in items.iter().enumerate() {
-                let lua_item = json_to_lua(lua, readonly_key, item, depth + 1, max_depth)?;
+                add_bytes(bytes_used, 1, max_bytes)?;
+                let lua_item = json_to_lua(
+                    lua,
+                    readonly_key,
+                    item,
+                    depth + 1,
+                    max_depth,
+                    max_bytes,
+                    bytes_used,
+                )?;
                 tbl.raw_set(idx + 1, lua_item).map_err(sandbox_err)?;
             }
             match readonly_key {
@@ -520,11 +566,21 @@ fn json_to_lua(
             }
         }
         JsonValue::Object(map) => {
+            add_bytes(bytes_used, 2, max_bytes)?;
             let tbl = lua
                 .create_table_with_capacity(0, map.len())
                 .map_err(sandbox_err)?;
             for (k, v) in map {
-                let lua_val = json_to_lua(lua, readonly_key, v, depth + 1, max_depth)?;
+                add_bytes(bytes_used, k.len().saturating_add(4), max_bytes)?;
+                let lua_val = json_to_lua(
+                    lua,
+                    readonly_key,
+                    v,
+                    depth + 1,
+                    max_depth,
+                    max_bytes,
+                    bytes_used,
+                )?;
                 tbl.raw_set(k.as_str(), lua_val).map_err(sandbox_err)?;
             }
             match readonly_key {

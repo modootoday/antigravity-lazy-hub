@@ -26,7 +26,24 @@ const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 type FileStatStamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
 type InFlightMap = HashMap<String, (u64, Arc<AtomicBool>, AbortHandle)>;
+
+struct InFlightGuard {
+    in_flight: Arc<std::sync::Mutex<InFlightMap>>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.key).is_some_and(|(s, _, _)| *s == self.seq) {
+            map.remove(&self.key);
+        }
+    }
+}
 type AppSlot = Arc<std::sync::RwLock<Arc<AppRuntime>>>;
+type TransportSlot = Arc<std::sync::RwLock<Arc<LazyMcpTransport>>>;
+type CwdSlot = Arc<std::sync::RwLock<Option<PathBuf>>>;
 type ToolsHashSlot = Arc<std::sync::Mutex<[u8; 32]>>;
 
 enum BoundedLine {
@@ -86,12 +103,46 @@ fn stat_stamp(path: &Path) -> FileStatStamp {
     (path.to_path_buf(), meta)
 }
 
+fn collect_reload_extra_paths(app: &AppRuntime) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(ref script) = app.config.lua_policy.script_path {
+        let trimmed = script.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(emb) = app
+        .config
+        .retrieval
+        .as_ref()
+        .and_then(|r| r.embeddings_path.as_ref())
+    {
+        let trimmed = emb.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
+    }
+    paths
+}
+
 fn collect_reload_fingerprint(
     workspace: &Path,
     explicit_config: Option<&Path>,
     global_root: Option<&Path>,
+    extra_paths: &[PathBuf],
+    trust_file_override: Option<&Path>,
 ) -> Vec<FileStatStamp> {
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if let Some(tf) = trust_file_override {
+        paths.insert(tf.to_path_buf());
+    } else {
+        paths.insert(crate::trust::resolve_trust_file_path(workspace));
+    }
+
+    for extra in extra_paths {
+        paths.insert(extra.clone());
+    }
 
     if let Some(g_root) = global_root {
         paths.insert(
@@ -150,7 +201,7 @@ fn diff_removed_or_modified_servers(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reload_runtime_once(
     app_slot: &AppSlot,
-    shared_transport: &Arc<LazyMcpTransport>,
+    transport_slot: &TransportSlot,
     last_tools_hash: &ToolsHashSlot,
     notify_tx: &mpsc::UnboundedSender<Value>,
     workspace: PathBuf,
@@ -158,16 +209,28 @@ pub(crate) async fn reload_runtime_once(
     list_changed_cb: Option<ListChangedCallback>,
     global_config_root_override: Option<PathBuf>,
     trust_file_override: Option<PathBuf>,
-    client_workspace_cwd: Option<PathBuf>,
+    client_cwd_slot: Option<&CwdSlot>,
+    reaper_tx: Option<&tokio::sync::watch::Sender<(Arc<LazyMcpTransport>, u64)>>,
 ) -> Result<(bool, Vec<String>), AgyLazyError> {
-    let transport_for_build = Arc::clone(shared_transport);
-    let new_app = tokio::task::spawn_blocking(move || {
+    let old_app = app_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let old_transport = transport_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let transport_for_build = Arc::clone(&old_transport);
+    let ws_clone = workspace.clone();
+    let cfg_clone = explicit_config.clone();
+    let cb_clone = list_changed_cb.clone();
+    let global_clone = global_config_root_override.clone();
+    let trust_clone = trust_file_override.clone();
+    let mut new_app = tokio::task::spawn_blocking(move || {
         AppRuntime::load_with_shared_transport(
-            workspace,
-            explicit_config,
-            list_changed_cb,
-            global_config_root_override,
-            trust_file_override,
+            ws_clone,
+            cfg_clone,
+            cb_clone,
+            global_clone,
+            trust_clone,
             Some(transport_for_build),
         )
     })
@@ -179,21 +242,68 @@ pub(crate) async fn reload_runtime_once(
         )
     })??;
 
-    if let Some(cwd) = client_workspace_cwd {
-        new_app.set_client_workspace_cwd(cwd);
+    let transport_settings_changed = old_app.config.mcp_proxy != new_app.config.mcp_proxy
+        || old_app.config.oauth_broker != new_app.config.oauth_broker;
+    if transport_settings_changed {
+        new_app = tokio::task::spawn_blocking(move || {
+            AppRuntime::load_with_shared_transport(
+                workspace,
+                explicit_config,
+                list_changed_cb,
+                global_config_root_override,
+                trust_file_override,
+                None,
+            )
+        })
+        .await
+        .map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("in-process transport rebuild task failed: {err}"),
+            )
+        })??;
     }
 
-    let old_app = app_slot.read().unwrap_or_else(|e| e.into_inner()).clone();
+    // Re-read client_cwd_slot AFTER spawn_blocking so an `initialize` arriving during reload wins.
+    if let Some(slot) = client_cwd_slot {
+        if let Some(cwd) = slot.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            new_app.set_client_workspace_cwd(cwd);
+        }
+    }
+
     let evicted = diff_removed_or_modified_servers(&old_app.servers, &new_app.servers);
-    for server_name in &evicted {
-        shared_transport.evict_server(server_name).await;
-    }
-
+    let new_transport = Arc::clone(&new_app.transport);
+    let new_idle_timeout_sec = new_app.config.mcp_proxy.idle_timeout_sec;
     let new_arc = Arc::new(new_app);
+
+    // Swap slots BEFORE evicting/shutting down old transports so concurrent readers never observe
+    // an old server config routed to an already-evicted transport.
     {
         let mut slot = app_slot.write().unwrap_or_else(|e| e.into_inner());
         *slot = Arc::clone(&new_arc);
     }
+    if transport_settings_changed {
+        {
+            let mut t_slot = transport_slot.write().unwrap_or_else(|e| e.into_inner());
+            *t_slot = Arc::clone(&new_transport);
+        }
+        if let Some(slot) = client_cwd_slot {
+            if let Some(cwd) = slot.read().unwrap_or_else(|e| e.into_inner()).clone() {
+                new_arc.set_client_workspace_cwd(cwd);
+            }
+        }
+        if let Some(tx) = reaper_tx {
+            let _ = tx.send((new_transport, new_idle_timeout_sec));
+        }
+        old_transport
+            .shutdown_graceful(Duration::from_secs(5))
+            .await;
+    } else {
+        for server_name in &evicted {
+            old_transport.evict_server(server_name).await;
+        }
+    }
+
     let list_changed = emit_list_changed_if_changed(&new_arc, last_tools_hash, notify_tx);
     Ok((list_changed, evicted))
 }
@@ -227,48 +337,75 @@ pub async fn serve_stdio(
         explicit_config.clone(),
         Some(Arc::clone(&list_changed_cb)),
     )?);
-    let shared_transport = Arc::clone(&initial_app.transport);
+    let transport_slot: TransportSlot =
+        Arc::new(std::sync::RwLock::new(Arc::clone(&initial_app.transport)));
     let last_tools_hash: ToolsHashSlot =
         Arc::new(std::sync::Mutex::new(compute_tools_list_hash(&initial_app)));
     let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::clone(&initial_app)));
-    let client_cwd_slot: Arc<std::sync::RwLock<Option<PathBuf>>> =
-        Arc::new(std::sync::RwLock::new(None));
+    let client_cwd_slot: CwdSlot = Arc::new(std::sync::RwLock::new(None));
 
     let _ = app_slot_cell.set(Arc::clone(&app_slot));
     let _ = last_hash_cell.set(Arc::clone(&last_tools_hash));
 
-    let idle_timeout_sec = initial_app.config.mcp_proxy.idle_timeout_sec;
-    let reaper_handle = if idle_timeout_sec > 0 {
-        let transport = Arc::clone(&shared_transport);
-        let interval_sec = (idle_timeout_sec / 2).clamp(1, 30);
-        Some(tokio::spawn(async move {
+    let (reaper_tx, mut reaper_rx) = tokio::sync::watch::channel((
+        Arc::clone(&initial_app.transport),
+        initial_app.config.mcp_proxy.idle_timeout_sec,
+    ));
+    let reaper_handle = tokio::spawn(async move {
+        loop {
+            let (transport, idle_timeout_sec) = reaper_rx.borrow().clone();
+            if idle_timeout_sec == 0 {
+                if reaper_rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            let interval_sec = (idle_timeout_sec / 2).clamp(1, 30);
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_sec));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                let reaped = transport.shutdown_idle().await;
-                if reaped > 0 {
-                    tracing::debug!(reaped, "reaped idle downstream MCP sessions");
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let reaped = transport.shutdown_idle().await;
+                        if reaped > 0 {
+                            tracing::debug!(reaped, "reaped idle downstream MCP sessions");
+                        }
+                    }
+                    res = reaper_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        break;
+                    }
                 }
             }
-        }))
-    } else {
-        None
-    };
+        }
+    });
 
     let reload_handle = {
         let global_root = default_global_config_dir();
-        let mut last_fp = collect_reload_fingerprint(
-            &workspace,
-            explicit_config.as_deref(),
-            global_root.as_deref(),
-        );
+        let init_extra = collect_reload_extra_paths(&initial_app);
+        let init_ws = workspace.clone();
+        let init_cfg = explicit_config.clone();
+        let init_g = global_root.clone();
+        let mut last_fp = tokio::task::spawn_blocking(move || {
+            collect_reload_fingerprint(
+                &init_ws,
+                init_cfg.as_deref(),
+                init_g.as_deref(),
+                &init_extra,
+                None,
+            )
+        })
+        .await
+        .unwrap_or_default();
         let poll_slot = Arc::clone(&app_slot);
-        let poll_transport = Arc::clone(&shared_transport);
+        let poll_transport_slot = Arc::clone(&transport_slot);
         let poll_hash = Arc::clone(&last_tools_hash);
         let poll_notify = notify_tx.clone();
         let poll_cwd = Arc::clone(&client_cwd_slot);
+        let poll_reaper_tx = reaper_tx.clone();
         let poll_ws = workspace.clone();
         let poll_cfg = explicit_config.clone();
         let poll_cb = Arc::clone(&list_changed_cb);
@@ -278,18 +415,32 @@ pub async fn serve_stdio(
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let next_fp = collect_reload_fingerprint(
-                    &poll_ws,
-                    poll_cfg.as_deref(),
-                    global_root.as_deref(),
-                );
+                let extra_paths = {
+                    let cur = poll_slot.read().unwrap_or_else(|e| e.into_inner());
+                    collect_reload_extra_paths(&cur)
+                };
+                let fp_ws = poll_ws.clone();
+                let fp_cfg = poll_cfg.clone();
+                let fp_g = global_root.clone();
+                let Ok(next_fp) = tokio::task::spawn_blocking(move || {
+                    collect_reload_fingerprint(
+                        &fp_ws,
+                        fp_cfg.as_deref(),
+                        fp_g.as_deref(),
+                        &extra_paths,
+                        None,
+                    )
+                })
+                .await
+                else {
+                    continue;
+                };
                 if next_fp == last_fp {
                     continue;
                 }
-                let saved_cwd = poll_cwd.read().unwrap_or_else(|e| e.into_inner()).clone();
                 match reload_runtime_once(
                     &poll_slot,
-                    &poll_transport,
+                    &poll_transport_slot,
                     &poll_hash,
                     &poll_notify,
                     poll_ws.clone(),
@@ -297,7 +448,8 @@ pub async fn serve_stdio(
                     Some(Arc::clone(&poll_cb)),
                     None,
                     None,
-                    saved_cwd,
+                    Some(&poll_cwd),
+                    Some(&poll_reaper_tx),
                 )
                 .await
                 {
@@ -334,12 +486,14 @@ pub async fn serve_stdio(
     reload_handle.abort();
     let _ = reload_handle.await;
 
-    if let Some(handle) = reaper_handle {
-        handle.abort();
-        let _ = handle.await;
-    }
+    reaper_handle.abort();
+    let _ = reaper_handle.await;
 
-    shared_transport.shutdown_all().await;
+    let final_transport = transport_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    final_transport.shutdown_all().await;
     result
 }
 
@@ -433,7 +587,9 @@ where
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(msg) => {
                                 if let Some(obj) = msg.as_object() {
-                                    let is_notification = obj.get("id").is_none();
+                                    let is_jsonrpc_2 =
+                                        obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+                                    let is_notification = is_jsonrpc_2 && obj.get("id").is_none();
                                     if is_notification {
                                         if let Some(method) = obj.get("method").and_then(Value::as_str) {
                                             match method {
@@ -485,27 +641,47 @@ where
                                 let seq = next_seq.fetch_add(1, Ordering::Relaxed);
                                 let in_flight_for_task = Arc::clone(&in_flight);
                                 if let Some(key) = req_id_key {
+                                    let is_duplicate = {
+                                        let map =
+                                            in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                        map.contains_key(&key)
+                                    };
+                                    if is_duplicate {
+                                        let dup_id = msg
+                                            .get("id")
+                                            .cloned()
+                                            .unwrap_or(Value::Null);
+                                        let frame = jsonrpc_error(
+                                            dup_id,
+                                            -32600,
+                                            format!(
+                                                "invalid JSON-RPC request: duplicate in-flight id {key}"
+                                            ),
+                                        );
+                                        if !write_ndjson_frame_or_disconnect(&mut writer, &frame)
+                                            .await?
+                                        {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let key_for_task = key.clone();
                                     let mut map =
                                         in_flight.lock().unwrap_or_else(|e| e.into_inner());
                                     let abort_handle = tasks.spawn(async move {
+                                        let _guard = InFlightGuard {
+                                            in_flight: in_flight_for_task,
+                                            key: key_for_task,
+                                            seq,
+                                        };
                                         let reply = handle_message_with_cwd_slot(
                                             &app_cloned,
                                             msg,
                                             cwd_slot_cloned.as_deref(),
                                         )
                                         .await;
-                                        {
-                                            let mut map = in_flight_for_task
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if map
-                                                .get(&key_for_task)
-                                                .is_some_and(|(s, _, _)| *s == seq)
-                                            {
-                                                map.remove(&key_for_task);
-                                            }
-                                        }
+                                        drop(_guard);
                                         if let Some(frame) = reply {
                                             if !cancelled_for_task.load(Ordering::Acquire) {
                                                 let _ = tx.send(frame);
@@ -759,6 +935,13 @@ async fn handle_message_with_cwd_slot(
     };
 
     let id = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid JSON-RPC request: jsonrpc must be \"2.0\"",
+        ));
+    }
     let method = match obj.get("method") {
         Some(Value::String(m)) => m.as_str(),
         Some(_) => {
@@ -779,6 +962,13 @@ async fn handle_message_with_cwd_slot(
 
     // Notifications (objects with `method` and no `id`) expect no reply frame.
     let req_id = match id {
+        Some(Value::Null) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "invalid JSON-RPC request: id must not be null",
+            ));
+        }
         Some(i) => i,
         None => {
             tracing::debug!(method = %method, "received MCP notification");
@@ -1695,8 +1885,19 @@ mod tests {
             "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = [\"skill:blocked-skill\"]\nmax_pinned_tokens = 2000\nmax_meta_tool_tokens = 400\n",
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
 
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let app = Arc::new(
+            AppRuntime::load_with_trust_file(
+                tmp.path().to_path_buf(),
+                None,
+                None,
+                None,
+                Some(trust_file),
+            )
+            .unwrap(),
+        );
         let list_resp = handle_message(
             &app,
             json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {} }),
@@ -2007,7 +2208,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let shared_transport = Arc::clone(&initial.transport);
+        let transport_slot: TransportSlot =
+            Arc::new(std::sync::RwLock::new(Arc::clone(&initial.transport)));
         let last_hash: ToolsHashSlot =
             Arc::new(std::sync::Mutex::new(compute_tools_list_hash(&initial)));
         let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::clone(&initial)));
@@ -2034,7 +2236,7 @@ mod tests {
 
         let (list_changed, mut evicted) = reload_runtime_once(
             &app_slot,
-            &shared_transport,
+            &transport_slot,
             &last_hash,
             &notify_tx,
             tmp.path().to_path_buf(),
@@ -2043,6 +2245,7 @@ mod tests {
             None,
             Some(trust_file),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2050,5 +2253,210 @@ mod tests {
         assert_eq!(evicted, vec!["drop-srv".to_string(), "mod-srv".to_string()]);
         assert!(!list_changed);
         assert!(notify_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn validates_jsonrpc_version_rejects_null_id_and_duplicate_inflight_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+
+        let bad_ver = handle_message(&app, json!({ "jsonrpc": "1.0", "id": 1, "method": "ping" }))
+            .await
+            .unwrap();
+        assert_eq!(bad_ver["error"]["code"], json!(-32600));
+
+        let missing_ver = handle_message(&app, json!({ "id": 1, "method": "ping" }))
+            .await
+            .unwrap();
+        assert_eq!(missing_ver["error"]["code"], json!(-32600));
+
+        let null_id = handle_message(
+            &app,
+            json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(null_id["error"]["code"], json!(-32600));
+        assert!(null_id["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must not be null"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn duplicate_inflight_request_id_is_rejected_without_clobbering_original() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_srv = Arc::clone(&hold);
+        let mock_http = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            hold_srv.notified().await;
+            drop(socket);
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let agents_dir = tmp.path().join(".agents");
+        let cache_dir = tmp.path().join(DEFAULT_CACHE_REL);
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "dup-http": { "serverUrl": format!("http://{addr}/mcp") }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let srv = McpServerConfig {
+            name: "dup-http".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        };
+        let tool = McpToolDescriptor {
+            id: "mcp:dup-http:slow".to_string(),
+            server_name: "dup-http".to_string(),
+            name: "slow".to_string(),
+            source: "workspace".to_string(),
+            summary: "Slow".to_string(),
+            description: "Slow".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 10,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        SchemaCache::new(cache_dir, 3600)
+            .store_scoped(&srv, "workspace", &[tool], current_unix_ms(), None)
+            .unwrap();
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+
+        let app_slot: AppSlot = Arc::new(std::sync::RwLock::new(Arc::new(
+            AppRuntime::load_with_trust_file(
+                tmp.path().to_path_buf(),
+                Some(cfg_path),
+                None,
+                None,
+                Some(trust_file),
+            )
+            .unwrap(),
+        )));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let mut client_lines = BufReader::new(client_read).lines();
+        let server_task = tokio::spawn(async move {
+            serve_loop_with_io(app_slot, server_read, server_write, rx, None).await
+        });
+
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"lazy_call\",\"arguments\":{\"id\":\"mcp:dup-http:slow\",\"arguments\":{}}}}\n",
+            )
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let first_line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first_json: Value = serde_json::from_str(&first_line).unwrap();
+        assert_eq!(first_json["id"], json!(7));
+        assert_eq!(first_json["error"]["code"], json!(-32600));
+        assert!(first_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate"));
+
+        hold.notify_one();
+        client_write.shutdown().await.unwrap();
+
+        let second_line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second_json: Value = serde_json::from_str(&second_line).unwrap();
+        assert_eq!(second_json["id"], json!(7));
+        assert!(second_json.get("result").is_some());
+
+        mock_http.await.unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn collect_reload_fingerprint_includes_trust_and_extra_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trust_file = tmp.path().join("trusted-workspaces.json");
+        let lua_path = tmp.path().join("policy.lua");
+        let emb_path = tmp.path().join("emb.json");
+        let fp = collect_reload_fingerprint(
+            tmp.path(),
+            None,
+            None,
+            &[lua_path.clone(), emb_path.clone()],
+            Some(&trust_file),
+        );
+        let paths: BTreeSet<PathBuf> = fp.into_iter().map(|(p, _)| p).collect();
+        assert!(paths.contains(&trust_file));
+        assert!(paths.contains(&lua_path));
+        assert!(paths.contains(&emb_path));
+    }
+
+    #[tokio::test]
+    async fn in_flight_guard_frees_id_on_panic_and_respects_seq() {
+        let in_flight: Arc<std::sync::Mutex<InFlightMap>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let dummy = tokio::spawn(async {});
+        let handle = dummy.abort_handle();
+        let _ = dummy.await;
+        in_flight.lock().unwrap().insert(
+            "1".to_string(),
+            (1, Arc::new(AtomicBool::new(false)), handle),
+        );
+
+        // Guard with stale seq must not evict a newer entry.
+        {
+            let _stale = InFlightGuard {
+                in_flight: Arc::clone(&in_flight),
+                key: "1".to_string(),
+                seq: 999,
+            };
+        }
+        assert!(in_flight.lock().unwrap().contains_key("1"));
+
+        // Panicking task owning matching seq must remove the entry during unwind.
+        let map_for_panic = Arc::clone(&in_flight);
+        let join_err = tokio::spawn(async move {
+            let _guard = InFlightGuard {
+                in_flight: map_for_panic,
+                key: "1".to_string(),
+                seq: 1,
+            };
+            panic!("simulated handler panic");
+        })
+        .await
+        .unwrap_err();
+        assert!(join_err.is_panic());
+        assert!(!in_flight.lock().unwrap().contains_key("1"));
     }
 }

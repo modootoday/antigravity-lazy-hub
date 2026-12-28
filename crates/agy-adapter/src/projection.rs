@@ -1,10 +1,44 @@
-use crate::protection::extract_source_plugin;
+use crate::protection::{extract_source_plugin, plugin_name_key};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, ManagedInventory, McpServerConfig,
     McpTransportKind, PinTier, ProjectionPlan,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Strips an optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`) before JSON parsing.
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+fn is_valid_frontmatter_block(lines: &[&str]) -> bool {
+    let mut saw_key_value = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if !saw_key_value {
+                return false;
+            }
+            continue;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            return false;
+        };
+        let key_trimmed = key.trim();
+        if key_trimmed.is_empty()
+            || !key_trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
+        }
+        saw_key_value = true;
+    }
+    saw_key_value
+}
 
 /// Renders a reversible `trigger: model_decision` rule markdown projection while preserving
 /// the full rule body verbatim. Idempotent when the file already declares `model_decision`.
@@ -41,7 +75,7 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
             }
             lines.push(line.trim_end_matches('\n'));
         }
-        if found_end {
+        if found_end && is_valid_frontmatter_block(&lines) {
             let mut has_trigger = false;
             let mut has_desc = false;
             let mut new_fm: Vec<String> = Vec::with_capacity(lines.len() + 2);
@@ -191,21 +225,22 @@ pub(crate) fn render_proxied_plugin_mcp_config(
     original_bytes: &[u8],
     proxy_server_names: &[String],
 ) -> Result<Vec<u8>, AgyLazyError> {
-    let mut root: Map<String, Value> = match serde_json::from_slice::<Value>(original_bytes) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                "plugin mcp_config.json root must be a JSON object",
-            ));
-        }
-        Err(err) => {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                format!("plugin mcp_config.json is not valid JSON: {err}"),
-            ));
-        }
-    };
+    let mut root: Map<String, Value> =
+        match serde_json::from_slice::<Value>(strip_utf8_bom(original_bytes)) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "plugin mcp_config.json root must be a JSON object",
+                ));
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("plugin mcp_config.json is not valid JSON: {err}"),
+                ));
+            }
+        };
 
     let remove_set: BTreeSet<&str> = proxy_server_names.iter().map(String::as_str).collect();
     let mut removed_any = false;
@@ -256,7 +291,7 @@ pub(crate) fn render_projected_file(
             effective_keep_servers,
             existing_bytes,
             include_meta_server,
-        ),
+        )?,
         "skills.json" => render_skills_config(&pinned_only, &plan.inventory),
         "plugins.json" => render_plugins_config(&pinned_only, &plan.pinned_servers),
         "config.json" => merge_global_config(existing_bytes, effective_disable_plugins)?,
@@ -297,25 +332,42 @@ pub(crate) fn validate_disable_plugins(disable_plugins: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Renders official `mcp_config.json` containing preserved pre-existing `disabled: true`
-/// entries, retained top-level (pinned + whitelisted) servers, and optionally the unified
-/// `meta_server`. `meta_server` is omitted on global scope when `plugins/agy-lazy/mcp_config.json`
-/// is already installed to avoid duplicate registration.
+/// Renders official `mcp_config.json` containing preserved unrelated top-level keys,
+/// pre-existing `disabled: true` entries, retained top-level (pinned + whitelisted) servers,
+/// and optionally the unified `meta_server`. `meta_server` is omitted on global scope when
+/// `plugins/agy-lazy/mcp_config.json` is already installed to avoid duplicate registration.
 fn render_mcp_config(
     meta_server: &McpServerConfig,
     keep_servers: &[McpServerConfig],
     existing_bytes: Option<&[u8]>,
     include_meta_server: bool,
-) -> Value {
-    let mut servers = Map::new();
-    if let Some(bytes) = existing_bytes {
-        if let Ok(Value::Object(root_obj)) = serde_json::from_slice::<Value>(bytes) {
-            if let Some(Value::Object(existing_servers)) = root_obj.get("mcpServers") {
-                for (name, spec) in existing_servers {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
-                        servers.insert(name.clone(), spec.clone());
-                    }
+) -> Result<Value, AgyLazyError> {
+    let mut root = match existing_bytes {
+        Some(bytes) => {
+            let parsed: Value = serde_json::from_slice(strip_utf8_bom(bytes)).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("existing mcp_config.json is not valid JSON: {err}"),
+                )
+            })?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        "existing mcp_config.json root must be a JSON object",
+                    ));
                 }
+            }
+        }
+        None => Map::new(),
+    };
+
+    let mut servers = Map::new();
+    if let Some(Value::Object(existing_servers)) = root.get("mcpServers") {
+        for (name, spec) in existing_servers {
+            if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                servers.insert(name.clone(), spec.clone());
             }
         }
     }
@@ -326,9 +378,8 @@ fn render_mcp_config(
         servers.insert(meta_server.name.clone(), encode_mcp_server(meta_server));
     }
 
-    let mut root = Map::new();
     root.insert("mcpServers".to_string(), Value::Object(servers));
-    Value::Object(root)
+    Ok(Value::Object(root))
 }
 
 fn encode_mcp_server(server: &McpServerConfig) -> Value {
@@ -512,29 +563,40 @@ pub(crate) fn reconcile_global_config_baseline(
         return Ok(Some(live.to_vec()));
     }
 
-    let mut live_root: Map<String, Value> = match serde_json::from_slice::<Value>(live) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                "existing config.json root must be a JSON object",
-            ));
-        }
-        Err(err) => {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                format!("existing config.json is not valid JSON: {err}"),
-            ));
-        }
-    };
+    let mut live_root: Map<String, Value> =
+        match serde_json::from_slice::<Value>(strip_utf8_bom(live)) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "existing config.json root must be a JSON object",
+                ));
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("existing config.json is not valid JSON: {err}"),
+                ));
+            }
+        };
 
     let baseline_plugins = baseline_bytes
-        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(strip_utf8_bom(bytes)).ok())
         .and_then(|val| val.get("plugins").and_then(Value::as_object).cloned());
 
     if let Some(live_plugins) = live_root.get_mut("plugins").and_then(Value::as_object_mut) {
         for plugin in prev_disabled_plugins {
             let key = plugin.trim();
+            // Do not revert a plugin back to `enabled: false` if the live user changed it to `enabled: true`.
+            let live_is_false = live_plugins
+                .get(key)
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            if !live_is_false {
+                continue;
+            }
             let base_entry = baseline_plugins.as_ref().and_then(|bp| bp.get(key));
             match base_entry.and_then(Value::as_object) {
                 Some(base_obj) => {
@@ -578,31 +640,73 @@ pub(crate) fn reconcile_global_config_baseline(
 }
 
 /// Ensures pre-existing `disabled: true` servers from `baseline_bytes` are preserved alongside
-/// `live_bytes` `disabled: true` entries during an active re-sync (live wins on conflict).
+/// `live_bytes` `disabled: true` entries during an active re-sync (live wins on conflict),
+/// preserving unrelated top-level keys from `live_bytes` and failing closed on invalid JSON.
 pub(crate) fn merge_disabled_mcp_servers(
     live_bytes: Option<&[u8]>,
     baseline_bytes: Option<&[u8]>,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, AgyLazyError> {
+    let mut live_root: Option<Map<String, Value>> = None;
     let mut merged = Map::new();
-    for src in [baseline_bytes, live_bytes].into_iter().flatten() {
-        if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(src) {
-            if let Some(Value::Object(servers)) = root.get("mcpServers") {
-                for (name, spec) in servers {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
-                        merged.insert(name.clone(), spec.clone());
-                    }
+
+    if let Some(bytes) = baseline_bytes {
+        let parsed: Value = serde_json::from_slice(strip_utf8_bom(bytes)).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("baseline mcp_config.json is not valid JSON: {err}"),
+            )
+        })?;
+        let Value::Object(root) = parsed else {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "baseline mcp_config.json root must be a JSON object",
+            ));
+        };
+        if let Some(Value::Object(servers)) = root.get("mcpServers") {
+            for (name, spec) in servers {
+                if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    merged.insert(name.clone(), spec.clone());
                 }
             }
         }
     }
-    if merged.is_empty() {
-        return live_bytes.map(|b| b.to_vec());
+
+    if let Some(bytes) = live_bytes {
+        let parsed: Value = serde_json::from_slice(strip_utf8_bom(bytes)).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("existing mcp_config.json is not valid JSON: {err}"),
+            )
+        })?;
+        let Value::Object(root) = parsed else {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                "existing mcp_config.json root must be a JSON object",
+            ));
+        };
+        if let Some(Value::Object(servers)) = root.get("mcpServers") {
+            for (name, spec) in servers {
+                if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    merged.insert(name.clone(), spec.clone());
+                }
+            }
+        }
+        live_root = Some(root);
     }
-    let mut root = Map::new();
+
+    if merged.is_empty() {
+        return Ok(live_bytes.map(|b| b.to_vec()));
+    }
+    let mut root = live_root.unwrap_or_default();
     root.insert("mcpServers".to_string(), Value::Object(merged));
-    let mut out = serde_json::to_vec_pretty(&Value::Object(root)).ok()?;
+    let mut out = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to serialize merged mcp_config.json: {err}"),
+        )
+    })?;
     out.push(b'\n');
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Non-destructively merges `plugins.<name>.enabled = false` into an existing global `config.json`
@@ -615,7 +719,7 @@ fn merge_global_config(
 
     let mut root_obj = match existing_bytes {
         Some(bytes) => {
-            let parsed: Value = serde_json::from_slice(bytes).map_err(|err| {
+            let parsed: Value = serde_json::from_slice(strip_utf8_bom(bytes)).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
                     format!("existing config.json is not valid JSON: {err}"),
@@ -775,13 +879,13 @@ pub(crate) fn render_catalog_index_markdown(
         }
     }
     if plan.protection.proxy_plugin_mcp_servers {
-        let disabled: BTreeSet<&str> = effective_disable_plugins
+        let disabled: BTreeSet<String> = effective_disable_plugins
             .iter()
-            .map(String::as_str)
+            .map(|s| plugin_name_key(s))
             .collect();
         for target in &plan.proxy_plugin_mcp_targets {
             if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
-                || disabled.contains(target.plugin_name.as_str())
+                || disabled.contains(&plugin_name_key(&target.plugin_name))
             {
                 continue;
             }

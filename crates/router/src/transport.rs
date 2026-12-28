@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::process::Stdio;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{
@@ -47,6 +47,7 @@ pub struct LazyMcpTransport {
     config: McpProxyConfig,
     http_client: reqwest::Client,
     pool: Mutex<HashMap<String, PoolEntry>>,
+    draining: Mutex<Vec<PoolEntry>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     oauth_broker: Option<Arc<OAuthBroker>>,
@@ -58,6 +59,15 @@ struct PoolEntry {
     session: Arc<ServerSession>,
     last_used: Instant,
     in_flight: Arc<AtomicUsize>,
+    tainted: bool,
+}
+
+struct PendingSpawnGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingSpawnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -114,12 +124,17 @@ struct StdioIo {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     child: Child,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pgid: Option<u32>,
+    leader_reaped: bool,
     next_id: u64,
+    framing_dirty: bool,
 }
 
 struct StdioSession {
     server_name: String,
     io: Mutex<StdioIo>,
+    poisoned: AtomicBool,
     stderr_ring: StderrRing,
     stderr_done: watch::Receiver<bool>,
     list_changed_cb: Option<ListChangedCallback>,
@@ -171,6 +186,12 @@ fn is_internal_agy_lazy_env_key(name: &str) -> bool {
     }
 }
 
+fn is_workspace_source(source: &str) -> bool {
+    source
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("workspace"))
+}
+
 fn is_valid_env_var_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
@@ -181,7 +202,8 @@ fn is_valid_env_var_name(name: &str) -> bool {
 }
 
 /// Replaces `${VAR_NAME}` (`[A-Za-z_][A-Za-z0-9_]*`) from `std::env::var(name)` when
-/// present, leaving unknown `${...}` tokens untouched and performing a single pass.
+/// present, leaving unknown `${...}` tokens and internal `AGY_LAZY_*` variables untouched
+/// and performing a single pass.
 pub(crate) fn interpolate_env_vars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -190,7 +212,7 @@ pub(crate) fn interpolate_env_vars(raw: &str) -> String {
         let after_prefix = &rest[pos + 2..];
         if let Some(close_rel) = after_prefix.find('}') {
             let candidate = &after_prefix[..close_rel];
-            if is_valid_env_var_name(candidate) {
+            if is_valid_env_var_name(candidate) && !is_internal_agy_lazy_env_key(candidate) {
                 if let Ok(val) = std::env::var(candidate) {
                     out.push_str(&val);
                 } else {
@@ -232,8 +254,171 @@ fn configure_stdio_env(
     }
 }
 
+fn is_secret_boundary_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '&' | ';' | ',' | ')' | ']' | '}' | '>' | '\r' | '\n'
+        )
+}
+
+fn is_word_prefix_char(prev: Option<char>) -> bool {
+    prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Redacts common credential/token patterns from downstream MCP stderr output.
+pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
+    const KV_PATTERNS: &[&str] = &["bearer ", "token=", "api_key=", "password=", "secret="];
+    const TOKEN_PREFIXES: &[(&str, bool)] = &[
+        ("github_pat_", false),
+        ("sk-", true),
+        ("ghp_", false),
+        ("eyJ", true),
+    ];
+
+    let mut out = String::with_capacity(raw.len());
+    let mut idx = 0usize;
+    let len = raw.len();
+
+    while idx < len {
+        let rest = &raw[idx..];
+        let prev_char = raw[..idx].chars().next_back();
+
+        // Case-insensitive prefix matches: keep the prefix label, redact its value.
+        let mut matched_kv = None;
+        for pat in KV_PATTERNS {
+            if let Some(head) = rest.get(..pat.len()) {
+                if head.eq_ignore_ascii_case(pat) {
+                    matched_kv = Some(head);
+                    break;
+                }
+            }
+        }
+        if let Some(head) = matched_kv {
+            out.push_str(head);
+            idx += head.len();
+            // Skip any extra spaces after `Bearer ` if present.
+            if head.eq_ignore_ascii_case("bearer ") {
+                while idx < len {
+                    let Some(ch) = raw[idx..].chars().next() else {
+                        break;
+                    };
+                    if ch == ' ' || ch == '\t' {
+                        out.push(ch);
+                        idx += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Some(quote @ ('"' | '\'')) = raw[idx..].chars().next() {
+                out.push(quote);
+                idx += quote.len_utf8();
+                let val_start = idx;
+                let mut escaped = false;
+                let mut closed = false;
+                while idx < len {
+                    let Some(ch) = raw[idx..].chars().next() else {
+                        break;
+                    };
+                    idx += ch.len_utf8();
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if ch == quote {
+                        closed = true;
+                        break;
+                    }
+                }
+                let content_end = if closed { idx - quote.len_utf8() } else { idx };
+                if content_end > val_start {
+                    out.push_str("[REDACTED]");
+                }
+                if closed {
+                    out.push(quote);
+                }
+            } else {
+                let val_start = idx;
+                while idx < len {
+                    let Some(ch) = raw[idx..].chars().next() else {
+                        break;
+                    };
+                    if is_secret_boundary_char(ch) {
+                        break;
+                    }
+                    idx += ch.len_utf8();
+                }
+                if idx > val_start {
+                    out.push_str("[REDACTED]");
+                }
+            }
+            continue;
+        }
+
+        // Case-sensitive token prefixes: redact the entire token.
+        let mut matched_tok = false;
+        for &(prefix, require_boundary) in TOKEN_PREFIXES {
+            if require_boundary && is_word_prefix_char(prev_char) {
+                continue;
+            }
+            if rest.starts_with(prefix) {
+                idx += prefix.len();
+                while idx < len {
+                    let Some(ch) = raw[idx..].chars().next() else {
+                        break;
+                    };
+                    if is_secret_boundary_char(ch) {
+                        break;
+                    }
+                    idx += ch.len_utf8();
+                }
+                out.push_str("[REDACTED]");
+                matched_tok = true;
+                break;
+            }
+        }
+        if matched_tok {
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Appends `slice` into a bounded stderr ring buffer, draining on UTF-8 character boundaries.
+fn push_stderr_ring_bytes(guard: &mut VecDeque<u8>, slice: &[u8]) {
+    let overflow = guard
+        .len()
+        .saturating_add(slice.len())
+        .saturating_sub(STDERR_RING_CAPACITY);
+    if overflow > 0 {
+        let drain_len = overflow.min(guard.len());
+        guard.drain(..drain_len);
+        while guard.front().is_some_and(|b| (b & 0xC0) == 0x80) {
+            guard.pop_front();
+        }
+    }
+    let mut take_from = slice.len().saturating_sub(STDERR_RING_CAPACITY);
+    while take_from < slice.len() && (slice[take_from] & 0xC0) == 0x80 {
+        take_from += 1;
+    }
+    guard.extend(&slice[take_from..]);
+}
+
 fn sanitize_stderr_excerpt(raw: &str, max_chars: usize) -> Option<String> {
-    let sanitized: String = raw
+    let redacted = redact_stderr_secrets(raw);
+    let sanitized: String = redacted
         .chars()
         .map(|ch| {
             if ch == '\n' || ch == '\t' || !ch.is_control() {
@@ -269,9 +454,54 @@ fn read_stderr_excerpt(ring: &StderrRing) -> Option<String> {
     sanitize_stderr_excerpt(&raw, STDERR_EXCERPT_MAX_CHARS)
 }
 
+async fn process_stderr_stream<R, F>(mut reader: R, mut on_line: F)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&str),
+{
+    let mut flush = |pending: &mut Vec<u8>| {
+        if !pending.is_empty() {
+            let lossy = String::from_utf8_lossy(pending);
+            let redacted = redact_stderr_secrets(&lossy);
+            on_line(&redacted);
+            pending.clear();
+        }
+    };
+
+    let mut buf = [0u8; 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut slice = &buf[..n];
+                while !slice.is_empty() {
+                    let room = STDERR_RING_CAPACITY.saturating_sub(pending.len());
+                    if room == 0 {
+                        flush(&mut pending);
+                        continue;
+                    }
+                    let (take, should_flush) = match slice.iter().position(|&b| b == b'\n') {
+                        Some(nl_pos) if nl_pos < room => (nl_pos + 1, true),
+                        _ if slice.len() >= room => (room, true),
+                        _ => (slice.len(), false),
+                    };
+                    pending.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    if should_flush {
+                        flush(&mut pending);
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut pending);
+}
+
 async fn enrich_stdio_error(
     mut err: AgyLazyError,
     child: &mut Child,
+    leader_reaped: &mut bool,
     stderr_ring: &StderrRing,
     stderr_done: &watch::Receiver<bool>,
 ) -> AgyLazyError {
@@ -285,14 +515,34 @@ async fn enrich_stdio_error(
         return err;
     }
 
-    if err.code == ErrorCode::RouterTransportError && matches!(child.try_wait(), Ok(None)) {
-        let _ = tokio::time::timeout(Duration::from_millis(50), child.wait()).await;
+    if !*leader_reaped && err.code == ErrorCode::RouterTransportError {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                *leader_reaped = true;
+            }
+            Ok(None) => {
+                if matches!(
+                    tokio::time::timeout(Duration::from_millis(50), child.wait()).await,
+                    Ok(Ok(_))
+                ) {
+                    *leader_reaped = true;
+                }
+            }
+            Err(_) => {}
+        }
     }
 
-    let exit_status = match child.try_wait() {
-        Ok(Some(status)) => Some(status.to_string()),
-        Ok(None) => None,
-        Err(wait_err) => Some(format!("wait-error: {wait_err}")),
+    let exit_status = if *leader_reaped {
+        Some("reaped".to_string())
+    } else {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *leader_reaped = true;
+                Some(status.to_string())
+            }
+            Ok(None) => None,
+            Err(wait_err) => Some(format!("wait-error: {wait_err}")),
+        }
     };
     if (exit_status.is_some() || err.code == ErrorCode::RouterTransportError)
         && !*stderr_done.borrow()
@@ -319,9 +569,26 @@ async fn enrich_stdio_error(
     err
 }
 
+#[cfg(any(unix, test))]
+fn pgid_to_signal(
+    leader_reaped: bool,
+    live_pid: Option<u32>,
+    saved_pgid: Option<u32>,
+) -> Option<u32> {
+    if leader_reaped {
+        None
+    } else {
+        live_pid.or(saved_pgid)
+    }
+}
+
 #[cfg(windows)]
-async fn kill_process_tree(child: &mut Child) {
+async fn kill_process_tree(child: &mut Child, _pgid: Option<u32>, leader_reaped: &mut bool) {
+    if *leader_reaped {
+        return;
+    }
     if matches!(child.try_wait(), Ok(Some(_))) {
+        *leader_reaped = true;
         return;
     }
     if let Some(pid) = child.id() {
@@ -334,28 +601,42 @@ async fn kill_process_tree(child: &mut Child) {
         let _ = tokio::time::timeout(Duration::from_secs(2), tk.status()).await;
     }
     let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    if matches!(
+        tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        *leader_reaped = true;
+    }
 }
 
 #[cfg(unix)]
-async fn kill_process_tree(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
+async fn kill_process_tree(child: &mut Child, saved_pgid: Option<u32>, leader_reaped: &mut bool) {
+    // While the leader is unreaped (even as a zombie), the kernel prevents PID/PGID reuse.
+    // Never signal `-pgid` after `try_wait()`/`wait()` has reaped the leader.
+    let Some(pid) = pgid_to_signal(*leader_reaped, child.id(), saved_pgid) else {
         return;
-    }
-    if let Some(pid) = child.id() {
-        let pgid = format!("-{pid}");
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            Command::new("kill")
-                .args(["-TERM", &pgid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
-        .await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
-        if matches!(child.try_wait(), Ok(None)) {
+    };
+    let pgid = format!("-{pid}");
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+    match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+        Ok(Ok(_)) => {
+            *leader_reaped = true;
+            return;
+        }
+        Ok(Err(_)) => {
+            return;
+        }
+        Err(_) => {
+            // Leader is still unreaped; safe to escalate to SIGKILL on the process group.
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
                 Command::new("kill")
@@ -369,20 +650,48 @@ async fn kill_process_tree(child: &mut Child) {
         }
     }
     let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    if matches!(
+        tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        *leader_reaped = true;
+    }
 }
 
 #[cfg(not(any(windows, unix)))]
-async fn kill_process_tree(child: &mut Child) {
+async fn kill_process_tree(child: &mut Child, _pgid: Option<u32>, leader_reaped: &mut bool) {
+    if *leader_reaped {
+        return;
+    }
     let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    if matches!(
+        tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        *leader_reaped = true;
+    }
 }
 
 impl StdioSession {
     fn is_dead(&self) -> bool {
+        if self.poisoned.load(Ordering::Acquire) {
+            return true;
+        }
         match self.io.try_lock() {
-            Ok(mut io) => !matches!(io.child.try_wait(), Ok(None)),
-            Err(_) => false,
+            Ok(mut io) => {
+                if io.framing_dirty || io.leader_reaped {
+                    return true;
+                }
+                match io.child.try_wait() {
+                    Ok(None) => false,
+                    Ok(Some(_)) => {
+                        io.leader_reaped = true;
+                        true
+                    }
+                    Err(_) => true,
+                }
+            }
+            Err(_) => self.poisoned.load(Ordering::Acquire),
         }
     }
 
@@ -426,10 +735,12 @@ impl StdioSession {
             )
         })?;
 
+        let pgid = child.id();
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                kill_process_tree(&mut child).await;
+                let mut leader_reaped = false;
+                kill_process_tree(&mut child, pgid, &mut leader_reaped).await;
                 return Err(AgyLazyError::new(
                     ErrorCode::RouterSpawnFailed,
                     format!("missing stdin pipe for MCP server '{server_name}'"),
@@ -439,7 +750,8 @@ impl StdioSession {
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                kill_process_tree(&mut child).await;
+                let mut leader_reaped = false;
+                kill_process_tree(&mut child, pgid, &mut leader_reaped).await;
                 return Err(AgyLazyError::new(
                     ErrorCode::RouterSpawnFailed,
                     format!("missing stdout pipe for MCP server '{server_name}'"),
@@ -451,37 +763,21 @@ impl StdioSession {
             STDERR_RING_CAPACITY,
         )));
         let (stderr_done_tx, stderr_done_rx) = watch::channel(false);
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(stderr) = child.stderr.take() {
             let name = server_name.to_string();
             let ring = Arc::clone(&stderr_ring);
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                loop {
-                    match stderr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let slice = &buf[..n];
-                            if let Ok(mut guard) = ring.lock() {
-                                let overflow = guard
-                                    .len()
-                                    .saturating_add(slice.len())
-                                    .saturating_sub(STDERR_RING_CAPACITY);
-                                if overflow > 0 {
-                                    let drain_len = overflow.min(guard.len());
-                                    guard.drain(..drain_len);
-                                }
-                                let take_from = slice.len().saturating_sub(STDERR_RING_CAPACITY);
-                                guard.extend(&slice[take_from..]);
-                            }
-                            let text = String::from_utf8_lossy(slice);
-                            tracing::debug!(
-                                target: "agy_lazy_downstream_stderr",
-                                server = %name,
-                                "{text}"
-                            );
-                        }
+                process_stderr_stream(stderr, |redacted| {
+                    if let Ok(mut guard) = ring.lock() {
+                        push_stderr_ring_bytes(&mut guard, redacted.as_bytes());
                     }
-                }
+                    tracing::debug!(
+                        target: "agy_lazy_downstream_stderr",
+                        server = %name,
+                        "{redacted}"
+                    );
+                })
+                .await;
                 let _ = stderr_done_tx.send(true);
             });
         } else {
@@ -492,7 +788,10 @@ impl StdioSession {
             stdin,
             stdout: BufReader::new(stdout),
             child,
+            pgid,
+            leader_reaped: false,
             next_id: 1,
+            framing_dirty: false,
         };
 
         let init_id = io.next_id;
@@ -513,25 +812,39 @@ impl StdioSession {
             Ok(Ok(())) => Ok(Self {
                 server_name: server_name.to_string(),
                 io: Mutex::new(io),
+                poisoned: AtomicBool::new(false),
                 stderr_ring,
                 stderr_done: stderr_done_rx,
                 list_changed_cb,
             }),
             Ok(Err(err)) => {
-                let enriched =
-                    enrich_stdio_error(err, &mut io.child, &stderr_ring, &stderr_done_rx).await;
-                kill_process_tree(&mut io.child).await;
+                let pgid = io.pgid;
+                let enriched = enrich_stdio_error(
+                    err,
+                    &mut io.child,
+                    &mut io.leader_reaped,
+                    &stderr_ring,
+                    &stderr_done_rx,
+                )
+                .await;
+                kill_process_tree(&mut io.child, pgid, &mut io.leader_reaped).await;
                 Err(enriched)
             }
             Err(_) => {
+                let pgid = io.pgid;
                 let timeout_err = AgyLazyError::new(
                     ErrorCode::RouterTimeout,
                     format!("MCP server '{server_name}' handshake timed out"),
                 );
-                let enriched =
-                    enrich_stdio_error(timeout_err, &mut io.child, &stderr_ring, &stderr_done_rx)
-                        .await;
-                kill_process_tree(&mut io.child).await;
+                let enriched = enrich_stdio_error(
+                    timeout_err,
+                    &mut io.child,
+                    &mut io.leader_reaped,
+                    &stderr_ring,
+                    &stderr_done_rx,
+                )
+                .await;
+                kill_process_tree(&mut io.child, pgid, &mut io.leader_reaped).await;
                 Err(enriched)
             }
         }
@@ -559,8 +872,17 @@ impl StdioSession {
                 ));
             }
 
-            let (result, mut io) = {
+            let (req_id, result, mut io) = {
                 let mut io = self.io.lock().await;
+                if io.framing_dirty {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "stdio session for server '{}' has dirty framing after prior cancel/timeout",
+                            self.server_name
+                        ),
+                    ));
+                }
                 let req_id = io.next_id;
                 io.next_id += 1;
                 let request = build_tools_list_request(req_id, cursor.as_deref());
@@ -568,32 +890,40 @@ impl StdioSession {
                     let io_ref = &mut *io;
                     tokio::time::timeout(
                         remaining,
-                        send_stdio_request(
+                        send_stdio_request_tracked(
                             &mut io_ref.stdin,
                             &mut io_ref.stdout,
                             req_id,
                             &request,
                             &self.server_name,
                             self.list_changed_cb.as_ref(),
+                            &mut io_ref.framing_dirty,
                         ),
                     )
                     .await
                 };
-                (res, io)
+                (req_id, res, io)
             };
 
             let payload = match result {
                 Ok(Ok(val)) => val,
                 Ok(Err(err)) => {
+                    if io.framing_dirty {
+                        self.poisoned.store(true, Ordering::Release);
+                    }
+                    let io_ref = &mut *io;
                     return Err(enrich_stdio_error(
                         err,
-                        &mut io.child,
+                        &mut io_ref.child,
+                        &mut io_ref.leader_reaped,
                         &self.stderr_ring,
                         &self.stderr_done,
                     )
                     .await);
                 }
                 Err(_) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    emit_best_effort_cancelled(&mut io.stdin, req_id, "timeout").await;
                     tracing::warn!(
                         server = %self.server_name,
                         page,
@@ -607,9 +937,11 @@ impl StdioSession {
                             timeout.as_millis()
                         ),
                     );
+                    let io_ref = &mut *io;
                     return Err(enrich_stdio_error(
                         timeout_err,
-                        &mut io.child,
+                        &mut io_ref.child,
+                        &mut io_ref.leader_reaped,
                         &self.stderr_ring,
                         &self.stderr_done,
                     )
@@ -645,6 +977,16 @@ impl StdioSession {
         timeout: Duration,
     ) -> Result<Value, AgyLazyError> {
         let mut io = self.io.lock().await;
+        if io.framing_dirty {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!(
+                    "stdio session for server '{}' has dirty framing after prior cancel/timeout",
+                    self.server_name
+                ),
+            ));
+        }
         let req_id = io.next_id;
         io.next_id += 1;
         let request = build_tool_call_request(req_id, tool_name, arguments);
@@ -653,13 +995,14 @@ impl StdioSession {
             let io_ref = &mut *io;
             tokio::time::timeout(
                 timeout,
-                send_stdio_request(
+                send_stdio_request_tracked(
                     &mut io_ref.stdin,
                     &mut io_ref.stdout,
                     req_id,
                     &request,
                     &self.server_name,
                     self.list_changed_cb.as_ref(),
+                    &mut io_ref.framing_dirty,
                 ),
             )
             .await
@@ -668,12 +1011,22 @@ impl StdioSession {
         match result {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(err)) => {
-                Err(
-                    enrich_stdio_error(err, &mut io.child, &self.stderr_ring, &self.stderr_done)
-                        .await,
+                if io.framing_dirty {
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                let io_ref = &mut *io;
+                Err(enrich_stdio_error(
+                    err,
+                    &mut io_ref.child,
+                    &mut io_ref.leader_reaped,
+                    &self.stderr_ring,
+                    &self.stderr_done,
                 )
+                .await)
             }
             Err(_) => {
+                self.poisoned.store(true, Ordering::Release);
+                emit_best_effort_cancelled(&mut io.stdin, req_id, "timeout").await;
                 tracing::warn!(
                     server = %self.server_name,
                     tool = %tool_name,
@@ -687,9 +1040,11 @@ impl StdioSession {
                         timeout.as_millis()
                     ),
                 );
+                let io_ref = &mut *io;
                 Err(enrich_stdio_error(
                     timeout_err,
-                    &mut io.child,
+                    &mut io_ref.child,
+                    &mut io_ref.leader_reaped,
                     &self.stderr_ring,
                     &self.stderr_done,
                 )
@@ -699,13 +1054,31 @@ impl StdioSession {
     }
 
     async fn shutdown(&self) {
+        self.poisoned.store(true, Ordering::Release);
         let mut io = self.io.lock().await;
         let _ = io.stdin.shutdown().await;
-        let _ = tokio::time::timeout(Duration::from_millis(150), io.child.wait()).await;
-        if matches!(io.child.try_wait(), Ok(None)) {
-            kill_process_tree(&mut io.child).await;
+        if !io.leader_reaped {
+            match tokio::time::timeout(Duration::from_millis(150), io.child.wait()).await {
+                Ok(Ok(_)) => {
+                    io.leader_reaped = true;
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    let pgid = io.pgid;
+                    let io_ref = &mut *io;
+                    kill_process_tree(&mut io_ref.child, pgid, &mut io_ref.leader_reaped).await;
+                }
+            }
         }
     }
+}
+
+fn has_bearer_oauth_challenge(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| parse_www_authenticate(raw).is_some())
 }
 
 fn negotiate_protocol_version(init_result: &Value) -> String {
@@ -845,7 +1218,7 @@ impl HttpSession {
 
         let mut response_opt = None;
         for attempt in 0..2 {
-            let header_map = self.build_request_headers().await?;
+            let (header_map, used_access_token) = self.build_request_headers(deadline).await?;
             let remaining_send = deadline.saturating_duration_since(Instant::now());
             if remaining_send.is_zero() {
                 return Err(AgyLazyError::new(
@@ -891,9 +1264,79 @@ impl HttpSession {
                 && !has_explicit_auth
             {
                 if let Some(ref broker) = self.oauth_broker {
-                    if broker.load_token(&self.server_name)?.is_some() {
-                        broker.force_refresh_token(&self.server_name).await?;
-                        continue;
+                    let has_bearer_challenge = has_bearer_oauth_challenge(response.headers());
+                    match broker.load_token(&self.server_name) {
+                        Ok(Some(_)) => {
+                            let rem_refresh = deadline.saturating_duration_since(Instant::now());
+                            if rem_refresh.is_zero() {
+                                let mut details = serde_json::Map::new();
+                                details.insert("http_status".to_string(), Value::from(401u16));
+                                details.insert(
+                                    "oauth_challenge".to_string(),
+                                    Value::Bool(has_bearer_challenge),
+                                );
+                                return Err(AgyLazyError::new(
+                                    ErrorCode::RouterTimeout,
+                                    format!(
+                                        "OAuth token refresh for '{}' timed out after {}ms",
+                                        self.server_name,
+                                        timeout.as_millis()
+                                    ),
+                                )
+                                .with_details(details));
+                            }
+                            let refresh_res = tokio::time::timeout(
+                                rem_refresh,
+                                broker.force_refresh_token(
+                                    &self.server_name,
+                                    used_access_token.as_deref(),
+                                ),
+                            )
+                            .await;
+                            match refresh_res {
+                                Ok(Ok(_)) => continue,
+                                Ok(Err(mut err)) => {
+                                    let mut details = err.details.take().unwrap_or_default();
+                                    details.insert("http_status".to_string(), Value::from(401u16));
+                                    details.insert(
+                                        "oauth_challenge".to_string(),
+                                        Value::Bool(has_bearer_challenge),
+                                    );
+                                    err.details = Some(details);
+                                    return Err(err);
+                                }
+                                Err(_) => {
+                                    let mut details = serde_json::Map::new();
+                                    details.insert("http_status".to_string(), Value::from(401u16));
+                                    details.insert(
+                                        "oauth_challenge".to_string(),
+                                        Value::Bool(has_bearer_challenge),
+                                    );
+                                    return Err(AgyLazyError::new(
+                                        ErrorCode::RouterTimeout,
+                                        format!(
+                                            "OAuth token refresh for '{}' timed out after {}ms",
+                                            self.server_name,
+                                            timeout.as_millis()
+                                        ),
+                                    )
+                                    .with_details(details));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            // No stored token available to refresh; fall through to emit 401 diagnostics.
+                        }
+                        Err(mut err) => {
+                            let mut details = err.details.take().unwrap_or_default();
+                            details.insert("http_status".to_string(), Value::from(401u16));
+                            details.insert(
+                                "oauth_challenge".to_string(),
+                                Value::Bool(has_bearer_challenge),
+                            );
+                            err.details = Some(details);
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -949,12 +1392,7 @@ impl HttpSession {
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
             {
-                let has_bearer_challenge = response
-                    .headers()
-                    .get(WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_www_authenticate)
-                    .is_some();
+                let has_bearer_challenge = has_bearer_oauth_challenge(response.headers());
                 let mut details = serde_json::Map::new();
                 details.insert("http_status".to_string(), Value::from(status.as_u16()));
                 details.insert(
@@ -1089,7 +1527,7 @@ impl HttpSession {
         }
     }
 
-    async fn build_request_headers(&self) -> Result<HeaderMap, AgyLazyError> {
+    async fn build_base_headers(&self) -> Result<(HeaderMap, bool), AgyLazyError> {
         let mut map = HeaderMap::new();
         map.insert(
             ACCEPT,
@@ -1125,23 +1563,6 @@ impl HttpSession {
             })?;
             map.insert(name, val);
         }
-        if !has_explicit_auth {
-            if let Some(ref broker) = self.oauth_broker {
-                if let Some(token) = broker.get_valid_access_token(&self.server_name).await? {
-                    let auth_val =
-                        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
-                            AgyLazyError::new(
-                                ErrorCode::RouterTransportError,
-                                format!(
-                                    "invalid OAuth access token header for '{}': {err}",
-                                    self.server_name
-                                ),
-                            )
-                        })?;
-                    map.insert(AUTHORIZATION, auth_val);
-                }
-            }
-        }
         if !self.protocol_version.is_empty() {
             let ver_val = HeaderValue::from_str(&self.protocol_version).map_err(|err| {
                 AgyLazyError::new(
@@ -1166,6 +1587,73 @@ impl HttpSession {
             })?;
             map.insert(HeaderName::from_static(MCP_SESSION_HEADER), val);
         }
+        Ok((map, has_explicit_auth))
+    }
+
+    async fn build_request_headers(
+        &self,
+        deadline: Instant,
+    ) -> Result<(HeaderMap, Option<String>), AgyLazyError> {
+        let (mut map, has_explicit_auth) = self.build_base_headers().await?;
+        let mut used_access_token = None;
+        if !has_explicit_auth {
+            if let Some(ref broker) = self.oauth_broker {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!(
+                            "OAuth token lookup for '{}' timed out before sending request",
+                            self.server_name
+                        ),
+                    ));
+                }
+                let maybe_token = tokio::time::timeout(
+                    remaining,
+                    broker.get_valid_access_token(&self.server_name),
+                )
+                .await
+                .map_err(|_| {
+                    AgyLazyError::new(
+                        ErrorCode::RouterTimeout,
+                        format!("OAuth token lookup for '{}' timed out", self.server_name),
+                    )
+                })??;
+                if let Some(token) = maybe_token {
+                    let auth_val =
+                        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
+                            AgyLazyError::new(
+                                ErrorCode::RouterTransportError,
+                                format!(
+                                    "invalid OAuth access token header for '{}': {err}",
+                                    self.server_name
+                                ),
+                            )
+                        })?;
+                    map.insert(AUTHORIZATION, auth_val);
+                    used_access_token = Some(token);
+                }
+            }
+        }
+        Ok((map, used_access_token))
+    }
+
+    async fn build_shutdown_headers(&self) -> Result<HeaderMap, AgyLazyError> {
+        let (mut map, has_explicit_auth) = self.build_base_headers().await?;
+        // Never refresh OAuth tokens during shutdown(); reuse an already-valid disk token only.
+        if !has_explicit_auth {
+            if let Some(ref broker) = self.oauth_broker {
+                if let Ok(Some(stored)) = broker.load_token(&self.server_name) {
+                    if !stored.is_expiring_within(0) {
+                        if let Ok(auth_val) =
+                            HeaderValue::from_str(&format!("Bearer {}", stored.access_token))
+                        {
+                            map.insert(AUTHORIZATION, auth_val);
+                        }
+                    }
+                }
+            }
+        }
         Ok(map)
     }
 
@@ -1173,7 +1661,7 @@ impl HttpSession {
         let sid = self.session_id.lock().await.clone();
         if let Some(sid) = sid {
             let mut req = self.client.delete(&self.url);
-            if let Ok(headers) = self.build_request_headers().await {
+            if let Ok(headers) = self.build_shutdown_headers().await {
                 req = req.headers(headers);
             } else if let Ok(val) = HeaderValue::from_str(&sid) {
                 req = req.header(HeaderName::from_static(MCP_SESSION_HEADER), val);
@@ -1187,16 +1675,20 @@ impl HttpSession {
 
 impl LazyMcpTransport {
     pub fn new(config: McpProxyConfig) -> Result<Self, AgyLazyError> {
-        let http_client = reqwest::Client::builder().build().map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::RouterTransportError,
-                format!("failed to initialize Streamable HTTP client: {err}"),
-            )
-        })?;
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("failed to initialize Streamable HTTP client: {err}"),
+                )
+            })?;
         Ok(Self {
             config,
             http_client,
             pool: Mutex::new(HashMap::new()),
+            draining: Mutex::new(Vec::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             pending_spawns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oauth_broker: None,
@@ -1280,9 +1772,75 @@ impl LazyMcpTransport {
         self
     }
 
-    /// Returns the number of currently warm downstream server sessions.
+    /// Returns the number of currently warm or draining downstream server sessions.
     pub async fn active_count(&self) -> usize {
-        self.pool.lock().await.len()
+        let pool = self.pool.lock().await;
+        let draining = self.draining.lock().await;
+        pool.len().saturating_add(draining.len())
+    }
+
+    /// Marks all pooled sessions tainted, moves them to draining so new lookups stop seeing
+    /// them, shuts down idle sessions immediately, waits up to `grace` for in-flight calls to
+    /// finish, and then forcefully shuts down any remaining sessions.
+    pub async fn shutdown_graceful(&self, grace: Duration) {
+        let idle_now: Vec<Arc<ServerSession>> = {
+            let mut pool = self.pool.lock().await;
+            let mut draining = self.draining.lock().await;
+            for (_, mut entry) in pool.drain() {
+                entry.tainted = true;
+                draining.push(entry);
+            }
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < draining.len() {
+                if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                    ready.push(draining.swap_remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            ready
+        };
+        for session in idle_now {
+            session.shutdown().await;
+        }
+
+        let deadline = Instant::now() + grace;
+        loop {
+            let (ready, remaining_busy) = {
+                let mut draining = self.draining.lock().await;
+                let mut ready = Vec::new();
+                let mut idx = 0;
+                while idx < draining.len() {
+                    if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                        ready.push(draining.swap_remove(idx).session);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                (ready, draining.len())
+            };
+            for session in ready {
+                session.shutdown().await;
+            }
+            if remaining_busy == 0 {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            tokio::time::sleep(rem.min(Duration::from_millis(20))).await;
+        }
+
+        let forced: Vec<Arc<ServerSession>> = {
+            let mut draining = self.draining.lock().await;
+            draining.drain(..).map(|entry| entry.session).collect()
+        };
+        for session in forced {
+            session.shutdown().await;
+        }
+        self.prune_spawn_locks().await;
     }
 
     async fn prune_spawn_locks(&self) {
@@ -1297,6 +1855,40 @@ impl LazyMcpTransport {
             .entry(server_name.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    async fn acquire_spawn_slot(
+        &self,
+        server_name: &str,
+    ) -> Result<PendingSpawnGuard, AgyLazyError> {
+        let max_servers = self.config.max_concurrent_servers as usize;
+        let (active, pending) = {
+            let pool = self.pool.lock().await;
+            let draining = self.draining.lock().await;
+            let pending = self.pending_spawns.load(Ordering::Acquire);
+            (pool.len().saturating_add(draining.len()), pending)
+        };
+        if active.saturating_add(pending) >= max_servers {
+            let _ = self.shutdown_idle().await;
+        }
+        let pool = self.pool.lock().await;
+        let draining = self.draining.lock().await;
+        let pending_now = self.pending_spawns.load(Ordering::Acquire);
+        if pool
+            .len()
+            .saturating_add(draining.len())
+            .saturating_add(pending_now)
+            >= max_servers
+        {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterConcurrencyLimit,
+                format!(
+                    "max_concurrent_servers ({max_servers}) reached; cannot spawn '{server_name}'"
+                ),
+            ));
+        }
+        self.pending_spawns.fetch_add(1, Ordering::AcqRel);
+        Ok(PendingSpawnGuard(Arc::clone(&self.pending_spawns)))
     }
 
     async fn get_or_spawn(
@@ -1317,43 +1909,9 @@ impl LazyMcpTransport {
             return Ok((session, false, pool_key, in_flight));
         }
 
-        let max_servers = self.config.max_concurrent_servers as usize;
-        struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
-        let _pending_guard = {
-            let (active, pending) = {
-                let pool = self.pool.lock().await;
-                let pending = self
-                    .pending_spawns
-                    .load(std::sync::atomic::Ordering::Acquire);
-                (pool.len(), pending)
-            };
-            if active.saturating_add(pending) >= max_servers {
-                let _ = self.shutdown_idle().await;
-            }
-            let pool = self.pool.lock().await;
-            let pending_now = self
-                .pending_spawns
-                .load(std::sync::atomic::Ordering::Acquire);
-            if pool.len().saturating_add(pending_now) >= max_servers {
-                return Err(AgyLazyError::new(
-                    ErrorCode::RouterConcurrencyLimit,
-                    format!(
-                        "max_concurrent_servers ({max_servers}) reached; cannot spawn '{}'",
-                        server.name
-                    ),
-                ));
-            }
-            self.pending_spawns
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            PendingGuard(std::sync::Arc::clone(&self.pending_spawns))
-        };
+        let _pending_guard = self.acquire_spawn_slot(&server.name).await?;
 
-        let is_workspace = server.source.starts_with("workspace");
+        let is_workspace = is_workspace_source(&server.source);
         let session = match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
                 Arc::new(ServerSession::Stdio(Box::new(
@@ -1389,16 +1947,33 @@ impl LazyMcpTransport {
 
         let in_flight_counter = Arc::new(AtomicUsize::new(0));
         let in_flight_guard = InFlightGuard::acquire(&in_flight_counter);
-        let mut pool = self.pool.lock().await;
-        pool.insert(
-            pool_key.clone(),
-            PoolEntry {
-                session: session.clone(),
-                last_used: Instant::now(),
-                in_flight: in_flight_counter,
-            },
-        );
+        let displaced_to_shutdown = {
+            let mut pool = self.pool.lock().await;
+            let displaced = pool.insert(
+                pool_key.clone(),
+                PoolEntry {
+                    session: session.clone(),
+                    last_used: Instant::now(),
+                    in_flight: in_flight_counter,
+                    tainted: false,
+                },
+            );
+            if let Some(mut old) = displaced {
+                old.tainted = true;
+                if old.in_flight.load(Ordering::Acquire) == 0 {
+                    Some(old.session)
+                } else {
+                    self.draining.lock().await.push(old);
+                    None
+                }
+            } else {
+                None
+            }
+        };
         drop(_pending_guard);
+        if let Some(old_session) = displaced_to_shutdown {
+            old_session.shutdown().await;
+        }
         Ok((session, true, pool_key, in_flight_guard))
     }
 
@@ -1409,15 +1984,23 @@ impl LazyMcpTransport {
         let candidate = {
             let pool = self.pool.lock().await;
             pool.get(server_name)
-                .map(|entry| Arc::clone(&entry.session))
+                .map(|entry| (Arc::clone(&entry.session), entry.tainted))
         }?;
 
-        if candidate.is_dead() {
+        if candidate.1 || candidate.0.is_dead() {
             let removed = {
                 let mut pool = self.pool.lock().await;
-                match pool.get(server_name) {
-                    Some(entry) if Arc::ptr_eq(&entry.session, &candidate) => {
-                        pool.remove(server_name)
+                match pool.get_mut(server_name) {
+                    Some(entry) if Arc::ptr_eq(&entry.session, &candidate.0) => {
+                        if entry.in_flight.load(Ordering::Acquire) == 0 {
+                            pool.remove(server_name)
+                        } else {
+                            entry.tainted = true;
+                            if let Some(moved) = pool.remove(server_name) {
+                                self.draining.lock().await.push(moved);
+                            }
+                            None
+                        }
                     }
                     _ => None,
                 }
@@ -1431,7 +2014,7 @@ impl LazyMcpTransport {
 
         let mut pool = self.pool.lock().await;
         let entry = pool.get_mut(server_name)?;
-        if !Arc::ptr_eq(&entry.session, &candidate) {
+        if entry.tainted || !Arc::ptr_eq(&entry.session, &candidate.0) {
             return None;
         }
         entry.last_used = Instant::now();
@@ -1446,12 +2029,81 @@ impl LazyMcpTransport {
         }
     }
 
-    async fn evict_pool_key(&self, pool_key: &str) {
-        let removed = self.pool.lock().await.remove(pool_key);
-        if let Some(entry) = removed {
-            entry.session.shutdown().await;
+    async fn evict_pool_key(&self, pool_key: &str, failed_session: &Arc<ServerSession>) {
+        let removed: Vec<Arc<ServerSession>> = {
+            let mut out = Vec::new();
+            let mut pool = self.pool.lock().await;
+            let mut draining = self.draining.lock().await;
+            if let Some(entry) = pool.get_mut(pool_key) {
+                if Arc::ptr_eq(&entry.session, failed_session) {
+                    if entry.in_flight.load(Ordering::Acquire) == 0 {
+                        if let Some(evicted) = pool.remove(pool_key) {
+                            out.push(evicted.session);
+                        }
+                    } else {
+                        // Other callers are still using this session; taint it and move it to
+                        // `draining` so no new callers acquire it and its shutdown cannot be
+                        // skipped even if `pool` inserts a replacement session for `pool_key`.
+                        entry.tainted = true;
+                        if let Some(moved) = pool.remove(pool_key) {
+                            draining.push(moved);
+                        }
+                    }
+                }
+            }
+            let mut idx = 0;
+            while idx < draining.len() {
+                if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                    out.push(draining.swap_remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            out
+        };
+        let had_removed = !removed.is_empty();
+        for sess in removed {
+            sess.shutdown().await;
         }
-        self.prune_spawn_locks().await;
+        if had_removed {
+            self.prune_spawn_locks().await;
+        }
+    }
+
+    async fn reap_if_tainted_idle(&self, pool_key: &str, session: &Arc<ServerSession>) {
+        let removed: Vec<Arc<ServerSession>> = {
+            let mut out = Vec::new();
+            let mut pool = self.pool.lock().await;
+            let remove_pool = matches!(
+                pool.get(pool_key),
+                Some(entry)
+                    if entry.tainted
+                        && Arc::ptr_eq(&entry.session, session)
+                        && entry.in_flight.load(Ordering::Acquire) == 0
+            );
+            if remove_pool {
+                if let Some(entry) = pool.remove(pool_key) {
+                    out.push(entry.session);
+                }
+            }
+            let mut draining = self.draining.lock().await;
+            let mut idx = 0;
+            while idx < draining.len() {
+                if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                    out.push(draining.swap_remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            out
+        };
+        let had_removed = !removed.is_empty();
+        for sess in removed {
+            sess.shutdown().await;
+        }
+        if had_removed {
+            self.prune_spawn_locks().await;
+        }
     }
 
     /// Evicts and shuts down all warm sessions belonging to `server_name`
@@ -1494,7 +2146,8 @@ impl McpTransportPort for LazyMcpTransport {
             self.config.call_timeout_ms
         };
         let timeout = Duration::from_millis(eff_ms);
-        let is_workspace = server.source.starts_with("workspace");
+        let is_workspace = is_workspace_source(&server.source);
+        let _pending_guard = self.acquire_spawn_slot(&server.name).await?;
 
         match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
@@ -1577,11 +2230,13 @@ impl McpTransportPort for LazyMcpTransport {
             McpTransportKind::StreamableHttp { .. } => None,
         };
 
-        let (session, spawned_cold, pool_key, _in_flight_guard) = self
+        let (session, spawned_cold, pool_key, in_flight_guard) = self
             .get_or_spawn(server, timeout, effective_cwd.as_deref())
             .await?;
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
+            drop(in_flight_guard);
+            self.reap_if_tainted_idle(&pool_key, &session).await;
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTimeout,
                 format!("call to '{tool_name}' on '{}' timed out", server.name),
@@ -1590,7 +2245,9 @@ impl McpTransportPort for LazyMcpTransport {
 
         match session.call_tool(tool_name, arguments, remaining).await {
             Ok(content) => {
+                drop(in_flight_guard);
                 self.touch_last_used(&pool_key).await;
+                self.reap_if_tainted_idle(&pool_key, &session).await;
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let is_error = content
                     .get("isError")
@@ -1604,6 +2261,7 @@ impl McpTransportPort for LazyMcpTransport {
                 })
             }
             Err(err) => {
+                drop(in_flight_guard);
                 let is_jsonrpc_err = err
                     .details
                     .as_ref()
@@ -1624,7 +2282,9 @@ impl McpTransportPort for LazyMcpTransport {
                     && matches!(server.transport, McpTransportKind::Stdio { .. }))
                     || is_http_session_expired
                 {
-                    self.evict_pool_key(&pool_key).await;
+                    self.evict_pool_key(&pool_key, &session).await;
+                } else {
+                    self.reap_if_tainted_idle(&pool_key, &session).await;
                 }
                 Err(err)
             }
@@ -1639,14 +2299,24 @@ impl McpTransportPort for LazyMcpTransport {
                 .iter()
                 .filter(|(_, entry)| {
                     entry.in_flight.load(Ordering::Acquire) == 0
-                        && entry.last_used.elapsed() >= idle_limit
+                        && (entry.tainted || entry.last_used.elapsed() >= idle_limit)
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
-            expired
+            let mut out: Vec<Arc<ServerSession>> = expired
                 .into_iter()
                 .filter_map(|name| pool.remove(&name).map(|e| e.session))
-                .collect()
+                .collect();
+            let mut draining = self.draining.lock().await;
+            let mut idx = 0;
+            while idx < draining.len() {
+                if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                    out.push(draining.swap_remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            out
         };
 
         let count = to_shutdown.len();
@@ -1660,7 +2330,11 @@ impl McpTransportPort for LazyMcpTransport {
     async fn shutdown_all(&self) {
         let sessions: Vec<Arc<ServerSession>> = {
             let mut pool = self.pool.lock().await;
-            pool.drain().map(|(_, entry)| entry.session).collect()
+            let mut draining = self.draining.lock().await;
+            pool.drain()
+                .map(|(_, entry)| entry.session)
+                .chain(draining.drain(..).map(|entry| entry.session))
+                .collect()
         };
         for session in sessions {
             session.shutdown().await;
@@ -1772,14 +2446,17 @@ fn extract_cache_hints(obj: &Value) -> (Option<u64>, Option<CacheScope>) {
         .and_then(Value::as_u64)
         .or_else(|| meta.and_then(|m| m.get("ttlMs")).and_then(Value::as_u64))
         .map(|v| v.min(MAX_TOOL_TTL_MS));
-    let cache_scope = obj
-        .get("cacheScope")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            meta.and_then(|m| m.get("cacheScope"))
-                .and_then(Value::as_str)
-        })
-        .and_then(parse_cache_scope);
+    let raw_scope = obj.get("cacheScope").filter(|v| !v.is_null()).or_else(|| {
+        meta.and_then(|m| m.get("cacheScope"))
+            .filter(|v| !v.is_null())
+    });
+    // Fail closed: present-but-unknown cacheScope values become CacheScope::None
+    // instead of falling back to page_cache_scope.
+    let cache_scope = raw_scope.map(|val| {
+        val.as_str()
+            .and_then(parse_cache_scope)
+            .unwrap_or(CacheScope::None)
+    });
     (ttl_ms, cache_scope)
 }
 
@@ -2040,6 +2717,26 @@ fn matches_jsonrpc_id(id_val: &Value, expected_id: u64) -> bool {
         || id_val.as_str().and_then(|s| s.parse::<u64>().ok()) == Some(expected_id)
 }
 
+async fn emit_best_effort_cancelled<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request_id: u64,
+    reason: &str,
+) {
+    let cancel_note = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {
+            "requestId": request_id,
+            "reason": reason
+        }
+    });
+    let _ = tokio::time::timeout(
+        Duration::from_millis(50),
+        write_json_line(writer, &cancel_note),
+    )
+    .await;
+}
+
 async fn send_stdio_request<W, R>(
     writer: &mut W,
     reader: &mut R,
@@ -2052,6 +2749,33 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncBufRead + Unpin,
 {
+    let mut dirty = false;
+    send_stdio_request_tracked(
+        writer,
+        reader,
+        expected_id,
+        request,
+        server_name,
+        list_changed_cb,
+        &mut dirty,
+    )
+    .await
+}
+
+async fn send_stdio_request_tracked<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    expected_id: u64,
+    request: &Value,
+    server_name: &str,
+    list_changed_cb: Option<&ListChangedCallback>,
+    framing_dirty: &mut bool,
+) -> Result<Value, AgyLazyError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
+    *framing_dirty = true;
     write_json_line(writer, request).await?;
 
     loop {
@@ -2102,6 +2826,7 @@ where
             .get("id")
             .is_some_and(|id| matches_jsonrpc_id(id, expected_id))
         {
+            *framing_dirty = false;
             return extract_jsonrpc_result(&value, server_name);
         }
 
@@ -2139,7 +2864,7 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
 }
 
 fn extract_jsonrpc_result(response: &Value, server_name: &str) -> Result<Value, AgyLazyError> {
-    if let Some(err_obj) = response.get("error") {
+    if let Some(err_obj) = response.get("error").filter(|v| !v.is_null()) {
         let message = err_obj
             .get("message")
             .and_then(Value::as_str)
@@ -3076,7 +3801,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 },
                 {
                     "name": "meta_override_unknown_scope",
-                    "description": "Uses _meta override and ignores unknown scope.",
+                    "description": "Uses _meta override and fails closed on unknown scope.",
                     "_meta": {"ttlMs": 5_000, "cacheScope": "bogus"},
                     "inputSchema": {"type": "object"}
                 }
@@ -3091,7 +3816,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(tools[1].ttl_ms, Some(MAX_TOOL_TTL_MS));
         assert_eq!(tools[1].cache_scope, Some(CacheScope::Private));
         assert_eq!(tools[2].ttl_ms, Some(5_000));
-        assert_eq!(tools[2].cache_scope, Some(CacheScope::Session));
+        assert_eq!(tools[2].cache_scope, Some(CacheScope::None));
     }
 
     #[tokio::test]
@@ -4636,5 +5361,636 @@ rl.on("line", (line) => {
         assert_eq!(transport.active_count().await, 0);
         assert_eq!(delete_count.load(Ordering::SeqCst), 2);
         assert_eq!(transport.spawn_locks.lock().await.len(), 0);
+    }
+
+    #[test]
+    fn extract_jsonrpc_result_ignores_null_error_field() {
+        let resp = json!({"jsonrpc": "2.0", "id": 1, "error": null, "result": {"ok": 42}});
+        let res = extract_jsonrpc_result(&resp, "srv").expect("null error must not fail");
+        assert_eq!(res["ok"], 42);
+
+        let err_resp =
+            json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "boom"}});
+        let err = extract_jsonrpc_result(&err_resp, "srv").expect_err("non-null error must fail");
+        assert!(err.message.contains("boom"));
+    }
+
+    #[test]
+    fn extract_cache_hints_fails_closed_on_unknown_cache_scope() {
+        let server = McpServerConfig {
+            name: "s".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "https://example.com/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let page = json!({
+            "cacheScope": "public",
+            "tools": [
+                {
+                    "name": "t_unknown",
+                    "description": "unknown scope",
+                    "cacheScope": "future_scope"
+                },
+                {
+                    "name": "t_non_string",
+                    "description": "non-string scope",
+                    "cacheScope": 123
+                },
+                {
+                    "name": "t_inherit",
+                    "description": "no scope"
+                }
+            ]
+        });
+        let (tools, _) = parse_tools_list_page(&page, &server).expect("parsed");
+        assert_eq!(tools[0].cache_scope, Some(CacheScope::None));
+        assert_eq!(tools[1].cache_scope, Some(CacheScope::None));
+        assert_eq!(tools[2].cache_scope, Some(CacheScope::Public));
+    }
+
+    #[test]
+    fn interpolate_env_vars_denies_agy_lazy_and_workspace_check_is_case_insensitive() {
+        std::env::set_var("AGY_LAZY_TEST_SECRET_VAR", "should-not-leak");
+        std::env::set_var("SAFE_TEST_INTERP_VAR", "visible-val");
+        let rendered = interpolate_env_vars("${AGY_LAZY_TEST_SECRET_VAR}:${SAFE_TEST_INTERP_VAR}");
+        std::env::remove_var("AGY_LAZY_TEST_SECRET_VAR");
+        std::env::remove_var("SAFE_TEST_INTERP_VAR");
+        assert!(rendered.contains("${AGY_LAZY_TEST_SECRET_VAR}"));
+        assert!(!rendered.contains("should-not-leak"));
+        assert!(rendered.ends_with(":visible-val"));
+
+        assert!(is_workspace_source("workspace"));
+        assert!(is_workspace_source("Workspace:plugin:demo"));
+        assert!(is_workspace_source("WORKSPACE"));
+        assert!(!is_workspace_source("global"));
+        assert!(!is_workspace_source("é"));
+    }
+
+    #[test]
+    fn stderr_ring_drains_on_utf8_char_boundary_and_redacts_secrets() {
+        let mut ring = VecDeque::new();
+        let prefix = "a".repeat(STDERR_RING_CAPACITY - 2);
+        // 3-byte UTF-8 char straddling the ring capacity boundary.
+        let input = format!("{prefix}한글끝");
+        push_stderr_ring_bytes(&mut ring, input.as_bytes());
+        let bytes: Vec<u8> = ring.iter().copied().collect();
+        let decoded = std::str::from_utf8(&bytes).expect("ring must stay valid UTF-8");
+        assert!(decoded.ends_with("한글끝"));
+
+        let raw = "auth Bearer secret123 token=tok_abc api_key=key_xyz password=pw1 secret=s1 github_pat_12345 sk-proj-999 ghp_zzz eyJhbGciOi.payload task-runner";
+        let redacted = redact_stderr_secrets(raw);
+        for leaked in [
+            "secret123",
+            "tok_abc",
+            "key_xyz",
+            "pw1",
+            "github_pat_12345",
+            "sk-proj-999",
+            "ghp_zzz",
+            "eyJhbGciOi",
+        ] {
+            assert!(!redacted.contains(leaked), "secret leaked in: {redacted}");
+        }
+        assert!(redacted.contains("task-runner"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn evict_pool_key_checks_ptr_eq_and_taints_in_flight() {
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+        let make_http_session = |name: &str| {
+            Arc::new(ServerSession::StreamableHttp(HttpSession {
+                server_name: name.to_string(),
+                url: "http://127.0.0.1:9/mcp".to_string(),
+                headers: BTreeMap::new(),
+                is_workspace: false,
+                protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                client: transport.http_client.clone(),
+                session_id: Mutex::new(None),
+                next_id: AtomicU64::new(1),
+                oauth_broker: None,
+                list_changed_cb: None,
+            }))
+        };
+
+        let stale = make_http_session("s");
+        let fresh = make_http_session("s");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        transport.pool.lock().await.insert(
+            "s".to_string(),
+            PoolEntry {
+                session: Arc::clone(&fresh),
+                last_used: Instant::now(),
+                in_flight: Arc::clone(&in_flight),
+                tainted: false,
+            },
+        );
+
+        // Evicting a stale Arc MUST NOT remove the fresh session.
+        transport.evict_pool_key("s", &stale).await;
+        assert_eq!(transport.active_count().await, 1);
+
+        // While in_flight > 0, evicting marks tainted instead of removing immediately.
+        let guard = InFlightGuard::acquire(&in_flight);
+        transport.evict_pool_key("s", &fresh).await;
+        assert_eq!(transport.active_count().await, 1);
+        assert!(transport.lookup_and_touch("s").await.is_none());
+
+        // Once guard drops and in_flight == 0, reap removes the tainted session.
+        drop(guard);
+        transport.reap_if_tainted_idle("s", &fresh).await;
+        assert_eq!(transport.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn send_stdio_request_tracked_keeps_framing_dirty_on_error_and_emits_cancel() {
+        let (client_io, server_io) = duplex(4096);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let (server_read, _server_write) = tokio::io::split(server_io);
+        let mut client_buf = BufReader::new(client_read);
+        let mut server_buf = BufReader::new(server_read);
+
+        let mut dirty = false;
+        let req = build_tool_call_request(9, "hang", json!({}));
+        let res = tokio::time::timeout(
+            Duration::from_millis(50),
+            send_stdio_request_tracked(
+                &mut client_write,
+                &mut client_buf,
+                9,
+                &req,
+                "mock",
+                None,
+                &mut dirty,
+            ),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(
+            dirty,
+            "framing_dirty must stay true when cancelled/timed out"
+        );
+
+        emit_best_effort_cancelled(&mut client_write, 9, "timeout").await;
+        let mut line = String::new();
+        server_buf.read_line(&mut line).await.unwrap();
+        line.clear();
+        server_buf.read_line(&mut line).await.unwrap();
+        let cancel: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], 9);
+    }
+
+    #[tokio::test]
+    async fn list_tools_enforces_max_concurrent_servers_admission() {
+        let transport = LazyMcpTransport::new(McpProxyConfig {
+            max_concurrent_servers: 1,
+            ..McpProxyConfig::default()
+        })
+        .unwrap();
+        let s = Arc::new(ServerSession::StreamableHttp(HttpSession {
+            server_name: "busy".to_string(),
+            url: "http://127.0.0.1:9/mcp".to_string(),
+            headers: BTreeMap::new(),
+            is_workspace: false,
+            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            client: transport.http_client.clone(),
+            session_id: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            oauth_broker: None,
+            list_changed_cb: None,
+        }));
+        transport.pool.lock().await.insert(
+            "busy".to_string(),
+            PoolEntry {
+                session: s,
+                last_used: Instant::now(),
+                in_flight: Arc::new(AtomicUsize::new(1)),
+                tainted: false,
+            },
+        );
+        let probe = McpServerConfig {
+            name: "other".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "http://127.0.0.1:9/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let err = transport
+            .list_tools(&probe, 500)
+            .await
+            .expect_err("must enforce max_concurrent_servers");
+        assert_eq!(err.code, ErrorCode::RouterConcurrencyLimit);
+    }
+
+    #[tokio::test]
+    async fn http_session_preserves_oauth_challenge_on_refresh_failure_and_skips_refresh_in_shutdown(
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_srv = Arc::clone(&refresh_calls);
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rc = Arc::clone(&refresh_calls_srv);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let method = req_line.split_whitespace().next().unwrap_or("");
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    let resp = if path == "/token" {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"error":"invalid_grant"}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "DELETE" {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let body = r#"{"error":"unauthorized"}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(
+            OAuthBroker::new(
+                dir.path().to_path_buf(),
+                agy_lazy_contracts::OAuthBrokerConfig {
+                    enabled: true,
+                    callback_timeout_sec: 5,
+                    refresh_skew_sec: 60,
+                },
+            )
+            .unwrap(),
+        );
+        broker
+            .save_token(&crate::oauth::StoredToken {
+                schema_version: crate::oauth::OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "oauth-fail".to_string(),
+                issuer: base_url.clone(),
+                resource: format!("{base_url}/mcp"),
+                token_endpoint: format!("{base_url}/token"),
+                client_id: "cid".to_string(),
+                access_token: "still-not-expired".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("ref".to_string()),
+                scope: None,
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(3600)),
+            })
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let session = HttpSession {
+            server_name: "oauth-fail".to_string(),
+            url: format!("{base_url}/mcp"),
+            headers: BTreeMap::new(),
+            is_workspace: false,
+            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            client,
+            session_id: Mutex::new(Some("sid-1".to_string())),
+            next_id: AtomicU64::new(1),
+            oauth_broker: Some(broker.clone()),
+            list_changed_cb: None,
+        };
+
+        let err = session
+            .post_jsonrpc(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                Some(1),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect_err("refresh failure must propagate");
+        let details = err.details.expect("details preserved");
+        assert_eq!(details.get("oauth_challenge"), Some(&Value::Bool(true)));
+        assert_eq!(details.get("http_status"), Some(&Value::from(401u16)));
+
+        // Save an expired token and verify shutdown() does NOT trigger /token refresh.
+        let before = refresh_calls.load(Ordering::SeqCst);
+        broker
+            .save_token(&crate::oauth::StoredToken {
+                schema_version: crate::oauth::OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "oauth-fail".to_string(),
+                issuer: base_url.clone(),
+                resource: format!("{base_url}/mcp"),
+                token_endpoint: format!("{base_url}/token"),
+                client_id: "cid".to_string(),
+                access_token: "expired".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("ref".to_string()),
+                scope: None,
+                expires_at: Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+            })
+            .unwrap();
+        session.shutdown().await;
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn pgid_to_signal_skips_reaped_leader() {
+        assert_eq!(pgid_to_signal(false, Some(42), Some(99)), Some(42));
+        assert_eq!(pgid_to_signal(false, None, Some(99)), Some(99));
+        assert_eq!(pgid_to_signal(true, Some(42), Some(99)), None);
+        assert_eq!(pgid_to_signal(true, None, Some(99)), None);
+    }
+
+    #[tokio::test]
+    async fn redact_stderr_secrets_handles_quoted_values_and_chunk_boundary_splits() {
+        let quoted = r#"token="my secret tok" api_key='single quoted' password="escaped \"quote\" val" secret="slash\\" Bearer "hdr tok" bearer 's\'tok' token="" token="unterm_secret"#;
+        let redacted = redact_stderr_secrets(quoted);
+        for leaked in [
+            "my secret tok",
+            "single quoted",
+            "escaped",
+            "quote",
+            "slash",
+            "hdr tok",
+            "s\\'tok",
+            "unterm_secret",
+        ] {
+            assert!(!redacted.contains(leaked), "secret leaked in: {redacted}");
+        }
+        assert!(redacted.contains(r#"token="[REDACTED]""#), "{redacted}");
+        assert!(redacted.contains(r#"api_key='[REDACTED]'"#), "{redacted}");
+        assert!(redacted.contains(r#"password="[REDACTED]""#), "{redacted}");
+        assert!(redacted.contains(r#"secret="[REDACTED]""#), "{redacted}");
+        assert!(redacted.contains(r#"Bearer "[REDACTED]""#), "{redacted}");
+        assert!(redacted.contains(r#"bearer '[REDACTED]'"#), "{redacted}");
+        assert!(redacted.contains(r#"token="""#), "{redacted}");
+
+        // Split a secret right across the 1024-byte read chunk boundary.
+        let (writer, reader) = duplex(4096);
+        let prefix = "x".repeat(1020);
+        let secret_line = format!("{prefix}token=split_across_chunk_999\n");
+        let writer_task = tokio::spawn(async move {
+            let mut w = writer;
+            w.write_all(&secret_line.as_bytes()[..1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            w.write_all(&secret_line.as_bytes()[1024..]).await.unwrap();
+            w.shutdown().await.unwrap();
+        });
+
+        let mut captured = String::new();
+        process_stderr_stream(reader, |line| captured.push_str(line)).await;
+        writer_task.await.unwrap();
+
+        assert!(
+            !captured.contains("split_across_chunk_999"),
+            "chunk-split secret leaked: {captured}"
+        );
+        assert!(
+            !captured.contains("chunk_999"),
+            "chunk-split secret tail leaked: {captured}"
+        );
+        assert!(
+            captured.contains("token=[REDACTED]"),
+            "expected redacted token in: {captured}"
+        );
+    }
+
+    #[test]
+    fn has_bearer_oauth_challenge_checks_all_www_authenticate_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Basic realm="internal""#),
+        );
+        assert!(!has_bearer_oauth_challenge(&headers));
+
+        headers.append(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#),
+        );
+        assert!(has_bearer_oauth_challenge(&headers));
+    }
+
+    #[tokio::test]
+    async fn displaced_tainted_entry_is_shut_down_when_in_flight_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let deleted_sessions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted_sessions);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted = Arc::clone(&deleted_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        for line in req.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case(MCP_SESSION_HEADER) {
+                                    deleted.lock().unwrap().push(v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let transport = LazyMcpTransport::new(McpProxyConfig {
+            max_concurrent_servers: 2,
+            ..McpProxyConfig::default()
+        })
+        .unwrap();
+        let make_http_session = |sid: &str| {
+            Arc::new(ServerSession::StreamableHttp(HttpSession {
+                server_name: "svc".to_string(),
+                url: format!("{base_url}/mcp"),
+                headers: BTreeMap::new(),
+                is_workspace: false,
+                protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                client: transport.http_client.clone(),
+                session_id: Mutex::new(Some(sid.to_string())),
+                next_id: AtomicU64::new(1),
+                oauth_broker: None,
+                list_changed_cb: None,
+            }))
+        };
+
+        let sess1 = make_http_session("sid-1");
+        let sess2 = make_http_session("sid-2");
+        let in_flight_1 = Arc::new(AtomicUsize::new(0));
+        let in_flight_2 = Arc::new(AtomicUsize::new(0));
+
+        transport.pool.lock().await.insert(
+            "svc".to_string(),
+            PoolEntry {
+                session: Arc::clone(&sess1),
+                last_used: Instant::now(),
+                in_flight: Arc::clone(&in_flight_1),
+                tainted: false,
+            },
+        );
+
+        let guard1 = InFlightGuard::acquire(&in_flight_1);
+        transport.evict_pool_key("svc", &sess1).await;
+        // Replace key in `pool` with `sess2` while `sess1` is still in-flight in `draining`.
+        transport.pool.lock().await.insert(
+            "svc".to_string(),
+            PoolEntry {
+                session: Arc::clone(&sess2),
+                last_used: Instant::now(),
+                in_flight: Arc::clone(&in_flight_2),
+                tainted: false,
+            },
+        );
+        assert_eq!(transport.active_count().await, 2);
+        assert!(deleted_sessions.lock().unwrap().is_empty());
+
+        // Dropping last guard and reaping MUST shut down displaced `sess1` while keeping `sess2`.
+        drop(guard1);
+        transport.reap_if_tainted_idle("svc", &sess1).await;
+        assert_eq!(transport.active_count().await, 1);
+        assert_eq!(*deleted_sessions.lock().unwrap(), vec!["sid-1".to_string()]);
+
+        transport.shutdown_all().await;
+        assert_eq!(transport.active_count().await, 0);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_graceful_waits_for_in_flight_before_shutting_down() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let deleted_sessions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted_sessions);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted = Arc::clone(&deleted_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        for line in req.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case(MCP_SESSION_HEADER) {
+                                    deleted.lock().unwrap().push(v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let transport = Arc::new(LazyMcpTransport::new(McpProxyConfig::default()).unwrap());
+        let make_http_session = |name: &str, sid: &str| {
+            Arc::new(ServerSession::StreamableHttp(HttpSession {
+                server_name: name.to_string(),
+                url: format!("{base_url}/mcp"),
+                headers: BTreeMap::new(),
+                is_workspace: false,
+                protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                client: transport.http_client.clone(),
+                session_id: Mutex::new(Some(sid.to_string())),
+                next_id: AtomicU64::new(1),
+                oauth_broker: None,
+                list_changed_cb: None,
+            }))
+        };
+
+        let busy_in_flight = Arc::new(AtomicUsize::new(0));
+        let busy_guard = InFlightGuard::acquire(&busy_in_flight);
+        {
+            let mut pool = transport.pool.lock().await;
+            pool.insert(
+                "busy".to_string(),
+                PoolEntry {
+                    session: make_http_session("busy", "sid-busy"),
+                    last_used: Instant::now(),
+                    in_flight: Arc::clone(&busy_in_flight),
+                    tainted: false,
+                },
+            );
+            pool.insert(
+                "idle".to_string(),
+                PoolEntry {
+                    session: make_http_session("idle", "sid-idle"),
+                    last_used: Instant::now(),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    tainted: false,
+                },
+            );
+        }
+
+        let transport_bg = Arc::clone(&transport);
+        let shutdown_task = tokio::spawn(async move {
+            transport_bg
+                .shutdown_graceful(Duration::from_millis(500))
+                .await;
+        });
+
+        // Give shutdown_graceful a moment to drain pool and shut down `idle`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(transport.lookup_and_touch("busy").await.is_none());
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown_graceful must wait while `busy` is still in-flight"
+        );
+        {
+            let deleted = deleted_sessions.lock().unwrap();
+            assert!(deleted.contains(&"sid-idle".to_string()));
+            assert!(!deleted.contains(&"sid-busy".to_string()));
+        }
+
+        // Release in-flight guard; shutdown_graceful must shut down `busy` and finish promptly.
+        drop(busy_guard);
+        tokio::time::timeout(Duration::from_millis(500), shutdown_task)
+            .await
+            .expect("shutdown_graceful must complete after guard drops")
+            .unwrap();
+        assert_eq!(transport.active_count().await, 0);
+        assert!(deleted_sessions
+            .lock()
+            .unwrap()
+            .contains(&"sid-busy".to_string()));
+        server_task.abort();
     }
 }

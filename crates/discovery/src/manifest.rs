@@ -62,7 +62,10 @@ struct RawManifestFilter {
 
 pub(crate) fn normalize_manifest_path(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
-    let without_dot = replaced.strip_prefix("./").unwrap_or(&replaced);
+    let mut without_dot = replaced.as_str();
+    while let Some(stripped) = without_dot.strip_prefix("./") {
+        without_dot = stripped;
+    }
     let trimmed = without_dot.trim_end_matches('/');
     if trimmed.is_empty() {
         ".".to_string()
@@ -178,6 +181,35 @@ impl ManifestFilter {
             return entry_matches_list(only, name, id);
         }
         true
+    }
+
+    /// Returns `true` when an entry under `base_path` matching `name` (or optional canonical `id`)
+    /// is explicitly denied by `enabled == Some(false)`, top-level `exclude`, `disabled_paths`,
+    /// or a matching scoped `entries[].exclude` rule.
+    pub fn is_explicitly_denied_for_path(
+        &self,
+        base_path: &str,
+        name: &str,
+        id: Option<&str>,
+    ) -> bool {
+        if self.enabled == Some(false) {
+            return true;
+        }
+        if entry_matches_list(&self.exclude, name, id) {
+            return true;
+        }
+        let norm_base = normalize_manifest_path(base_path);
+        if self.disabled_paths.contains(&norm_base) {
+            return true;
+        }
+        self.scoped_rules
+            .iter()
+            .filter(|rule| rule.base_path == norm_base)
+            .any(|rule| {
+                rule.exclude
+                    .as_ref()
+                    .is_some_and(|excl| entry_matches_list(excl, name, id))
+            })
     }
 
     /// Returns `true` when an entry under `base_path` matching `name` (or optional canonical `id`)
@@ -409,7 +441,7 @@ fn extract_url_host(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if host_port.starts_with('[') {
         let end = host_port.find(']')?;
@@ -489,4 +521,32 @@ fn parse_string_map(
         out.insert(k.clone(), s.to_string());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_url_host_splits_on_backslash_to_block_authority_confusion() {
+        assert_eq!(
+            extract_url_host("https://evil.example\\@localhost/mcp"),
+            Some("evil.example")
+        );
+        assert!(is_remote_https_without_static_auth(
+            "https://evil.example\\@localhost/mcp",
+            &BTreeMap::new()
+        ));
+        assert_eq!(
+            extract_url_host("https://127.0.0.1:8443\\foo"),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn normalize_manifest_path_strips_repeated_dot_slash_prefixes() {
+        assert_eq!(normalize_manifest_path("././skills/a/"), "skills/a");
+        assert_eq!(normalize_manifest_path(r".\.\skills\a\"), "skills/a");
+        assert_eq!(normalize_manifest_path("././"), ".");
+    }
 }

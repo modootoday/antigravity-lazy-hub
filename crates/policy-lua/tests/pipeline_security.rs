@@ -546,3 +546,68 @@ fn pipeline_try_call_catches_dispatcher_errors_without_exposing_pcall() {
     assert_eq!(cap_err.code, ErrorCode::PolicySandboxError);
     assert!(cap_err.message.contains("call limit"));
 }
+
+#[test]
+fn pipeline_try_call_catches_json_to_lua_depth_and_size_overflows() {
+    let executor = LuaPipelineExecutor::new(PipelineLimits {
+        max_value_depth: 3,
+        max_result_bytes: 512,
+        ..PipelineLimits::default()
+    })
+    .unwrap();
+
+    let script = r#"
+        local ok_depth, err_depth = try_call("mcp:srv:deep", {})
+        local ok_size, err_size = try_call("mcp:srv:big", {})
+        local ok_good, val_good = try_call("mcp:srv:ok", {})
+        return {
+            ok_depth = ok_depth,
+            depth_code = err_depth.code,
+            ok_size = ok_size,
+            size_code = err_size.code,
+            ok_good = ok_good,
+            val_good = val_good,
+        }
+    "#;
+
+    let out = executor
+        .execute(script, &json!({}), |id, _args, _opts| match id.as_str() {
+            "mcp:srv:deep" => Ok(json!({ "a": { "b": { "c": { "d": { "e": 1 } } } } })),
+            "mcp:srv:big" => Ok(json!({ "blob": "x".repeat(1024) })),
+            _ => Ok(json!({ "ok": true })),
+        })
+        .expect("try_call must catch json_to_lua conversion errors instead of aborting pipeline");
+
+    assert_eq!(out.calls_made, 3);
+    assert_eq!(out.value["ok_depth"], json!(false));
+    assert_eq!(
+        out.value["depth_code"],
+        json!("AGY_LAZY_POLICY_SANDBOX_ERROR")
+    );
+    assert_eq!(out.value["ok_size"], json!(false));
+    assert_eq!(
+        out.value["size_code"],
+        json!("AGY_LAZY_POLICY_SANDBOX_ERROR")
+    );
+    assert_eq!(out.value["ok_good"], json!(true));
+    assert_eq!(out.value["val_good"], json!({ "ok": true }));
+}
+
+#[test]
+fn pipeline_blocks_balanced_delimiter_pattern_redos_bypass() {
+    let executor = LuaPipelineExecutor::with_defaults();
+    for script in [
+        r#"return string.match(string.rep("a", 40), "%b[x" .. string.rep("a?", 30) .. "b")"#,
+        r#"return string.match(string.rep("a", 40), "%b([(.*)(.*)(.*)(.*)(.*)b")"#,
+    ] {
+        let err = executor
+            .execute(script, &json!({}), |_id, _args, _opts| Ok(json!({})))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicySandboxError);
+        assert!(
+            err.message.contains("backtracking"),
+            "unexpected error for {script}: {}",
+            err.message
+        );
+    }
+}

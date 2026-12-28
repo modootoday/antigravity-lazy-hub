@@ -6,7 +6,8 @@ use crate::text::is_cjk_or_hangul;
 use agy_lazy_contracts::Bm25fWeights;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 /// Default dimension for built-in TDWA feature-hashed dense vectors.
@@ -89,11 +90,23 @@ pub(crate) fn encode_doc_tdwa(
     weights: &Bm25fWeights,
     enable_synonyms: bool,
 ) -> [f32; DEFAULT_DIM] {
+    let safe_w = |w: f64| {
+        if w.is_finite() && w > 0.0 {
+            let f = w as f32;
+            if f.is_finite() {
+                f
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    };
     let field_weights = [
-        weights.name.max(0.0) as f32,
-        weights.tags.max(0.0) as f32,
-        weights.summary.max(0.0) as f32,
-        weights.args.max(0.0) as f32,
+        safe_w(weights.name),
+        safe_w(weights.tags),
+        safe_w(weights.summary),
+        safe_w(weights.args),
     ];
     let mut vec = [0.0f32; DEFAULT_DIM];
 
@@ -282,16 +295,25 @@ pub struct EmbeddingsPack {
 impl EmbeddingsPack {
     /// Load and strictly validate an `embeddings.json` file from disk.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path)
-            .map_err(|err| format!("failed to stat embeddings pack {}: {err}", path.display()))?;
-        if meta.len() > MAX_EMBEDDINGS_FILE_BYTES {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let (file, handle_meta) = open_regular_no_follow(path, &mut opts, true, "embeddings pack")
+            .map_err(|err| format!("failed to open embeddings pack {}: {err}", path.display()))?;
+        if handle_meta.len() > MAX_EMBEDDINGS_FILE_BYTES {
             return Err(format!(
                 "embeddings pack exceeds max size of {MAX_EMBEDDINGS_FILE_BYTES} bytes ({} bytes)",
-                meta.len()
+                handle_meta.len()
             ));
         }
-        let bytes = fs::read(path)
+        let mut bytes = Vec::new();
+        file.take(MAX_EMBEDDINGS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|err| format!("failed to read embeddings pack {}: {err}", path.display()))?;
+        if bytes.len() as u64 > MAX_EMBEDDINGS_FILE_BYTES {
+            return Err(format!(
+                "embeddings pack exceeds max size of {MAX_EMBEDDINGS_FILE_BYTES} bytes"
+            ));
+        }
         Self::from_json_bytes(&bytes)
     }
 
@@ -459,6 +481,10 @@ fn parse_vector_map(
             if norm_sq <= 0.0 || !norm_sq.is_finite() {
                 continue;
             }
+            // Re-normalize vectors that claim `normalized: true` when norm drifts beyond tolerance.
+            if (norm_sq - 1.0).abs() > 1e-2 && !l2_normalize_in_place(&mut vec) {
+                continue;
+            }
         } else if !l2_normalize_in_place(&mut vec) {
             continue;
         }
@@ -467,4 +493,207 @@ fn parse_vector_map(
     }
 
     Ok(parsed)
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+fn unix_no_follow_flags(_read_only: bool) -> Option<i32> {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0000_8000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        ),
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        None
+    }
+}
+
+fn open_regular_no_follow(
+    path: &Path,
+    opts: &mut OpenOptions,
+    read_only: bool,
+    label: &str,
+) -> std::io::Result<(File, fs::Metadata)> {
+    #[cfg(unix)]
+    let pre_meta = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => {
+                if is_reparse_or_symlink(&m) || !m.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink, reparse-point, or non-file {label} {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                Some(m)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(flags) = unix_no_follow_flags(read_only) {
+            opts.custom_flags(flags);
+        }
+        meta
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let _ = read_only;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    let _ = read_only;
+
+    let file = opts.open(path)?;
+    let handle_meta = file.metadata()?;
+    if is_reparse_or_symlink(&handle_meta) || !handle_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink, reparse-point, or non-file {label} {}",
+                path.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(ref pre) = pre_meta {
+            if handle_meta.dev() != pre.dev() || handle_meta.ino() != pre.ino() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing {label} {} whose identity changed during open",
+                        path.display()
+                    ),
+                ));
+            }
+        } else if unix_no_follow_flags(read_only).is_none() {
+            let post_meta = fs::symlink_metadata(path)?;
+            if is_reparse_or_symlink(&post_meta)
+                || !post_meta.file_type().is_file()
+                || handle_meta.dev() != post_meta.dev()
+                || handle_meta.ino() != post_meta.ino()
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing {label} {} whose identity changed during open",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok((file, handle_meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renormalizes_drifted_vectors_even_when_normalized_flag_is_true() {
+        let mut vec = vec![0.0f32; 32];
+        vec[0] = 5.0; // claims normalized=true but norm is 5.0
+        let raw = json!({
+            "version": 1,
+            "dimensions": 32,
+            "normalized": true,
+            "items": { "mcp:s:a": vec }
+        })
+        .to_string();
+        let pack = EmbeddingsPack::from_json_str(&raw).unwrap();
+        let stored = pack.item_vector("mcp:s:a").unwrap();
+        let norm_sq: f32 = stored.iter().map(|v| v * v).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-5, "got norm_sq={norm_sq}");
+    }
+
+    #[test]
+    fn encode_doc_tdwa_guards_non_finite_bm25f_weights() {
+        let tf = [vec![("alpha".to_string(), 1)], vec![], vec![], vec![]];
+        let weights = Bm25fWeights {
+            name: f64::INFINITY,
+            tags: f64::NAN,
+            summary: 1e308,
+            args: -5.0,
+        };
+        let encoded = encode_doc_tdwa(&tf, &weights, false);
+        assert!(encoded.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn from_file_rejects_non_file_and_symlink_targets() {
+        let dir = std::env::temp_dir().join(format!("agy-lazy-emb-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(EmbeddingsPack::from_file(&dir).is_err());
+
+        let target = dir.join("real.json");
+        let vec = vec![0.0f32; 32];
+        fs::write(
+            &target,
+            json!({
+                "version": 1,
+                "dimensions": 32,
+                "items": { "x": vec }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let link = dir.join("link.json");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if linked {
+            assert!(EmbeddingsPack::from_file(&link).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

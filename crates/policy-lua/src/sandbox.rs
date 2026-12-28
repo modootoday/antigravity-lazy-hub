@@ -83,11 +83,11 @@ pub(crate) fn create_sandboxed_lua(
         )
     })?;
 
-    scrub_globals(&lua)?;
+    let instructions_used = Arc::new(AtomicU64::new(0));
+    scrub_globals(&lua, Arc::clone(&instructions_used), instruction_limit)?;
     guard_string_patterns(&lua)?;
     let readonly_metatable = build_readonly_metatable(&lua)?;
 
-    let instructions_used = Arc::new(AtomicU64::new(0));
     let step = (instruction_limit / 100).clamp(1, 1_000) as u32;
     let hook_counter = Arc::clone(&instructions_used);
     lua.set_hook(
@@ -289,7 +289,11 @@ impl LuaSandbox {
     }
 }
 
-pub(crate) fn scrub_globals(lua: &Lua) -> Result<(), AgyLazyError> {
+pub(crate) fn scrub_globals(
+    lua: &Lua,
+    instructions_used: Arc<AtomicU64>,
+    instruction_limit: u64,
+) -> Result<(), AgyLazyError> {
     let globals = lua.globals();
     for name in FORBIDDEN_GLOBALS {
         globals.raw_set(*name, Value::Nil).map_err(|err| {
@@ -303,6 +307,47 @@ pub(crate) fn scrub_globals(lua: &Lua) -> Result<(), AgyLazyError> {
     // Remove bytecode dumping as defense-in-depth alongside removing `load`.
     if let Ok(string_tbl) = globals.get::<Table>("string") {
         let _ = string_tbl.raw_set("dump", Value::Nil);
+    }
+
+    // Cap `table.move` range size and charge element count against the VM instruction budget
+    // to block C-loop DoS that bypasses VM instruction hooks.
+    const MAX_TABLE_MOVE_ELEMENTS: i128 = 10_000;
+    if let Ok(table_tbl) = globals.get::<Table>("table") {
+        if let Ok(orig_move) = table_tbl.get::<Function>("move") {
+            let wrapped_move = lua
+                .create_function(move |lua, args: mlua::MultiValue| {
+                    let f: i64 = mlua::FromLua::from_lua(
+                        args.get(1).cloned().unwrap_or(Value::Nil),
+                        lua,
+                    )?;
+                    let e: i64 = mlua::FromLua::from_lua(
+                        args.get(2).cloned().unwrap_or(Value::Nil),
+                        lua,
+                    )?;
+                    if e >= f {
+                        let count = (e as i128) - (f as i128) + 1;
+                        if count > MAX_TABLE_MOVE_ELEMENTS {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "table.move range ({count}) exceeds {MAX_TABLE_MOVE_ELEMENTS} elements"
+                            )));
+                        }
+                        let charge = count as u64;
+                        let total = instructions_used
+                            .fetch_add(charge, Ordering::Relaxed)
+                            .saturating_add(charge);
+                        if total > instruction_limit {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "instruction limit exceeded ({instruction_limit})"
+                            )));
+                        }
+                    }
+                    orig_move.call::<mlua::MultiValue>(args)
+                })
+                .map_err(sandbox_err)?;
+            table_tbl
+                .raw_set("move", wrapped_move)
+                .map_err(sandbox_err)?;
+        }
     }
 
     Ok(())
@@ -440,6 +485,7 @@ pub(crate) fn sandbox_err(err: mlua::Error) -> AgyLazyError {
 /// against exponential backtracking (ReDoS), which bypasses Lua VM instruction hooks.
 fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     const MAX_PATTERN_INPUT_BYTES: usize = 16_384;
+    const MAX_UNANCHORED_WILDCARD_INPUT_BYTES: usize = 1_024;
     const MAX_PATTERN_BYTES: usize = 256;
     const MAX_UNBOUNDED_QUANTIFIERS: usize = 1;
 
@@ -449,12 +495,14 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     for fn_name in ["find", "match", "gmatch", "gsub"] {
         let orig: Function = string_tbl.get(fn_name).map_err(sandbox_err)?;
         let is_find = fn_name == "find";
+        let allow_caret_anchor = fn_name != "gmatch";
         let wrapped = lua
             .create_function(move |_lua, args: mlua::MultiValue| {
                 let s = args.front().and_then(|v| v.as_string());
                 let pat = args.get(1).and_then(|v| v.as_string());
                 let plain = is_find && args.get(3).and_then(|v| v.as_boolean()).unwrap_or(false);
                 if !plain {
+                    let mut unanchored_wildcard = false;
                     if let Some(p) = pat {
                         let p_bytes = p.as_bytes();
                         if p_bytes.len() > MAX_PATTERN_BYTES {
@@ -462,16 +510,28 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
                                 "string.{fn_name} pattern exceeds {MAX_PATTERN_BYTES} bytes"
                             )));
                         }
-                        if has_dangerous_quantifiers(&p_bytes, MAX_UNBOUNDED_QUANTIFIERS) {
+                        if has_dangerous_quantifiers(
+                            &p_bytes,
+                            MAX_UNBOUNDED_QUANTIFIERS,
+                            allow_caret_anchor,
+                        ) {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "string.{fn_name} pattern rejected: excessive backtracking risk"
                             )));
                         }
+                        unanchored_wildcard =
+                            has_unanchored_wildcard(&p_bytes, allow_caret_anchor);
                     }
                     if let Some(input) = s {
-                        if input.as_bytes().len() > MAX_PATTERN_INPUT_BYTES {
+                        let input_len = input.as_bytes().len();
+                        if input_len > MAX_PATTERN_INPUT_BYTES {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "string.{fn_name} input exceeds {MAX_PATTERN_INPUT_BYTES} bytes"
+                            )));
+                        }
+                        if unanchored_wildcard && input_len > MAX_UNANCHORED_WILDCARD_INPUT_BYTES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "string.{fn_name} unanchored wildcard input exceeds {MAX_UNANCHORED_WILDCARD_INPUT_BYTES} bytes"
                             )));
                         }
                     }
@@ -492,43 +552,112 @@ enum PrevAtom {
     Meta,
 }
 
-fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
-    // Allow canonical O(n) anchored Lua trim pattern used by `default-pinning.lua`.
-    if pattern == b"^%s*(.-)%s*$" {
+/// Advances past a Lua 5.4 `[...]` character class starting at `open_bracket_idx`,
+/// matching `lstrlib.c` `classend` (`do { ... } while (*p != ']')`):
+/// optional leading `^` is skipped, the first member byte is consumed unconditionally
+/// (so `[]` and `[^]` keep `]` as a literal member), and `%` skips its escaped byte.
+/// Returns `None` for unclosed classes so callers fail closed.
+fn consume_char_class(pattern: &[u8], open_bracket_idx: usize) -> Option<usize> {
+    let mut j = open_bracket_idx + 1;
+    if pattern.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    loop {
+        if j >= pattern.len() {
+            return None;
+        }
+        let c = pattern[j];
+        j += 1;
+        if c == b'%' {
+            if j >= pattern.len() {
+                return None;
+            }
+            j += 1;
+        }
+        if pattern.get(j) == Some(&b']') {
+            return Some(j + 1);
+        }
+    }
+}
+
+fn has_unanchored_wildcard(pattern: &[u8], allow_caret_anchor: bool) -> bool {
+    if allow_caret_anchor && pattern.first() == Some(&b'^') {
         return false;
     }
+    let mut i = 0usize;
+    let mut prev_atom = PrevAtom::None;
+    while i < pattern.len() {
+        let b = pattern[i];
+        if b == b'%' {
+            if pattern.get(i + 1) == Some(&b'b') {
+                // Lua `%bxy` balance matching is unmemoized O(n^2) in C (`matchbalance`).
+                return true;
+            }
+            i = (i + 2).min(pattern.len());
+            prev_atom = PrevAtom::Meta;
+            continue;
+        }
+        if b == b'[' {
+            let Some(next) = consume_char_class(pattern, i) else {
+                // Unclosed character class — fail closed.
+                return true;
+            };
+            i = next;
+            prev_atom = PrevAtom::Meta;
+            continue;
+        }
+        if matches!(b, b'*' | b'+' | b'-' | b'?') && prev_atom != PrevAtom::None {
+            return true;
+        }
+        prev_atom = match b {
+            b'.' => PrevAtom::Meta,
+            b'(' => PrevAtom::None,
+            _ => PrevAtom::Literal,
+        };
+        i += 1;
+    }
+    false
+}
+
+fn has_dangerous_quantifiers(
+    pattern: &[u8],
+    max_unbounded: usize,
+    allow_caret_anchor: bool,
+) -> bool {
     let mut i = 0usize;
     let mut unbounded = 0usize;
     let mut prev_was_quant = false;
     let mut prev_atom = PrevAtom::None;
-    let mut in_class = false;
     while i < pattern.len() {
         let b = pattern[i];
         if b == b'%' {
-            // Skip escaped literal/class token.
-            i += 2;
+            // Skip `%bxy` balanced-delimiter matcher (4 bytes) or escaped literal/class token.
+            if pattern.get(i + 1) == Some(&b'b') {
+                // Count `%bxy` as unbounded work so combining it with `.*`/`+` fails closed.
+                unbounded += 1;
+                if unbounded > max_unbounded {
+                    return true;
+                }
+                i = (i + 4).min(pattern.len());
+            } else {
+                i = (i + 2).min(pattern.len());
+            }
             prev_was_quant = false;
             prev_atom = PrevAtom::Meta;
             continue;
         }
-        if in_class {
-            if b == b']' {
-                in_class = false;
-                prev_atom = PrevAtom::Meta;
-                prev_was_quant = false;
-            }
-            i += 1;
-            continue;
-        }
         if b == b'[' {
-            in_class = true;
-            prev_atom = PrevAtom::None;
+            let Some(next) = consume_char_class(pattern, i) else {
+                // Unclosed character class — fail closed.
+                return true;
+            };
+            i = next;
+            prev_atom = PrevAtom::Meta;
             prev_was_quant = false;
-            i += 1;
             continue;
         }
-        if matches!(b, b'*' | b'+' | b'-') {
-            if prev_atom != PrevAtom::None {
+        if matches!(b, b'*' | b'+' | b'-' | b'?') {
+            if prev_was_quant || prev_atom != PrevAtom::None {
                 unbounded += 1;
                 if prev_was_quant || unbounded > max_unbounded {
                     return true;
@@ -539,9 +668,6 @@ fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
                 prev_atom = PrevAtom::Literal;
                 prev_was_quant = false;
             }
-        } else if b == b'?' {
-            prev_atom = PrevAtom::None;
-            prev_was_quant = false;
         } else if b == b'.' {
             prev_atom = PrevAtom::Meta;
             prev_was_quant = false;
@@ -551,7 +677,10 @@ fn has_dangerous_quantifiers(pattern: &[u8], max_unbounded: usize) -> bool {
             } else {
                 PrevAtom::Literal
             };
-        } else if b == b'(' || (b == b'^' && i == 0) || (b == b'$' && i + 1 == pattern.len()) {
+        } else if b == b'('
+            || (allow_caret_anchor && b == b'^' && i == 0)
+            || (b == b'$' && i + 1 == pattern.len())
+        {
             prev_atom = PrevAtom::None;
             prev_was_quant = false;
         } else {
@@ -569,22 +698,24 @@ mod pattern_guard_tests {
 
     #[test]
     fn rejects_catastrophic_backtracking_and_allows_normal_patterns() {
-        assert!(has_dangerous_quantifiers(b".*.*.*$", 1));
-        assert!(has_dangerous_quantifiers(b"(.*)(.*)b", 1));
-        assert!(has_dangerous_quantifiers(b"(.*)*", 1));
-        assert!(has_dangerous_quantifiers(b"a+b+", 1));
-        assert!(has_dangerous_quantifiers(b"a*a*a*b", 1));
-        assert!(has_dangerous_quantifiers(b".-.-$", 1));
-        assert!(has_dangerous_quantifiers(b"%s-%w-", 1));
-        assert!(has_dangerous_quantifiers(b"a-a-a-a-a-a-a-a-a-a-b", 1));
-        assert!(has_dangerous_quantifiers(b"my-plugin-name", 1));
-        assert!(has_dangerous_quantifiers(b"-leading-hyphen-flag", 1));
-        assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 1));
-        assert!(!has_dangerous_quantifiers(b"skill:.*$", 1));
-        assert!(!has_dangerous_quantifiers(b"^%s*(.-)%s*$", 1));
-        assert!(!has_dangerous_quantifiers(b"my%-plugin%-name", 1));
-        assert!(!has_dangerous_quantifiers(b"-leading", 1));
-        assert!(!has_dangerous_quantifiers(b"^-anchored-hyphen", 1));
+        assert!(has_dangerous_quantifiers(b".*.*.*$", 1, true));
+        assert!(has_dangerous_quantifiers(b"(.*)(.*)b", 1, true));
+        assert!(has_dangerous_quantifiers(b"(.*)*", 1, true));
+        assert!(has_dangerous_quantifiers(b"a+b+", 1, true));
+        assert!(has_dangerous_quantifiers(b"a*a*a*b", 1, true));
+        assert!(has_dangerous_quantifiers(b".-.-$", 1, true));
+        assert!(has_dangerous_quantifiers(b"%s-%w-", 1, true));
+        assert!(has_dangerous_quantifiers(b"a-a-a-a-a-a-a-a-a-a-b", 1, true));
+        assert!(has_dangerous_quantifiers(b"my-plugin-name", 1, true));
+        assert!(has_dangerous_quantifiers(b"-leading-hyphen-flag", 1, true));
+        assert!(!has_dangerous_quantifiers(b"^[a-z0-9_-]+$", 1, true));
+        assert!(!has_dangerous_quantifiers(b"skill:.*$", 1, true));
+        assert!(has_dangerous_quantifiers(b"^%s*(.-)%s*$", 1, true));
+        assert!(!has_dangerous_quantifiers(b"^%s+", 1, true));
+        assert!(!has_dangerous_quantifiers(b"%s+$", 1, true));
+        assert!(!has_dangerous_quantifiers(b"my%-plugin%-name", 1, true));
+        assert!(!has_dangerous_quantifiers(b"-leading", 1, true));
+        assert!(!has_dangerous_quantifiers(b"^-anchored-hyphen", 1, true));
     }
 
     #[test]
@@ -627,11 +758,203 @@ mod pattern_guard_tests {
             .unwrap_err();
         assert!(oversized_err.to_string().contains("16384"));
 
-        let trimmed: String = vm
+        let trim_bypass_err = vm
             .lua
             .load(r#"return string.gsub("  hello world  ", "^%s*(.-)%s*$", "%1")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(trim_bypass_err
+            .to_string()
+            .contains("excessive backtracking"));
+
+        let trimmed: String = vm
+            .lua
+            .load(r#"local s = string.gsub("  hello world  ", "^%s+", ""); s = string.gsub(s, "%s+$", ""); return s"#)
             .eval()
             .unwrap();
         assert_eq!(trimmed, "hello world");
+    }
+
+    #[test]
+    fn rejects_optional_quantifier_bombs_and_unanchored_wildcard_large_inputs() {
+        assert!(has_dangerous_quantifiers(b"a?a?a?a?", 1, true));
+        assert!(has_dangerous_quantifiers(b"a+?b", 1, true));
+        assert!(!has_dangerous_quantifiers(b"prefix?", 1, true));
+        assert!(!has_dangerous_quantifiers(b"prefix%?", 1, true));
+        assert!(!has_dangerous_quantifiers(b"?leading", 1, true));
+
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let rep_opt_err = vm
+            .lua
+            .load(r#"return string.match(string.rep("a", 40), string.rep("a?", 40))"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(rep_opt_err.to_string().contains("backtracking"));
+
+        let unanchored_err = vm
+            .lua
+            .load(r#"return string.match(string.rep("a", 1500), ".*b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(unanchored_err.to_string().contains("unanchored wildcard"));
+
+        let anchored_ok: Option<String> = vm
+            .lua
+            .load(r#"return string.match(string.rep("a", 1500), "^a+$")"#)
+            .eval()
+            .unwrap();
+        assert!(anchored_ok.is_some());
+    }
+
+    #[test]
+    fn rejects_balanced_delimiter_bracket_and_paren_redos_bypass() {
+        let opt_bypass = format!("%b[x{}b", "a?".repeat(30));
+        assert!(has_dangerous_quantifiers(opt_bypass.as_bytes(), 1, true));
+        assert!(has_unanchored_wildcard(opt_bypass.as_bytes(), true));
+
+        let star_bypass = b"%b([(.*)(.*)(.*)(.*)(.*)b";
+        assert!(has_dangerous_quantifiers(star_bypass, 1, true));
+        assert!(has_unanchored_wildcard(star_bypass, true));
+
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let err1 = vm
+            .lua
+            .load(r#"return string.match(string.rep("a", 40), "%b[x" .. string.rep("a?", 30) .. "b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(err1.to_string().contains("backtracking"));
+
+        let err2 = vm
+            .lua
+            .load(r#"return string.match(string.rep("a", 40), "%b([(.*)(.*)(.*)(.*)(.*)b")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(err2.to_string().contains("backtracking"));
+    }
+
+    #[test]
+    fn table_move_caps_element_count_and_handles_i64_overflow() {
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+
+        let ok_len: usize = vm
+            .lua
+            .load(r#"local src = {1, 2, 3}; local dst = {}; table.move(src, 1, 3, 1, dst); return #dst"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ok_len, 3);
+
+        let big_err = vm
+            .lua
+            .load(r#"local t = {}; table.move(t, 1, 10001, 1); return true"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(big_err.to_string().contains("table.move range"));
+
+        let huge_err = vm
+            .lua
+            .load(r#"local t = {}; table.move(t, 1, 1000000000, 1); return true"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(huge_err.to_string().contains("table.move range"));
+
+        let overflow_err = vm
+            .lua
+            .load(
+                r#"local t = {}; table.move(t, math.mininteger, math.maxinteger, 1); return true"#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(overflow_err.to_string().contains("table.move range"));
+
+        // Empty range (e < f) is a harmless no-op in Lua.
+        let empty_ok: bool = vm
+            .lua
+            .load(r#"local t = {}; table.move(t, 5, 1, 1); return true"#)
+            .eval()
+            .unwrap();
+        assert!(empty_ok);
+    }
+
+    #[test]
+    fn balance_matcher_bxy_is_flagged_as_unbounded_and_unanchored() {
+        assert!(has_unanchored_wildcard(b"%b()", true));
+        assert!(has_unanchored_wildcard(b"^.*b", false));
+        assert!(has_unanchored_wildcard(b"^%b()", false));
+        assert!(!has_unanchored_wildcard(b"^.*b", true));
+        assert!(!has_unanchored_wildcard(b"^%b()", true));
+        assert!(has_dangerous_quantifiers(b"^.*%b()", 1, true));
+        assert!(has_dangerous_quantifiers(b"%b()%b[]", 1, true));
+
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let err1 = vm
+            .lua
+            .load(r#"local it = string.gmatch(string.rep("^", 1500), "^.*b"); return it()"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            err1.to_string().contains("unanchored wildcard"),
+            "unexpected err1: {err1}"
+        );
+        let err2 = vm
+            .lua
+            .load(r#"local it = string.gmatch(string.rep("^(", 750), "^%b()"); return it()"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("unanchored wildcard"),
+            "unexpected err2: {err2}"
+        );
+
+        // Regression: Lua 5.4 `[]` / `[^]` / `%f[]` keep leading `]` as a literal class member.
+        let tail = "a?".repeat(30) + "b";
+        for prefix in ["^[]%b]%[", "[]%b]%[", "^[^]%b]%[", "%f[]%b]%["] {
+            let pat = format!("{prefix}{tail}");
+            assert!(
+                has_dangerous_quantifiers(pat.as_bytes(), 1, true),
+                "expected classend bypass rejected for {pat}"
+            );
+        }
+        // Unclosed character classes fail closed.
+        assert!(has_dangerous_quantifiers(b"[abc", 1, true));
+        assert!(has_unanchored_wildcard(b"[abc", false));
+        // Valid `[]]` and `[^]a-z]+` classes are accepted.
+        assert!(!has_dangerous_quantifiers(b"^[]]$", 1, true));
+        assert!(!has_dangerous_quantifiers(b"^[^]a-z]+$", 1, true));
+        // Regression: `string.gmatch` treats leading `^` as a literal char, never an anchor.
+        assert!(has_dangerous_quantifiers(b"^*.*b", 1, false));
+        assert!(has_dangerous_quantifiers(b"^*%b^)", 1, false));
+        assert!(has_dangerous_quantifiers(b"^%s*(.-)%s*$", 1, false));
+        let err3 = vm
+            .lua
+            .load(r#"local it = string.gmatch(string.rep("^", 1024), "^*.*b"); return it()"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("excessive backtracking"),
+            "unexpected err3: {err3}"
+        );
+        let err4 = vm
+            .lua
+            .load(r#"local it = string.gmatch(string.rep("^", 1024), "^*%b^)"); return it()"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            err4.to_string().contains("excessive backtracking"),
+            "unexpected err4: {err4}"
+        );
+    }
+
+    #[test]
+    fn table_move_charges_instruction_budget() {
+        let vm = create_sandboxed_lua(15_000, 1_048_576).unwrap();
+        let err = vm
+            .lua
+            .load(r#"local t = {}; for i = 1, 100 do table.move(t, 1, 10000, 1) end; return true"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("instruction limit exceeded"),
+            "unexpected err: {err}"
+        );
     }
 }

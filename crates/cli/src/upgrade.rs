@@ -186,6 +186,10 @@ pub fn validate_semver(raw: &str) -> Result<String, AgyLazyError> {
     Ok(raw.to_string())
 }
 
+fn is_strict_semver_num(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
 fn parse_semver_parts(raw: &str) -> Result<(u64, u64, u64, Option<u64>), AgyLazyError> {
     if raw.is_empty() || raw.trim() != raw {
         return Err(AgyLazyError::new(
@@ -202,7 +206,7 @@ fn parse_semver_parts(raw: &str) -> Result<(u64, u64, u64, Option<u64>), AgyLazy
                     format!("invalid SemVer prerelease '{raw}' (expected X.Y.Z or X.Y.Z-rc.N)"),
                 ));
             };
-            if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            if !is_strict_semver_num(num_str) {
                 return Err(AgyLazyError::new(
                     ErrorCode::ConfigInvalid,
                     format!("invalid SemVer prerelease number in '{raw}'"),
@@ -225,7 +229,7 @@ fn parse_semver_parts(raw: &str) -> Result<(u64, u64, u64, Option<u64>), AgyLazy
     if parts.next().is_some()
         || [major_s, minor_s, patch_s]
             .iter()
-            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+            .any(|p| !is_strict_semver_num(p))
     {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
@@ -355,10 +359,50 @@ pub fn read_installed_plugin_version(plugin_dir: &Path) -> Result<Option<String>
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeAction {
+    FullUpgrade,
+    PluginOnly,
+    NoOp,
+}
+
+fn classify_upgrade_action(
+    explicit_version: bool,
+    current_version: &str,
+    target_version: &str,
+    plugin_skew: bool,
+) -> Result<UpgradeAction, AgyLazyError> {
+    if explicit_version {
+        return Ok(UpgradeAction::FullUpgrade);
+    }
+    match compare_semver(target_version, current_version)? {
+        Ordering::Greater => Ok(UpgradeAction::FullUpgrade),
+        Ordering::Equal => {
+            if plugin_skew {
+                Ok(UpgradeAction::PluginOnly)
+            } else {
+                Ok(UpgradeAction::NoOp)
+            }
+        }
+        Ordering::Less => Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "refusing to downgrade from v{current_version} to v{target_version}; pass --version {target_version} to roll back intentionally"
+            ),
+        )),
+    }
+}
+
 /// Performs a zero-mutation update and plugin version-skew check.
 pub async fn run_upgrade_check(opts: &UpgradeOptions) -> Result<UpgradeCheckReport, AgyLazyError> {
     if let Some(ref raw_base) = opts.base_url {
         let _ = validate_https_base_url(raw_base)?;
+        if opts.version.is_none() {
+            return Err(AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                "--base-url requires explicit --version",
+            ));
+        }
     }
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let target_version = resolve_target_version(opts.version.as_deref()).await?;
@@ -386,7 +430,15 @@ pub async fn run_upgrade_check(opts: &UpgradeOptions) -> Result<UpgradeCheckRepo
 /// `agy-lazy` binary, and updates the 8 plugin runtime files in-place (`plugin.json` last).
 pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazyError> {
     let custom_base = match opts.base_url.as_deref() {
-        Some(raw) => Some(validate_https_base_url(raw)?),
+        Some(raw) => {
+            if opts.version.is_none() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    "--base-url requires explicit --version",
+                ));
+            }
+            Some(validate_https_base_url(raw)?)
+        }
         None => None,
     };
     let current_version = env!("CARGO_PKG_VERSION").to_string();
@@ -397,11 +449,49 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
         None => default_install_dir()?,
     };
     let plugin_dir = resolve_plugin_dir(opts.plugin_dir.as_deref());
-    let plugin_version_before = match plugin_dir {
-        Some(ref dir) => read_installed_plugin_version(dir)
-            .map_err(|msg| AgyLazyError::new(ErrorCode::AdapterIoError, msg))?,
-        None => None,
+    let plugin_version_before = if opts.no_plugin_update {
+        plugin_dir
+            .as_ref()
+            .and_then(|dir| read_installed_plugin_version(dir).ok().flatten())
+    } else {
+        match plugin_dir {
+            Some(ref dir) => read_installed_plugin_version(dir)
+                .map_err(|msg| AgyLazyError::new(ErrorCode::AdapterIoError, msg))?,
+            None => None,
+        }
     };
+
+    let plugin_skew = !opts.no_plugin_update
+        && plugin_version_before
+            .as_deref()
+            .is_some_and(|pv| pv != target_version);
+    let action = classify_upgrade_action(
+        opts.version.is_some(),
+        &current_version,
+        &target_version,
+        plugin_skew,
+    )?;
+    let (_, archive_name_unused, bin_name_check) =
+        archive_and_bin_names(&target_version, target_triple);
+    let _ = archive_name_unused;
+    if action == UpgradeAction::NoOp {
+        return Ok(UpgradeReport {
+            current_version,
+            target_version,
+            target_triple: target_triple.to_string(),
+            binary_path: install_dir.join(bin_name_check).display().to_string(),
+            plugin_dir: plugin_dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+            plugin_updated: false,
+            plugin_files_updated: 0,
+            plugin_version_before: plugin_version_before.clone(),
+            plugin_version_after: plugin_version_before,
+            sha256: String::new(),
+            stale_binary_note: None,
+        });
+    }
 
     let (dir_name, archive_name, bin_name) = archive_and_bin_names(&target_version, target_triple);
     let base_url = match custom_base {
@@ -412,7 +502,7 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
     let sums_url = format!("{base_url}/SHA256SUMS");
 
     let client = build_https_client(DOWNLOAD_TIMEOUT_SECS)?;
-    let sums_bytes = fetch_bytes_bounded(&client, &sums_url, MAX_SUMS_BYTES, None).await?;
+    let sums_bytes = fetch_bytes_bounded(&client, &sums_url, MAX_SUMS_BYTES, None, None).await?;
     let sums_raw = String::from_utf8(sums_bytes).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::AdapterChecksumMismatch,
@@ -428,7 +518,8 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
         )
     })?;
 
-    let archive_bytes = fetch_bytes_bounded(&client, &archive_url, MAX_ARCHIVE_BYTES, None).await?;
+    let archive_bytes =
+        fetch_bytes_bounded(&client, &archive_url, MAX_ARCHIVE_BYTES, None, None).await?;
     let actual_digest = Sha256::digest(&archive_bytes);
     let mut actual_bytes = [0u8; 32];
     actual_bytes.copy_from_slice(&actual_digest);
@@ -467,9 +558,17 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
 
     list_and_extract_archive(&archive_path, &extract_dir)?;
 
-    let bin_src = extract_dir.join(&dir_name).join(bin_name);
-    ensure_regular_file(&bin_src, "release binary")?;
-    let (binary_path, stale_binary_note) = atomic_swap_binary(&bin_src, &install_dir, bin_name)?;
+    let (binary_path, stale_binary_note, binary_rollback) = if action == UpgradeAction::FullUpgrade
+    {
+        let bin_src = extract_dir.join(&dir_name).join(bin_name);
+        ensure_regular_file(&bin_src, "release binary")?;
+        let dest = install_dir.join(bin_name);
+        let rollback_state = prepare_binary_rollback(&dest, temp_dir.path())?;
+        let (path, note) = atomic_swap_binary(&bin_src, &install_dir, bin_name)?;
+        (path, note, Some((dest, rollback_state)))
+    } else {
+        (install_dir.join(bin_name), None, None)
+    };
 
     let mut plugin_updated = false;
     let mut plugin_files_updated = 0usize;
@@ -482,14 +581,39 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
     if !opts.no_plugin_update {
         if let Some(ref target_plugin_dir) = plugin_dir {
             let plugin_src = extract_dir.join(&dir_name).join("plugin");
-            if plugin_src.is_dir() {
-                let (updated, count) = update_plugin_in_place(&plugin_src, target_plugin_dir)?;
-                plugin_updated = updated;
-                plugin_files_updated = count;
-                if updated {
-                    plugin_version_after = read_installed_plugin_version(target_plugin_dir)
-                        .ok()
-                        .flatten();
+            if let Ok(src_meta) = fs::symlink_metadata(&plugin_src) {
+                if is_symlink_or_reparse(&src_meta) || !src_meta.file_type().is_dir() {
+                    let mut err = AgyLazyError::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "extracted plugin directory '{}' is a symlink, reparse point, or non-directory",
+                            plugin_src.display()
+                        ),
+                    );
+                    if let Some((ref bin_dest, ref rb_state)) = binary_rollback {
+                        let rb_failures = rollback_binary_swap(bin_dest, rb_state);
+                        err = append_rollback_failures(err, "binary", &rb_failures);
+                    }
+                    return Err(err);
+                }
+                let plugin_backup_dir = temp_dir.path().join("plugin-backup");
+                match update_plugin_in_place(&plugin_src, target_plugin_dir, &plugin_backup_dir) {
+                    Ok((updated, count)) => {
+                        plugin_updated = updated;
+                        plugin_files_updated = count;
+                        if updated {
+                            plugin_version_after = read_installed_plugin_version(target_plugin_dir)
+                                .ok()
+                                .flatten();
+                        }
+                    }
+                    Err(mut err) => {
+                        if let Some((ref bin_dest, ref rb_state)) = binary_rollback {
+                            let rb_failures = rollback_binary_swap(bin_dest, rb_state);
+                            err = append_rollback_failures(err, "binary", &rb_failures);
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -557,16 +681,67 @@ fn build_https_client(timeout_secs: u64) -> Result<reqwest::Client, AgyLazyError
         })
 }
 
+fn resolve_github_token() -> Option<String> {
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Some(val) = std::env::var_os(var) {
+            let trimmed = val.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn is_api_github_url(url_str: &str) -> bool {
+    Url::parse(url_str).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+    })
+}
+
+fn parse_latest_tag_from_location(location: &str) -> Result<String, AgyLazyError> {
+    let parsed = Url::parse(location).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("invalid GitHub redirect Location '{location}': {err}"),
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!("refusing non-HTTPS GitHub redirect Location '{location}'"),
+        ));
+    }
+    let path = parsed.path();
+    let tag = path.rsplit("/releases/tag/").next().unwrap_or("");
+    if tag.is_empty() || tag == path {
+        return Err(AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("GitHub redirect Location '{location}' does not point to a release tag"),
+        ));
+    }
+    let stripped = tag.strip_prefix('v').unwrap_or(tag);
+    validate_semver(stripped)
+}
+
 async fn fetch_bytes_bounded(
     client: &reqwest::Client,
     url: &str,
     max_bytes: u64,
     accept: Option<&str>,
+    github_token: Option<&str>,
 ) -> Result<Vec<u8>, AgyLazyError> {
     let _ = validate_https_base_url(url)?;
     let mut req = client.get(url);
     if let Some(value) = accept {
         req = req.header(reqwest::header::ACCEPT, value);
+    }
+    if let Some(token) = github_token {
+        if is_api_github_url(url) {
+            req = req.bearer_auth(token);
+        }
     }
     let mut resp = req.send().await.map_err(|err| {
         AgyLazyError::new(
@@ -607,14 +782,74 @@ async fn fetch_bytes_bounded(
     Ok(buf)
 }
 
+async fn fetch_latest_version_via_head_redirect() -> Result<String, AgyLazyError> {
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(Duration::from_secs(API_TIMEOUT_SECS))
+        .user_agent(format!("agy-lazy/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to initialize HTTPS client for redirect fallback: {err}"),
+            )
+        })?;
+    let url = format!("https://github.com/{REPO_SLUG}/releases/latest");
+    let resp = no_redirect_client.head(&url).send().await.map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("GitHub releases redirect HEAD probe failed: {err}"),
+        )
+    })?;
+    let status = resp.status();
+    if !status.is_redirection() {
+        return Err(AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("expected redirect from '{url}', got HTTP {status}"),
+        ));
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("redirect from '{url}' missing Location header"),
+            )
+        })?;
+    parse_latest_tag_from_location(location)
+}
+
 async fn fetch_latest_version(client: &reqwest::Client) -> Result<String, AgyLazyError> {
-    let bytes = fetch_bytes_bounded(
+    let token = resolve_github_token();
+    let api_result = fetch_bytes_bounded(
         client,
         LATEST_RELEASE_API_URL,
         MAX_API_BYTES,
         Some("application/vnd.github+json"),
+        token.as_deref(),
     )
-    .await?;
+    .await;
+    let bytes = match api_result {
+        Ok(b) => b,
+        Err(err) if err.message.contains("HTTP 403") || err.message.contains("HTTP 429") => {
+            match fetch_latest_version_via_head_redirect().await {
+                Ok(tag) => return Ok(tag),
+                Err(fallback_err) => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::RouterTransportError,
+                        format!(
+                            "GitHub latest release API rate-limited ({}); HEAD redirect fallback failed ({}); set GITHUB_TOKEN/GH_TOKEN or pass --version",
+                            err.message, fallback_err.message
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let payload: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::SchemaInvalid,
@@ -732,6 +967,12 @@ fn validate_archive_entry_path(raw: &str) -> Result<(), AgyLazyError> {
             format!("archive entry uses drive-qualified path: '{trimmed}'"),
         ));
     }
+    if normalized.contains(':') {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!("archive entry contains forbidden ':' (NTFS ADS): '{trimmed}'"),
+        ));
+    }
     for segment in normalized.split('/') {
         if segment == ".." {
             return Err(AgyLazyError::new(
@@ -759,7 +1000,8 @@ fn resolve_powershell_bin() -> &'static str {
 #[cfg(windows)]
 fn list_and_extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(), AgyLazyError> {
     let ps_bin = resolve_powershell_bin();
-    let list_script = "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+    let list_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.IO.Compression.FileSystem; \
         $zip = [System.IO.Compression.ZipFile]::OpenRead($env:AGY_LAZY_ZIP_PATH); \
         try { foreach ($entry in $zip.Entries) { Write-Output $entry.FullName } } \
         finally { $zip.Dispose() }";
@@ -787,7 +1029,8 @@ fn list_and_extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(
         validate_archive_entry_path(entry)?;
     }
 
-    let extract_script = "Expand-Archive -LiteralPath $env:AGY_LAZY_ZIP_PATH -DestinationPath $env:AGY_LAZY_DEST_DIR -Force";
+    let extract_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Expand-Archive -LiteralPath $env:AGY_LAZY_ZIP_PATH -DestinationPath $env:AGY_LAZY_DEST_DIR -Force";
     let extract_out = Command::new(ps_bin)
         .args(["-NoProfile", "-NonInteractive", "-Command", extract_script])
         .env("AGY_LAZY_ZIP_PATH", archive_path)
@@ -977,20 +1220,21 @@ fn write_staged_file(src: &Path, dst_tmp: &Path, executable: bool) -> Result<(),
     Ok(())
 }
 
-fn rename_replace_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_replace_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        const BACKOFF_MS: &[u64] = &[20, 40, 60, 80, 100, 100, 120];
         let mut last_err = None;
-        for attempt in 0..5 {
+        for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
             match fs::rename(src, dst) {
                 Ok(()) => return Ok(()),
                 Err(err)
-                    if attempt < 4
+                    if attempt + 1 < BACKOFF_MS.len()
                         && (err.kind() == std::io::ErrorKind::PermissionDenied
                             || matches!(err.raw_os_error(), Some(5 | 32))) =>
                 {
                     last_err = Some(err);
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
                 Err(err) => return Err(err),
             }
@@ -1003,6 +1247,157 @@ fn rename_replace_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     {
         fs::rename(src, dst)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BinaryRollbackState {
+    RestoreFile(PathBuf),
+    RemoveNewlyCreated,
+}
+
+fn append_rollback_failures(
+    mut err: AgyLazyError,
+    label: &str,
+    failures: &[String],
+) -> AgyLazyError {
+    if !failures.is_empty() {
+        err.message = format!(
+            "{}; {label} rollback incomplete: {}",
+            err.message,
+            failures.join("; ")
+        );
+    }
+    err
+}
+
+fn prepare_binary_rollback(
+    dest: &Path,
+    temp_dir: &Path,
+) -> Result<BinaryRollbackState, AgyLazyError> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "existing binary destination '{}' is a symlink, reparse point, or non-regular file",
+                        dest.display()
+                    ),
+                ));
+            }
+            let bak = temp_dir.join("prev-binary.bak");
+            fs::copy(dest, &bak).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to back up existing binary '{}' before upgrade: {err}",
+                        dest.display()
+                    ),
+                )
+            })?;
+            Ok(BinaryRollbackState::RestoreFile(bak))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(BinaryRollbackState::RemoveNewlyCreated)
+        }
+        Err(err) => Err(AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to inspect existing binary destination '{}': {err}",
+                dest.display()
+            ),
+        )),
+    }
+}
+
+fn rollback_binary_swap(bin_dest: &Path, state: &BinaryRollbackState) -> Vec<String> {
+    let mut failures = Vec::new();
+    match state {
+        BinaryRollbackState::RestoreFile(bak) => {
+            if !bak.is_file() {
+                let msg = format!(
+                    "binary backup '{}' is missing or not a regular file; could not restore '{}'",
+                    bak.display(),
+                    bin_dest.display()
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+                return failures;
+            }
+            let Some(parent) = bin_dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                let msg = format!(
+                    "binary destination '{}' has no parent directory; could not restore",
+                    bin_dest.display()
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+                return failures;
+            };
+            let suffix = match random_hex(8) {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = format!(
+                        "failed to generate rollback temp suffix for '{}': {}",
+                        bin_dest.display(),
+                        err.message
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                    return failures;
+                }
+            };
+            let tmp = parent.join(format!(".agy-lazy-rollback-{suffix}"));
+            if let Err(err) = write_staged_file(bak, &tmp, true) {
+                let msg = format!(
+                    "failed to stage rollback binary for '{}': {}",
+                    bin_dest.display(),
+                    err.message
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+                return failures;
+            }
+            if let Err(err) = rename_replace_with_retry(&tmp, bin_dest) {
+                let _ = fs::remove_file(&tmp);
+                let msg = format!(
+                    "failed to restore previous binary '{}': {err}",
+                    bin_dest.display()
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+            }
+        }
+        BinaryRollbackState::RemoveNewlyCreated => match fs::symlink_metadata(bin_dest) {
+            Ok(meta) if !is_symlink_or_reparse(&meta) && meta.file_type().is_file() => {
+                if let Err(err) = fs::remove_file(bin_dest) {
+                    let msg = format!(
+                        "failed to remove newly created binary '{}' during rollback: {err}",
+                        bin_dest.display()
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                }
+            }
+            Ok(_) => {
+                let msg = format!(
+                    "skipped removing '{}' during rollback because it is now a symlink, reparse point, or non-regular file",
+                    bin_dest.display()
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let msg = format!(
+                    "failed to inspect '{}' during rollback: {err}",
+                    bin_dest.display()
+                );
+                tracing::warn!("{msg}");
+                failures.push(msg);
+            }
+        },
+    }
+    failures
 }
 
 #[cfg(windows)]
@@ -1127,10 +1522,54 @@ fn atomic_swap_binary(
 
 /// Updates the 8 runtime plugin files in-place without renaming `plugin_dir`,
 /// writing `.antigravity-plugin/plugin.json` strictly LAST for HMR safety.
+/// Backs up overwritten files under `backup_root` and rolls back all changes on any error.
 fn update_plugin_in_place(
     plugin_src: &Path,
     plugin_dir: &Path,
+    backup_root: &Path,
 ) -> Result<(bool, usize), AgyLazyError> {
+    let src_dir_meta = fs::symlink_metadata(plugin_src).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed inspecting plugin source directory '{}': {err}",
+                plugin_src.display()
+            ),
+        )
+    })?;
+    if is_symlink_or_reparse(&src_dir_meta) || !src_dir_meta.file_type().is_dir() {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "plugin source directory '{}' is a symlink, reparse point, or non-directory",
+                plugin_src.display()
+            ),
+        ));
+    }
+
+    let plugin_dir_meta = match fs::symlink_metadata(plugin_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((false, 0)),
+        Err(err) => {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!(
+                    "failed inspecting plugin directory '{}': {err}",
+                    plugin_dir.display()
+                ),
+            ));
+        }
+    };
+    if is_symlink_or_reparse(&plugin_dir_meta) || !plugin_dir_meta.file_type().is_dir() {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "plugin directory '{}' is a symlink, reparse point, or non-directory",
+                plugin_dir.display()
+            ),
+        ));
+    }
+
     let installed_manifest = plugin_dir.join(".antigravity-plugin").join("plugin.json");
     let manifest_meta = match fs::symlink_metadata(&installed_manifest) {
         Ok(m) => m,
@@ -1155,14 +1594,107 @@ fn update_plugin_in_place(
         ));
     }
 
-    let mut updated_count = 0usize;
+    let rollback_plugin_files = |applied: &[(&str, bool)], err: AgyLazyError| -> AgyLazyError {
+        let mut failures = Vec::new();
+        for &(rel_file, existed_before) in applied.iter().rev() {
+            let dst_file = plugin_dir.join(rel_file);
+            if existed_before {
+                let bak_file = backup_root.join(rel_file);
+                let Some(dst_parent) = dst_file.parent() else {
+                    let msg = format!(
+                        "plugin file '{}' has no parent directory",
+                        dst_file.display()
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                    continue;
+                };
+                let suffix = match random_hex(8) {
+                    Ok(s) => s,
+                    Err(rand_err) => {
+                        let msg = format!(
+                            "failed to generate rollback suffix for '{}': {}",
+                            dst_file.display(),
+                            rand_err.message
+                        );
+                        tracing::warn!("{msg}");
+                        failures.push(msg);
+                        continue;
+                    }
+                };
+                let tmp = dst_parent.join(format!(".agy-lazy-rb-{suffix}"));
+                let executable = rel_file.starts_with("scripts/") && rel_file.ends_with(".mjs");
+                if let Err(stage_err) = write_staged_file(&bak_file, &tmp, executable) {
+                    let msg = format!(
+                        "failed to stage rollback for plugin file '{}': {}",
+                        dst_file.display(),
+                        stage_err.message
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                    continue;
+                }
+                if let Err(rename_err) = rename_replace_with_retry(&tmp, &dst_file) {
+                    let _ = fs::remove_file(&tmp);
+                    let msg = format!(
+                        "failed to restore plugin file '{}': {rename_err}",
+                        dst_file.display()
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                }
+            } else if let Err(rm_err) = fs::remove_file(&dst_file) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    let msg = format!(
+                        "failed to remove newly created plugin file '{}': {rm_err}",
+                        dst_file.display()
+                    );
+                    tracing::warn!("{msg}");
+                    failures.push(msg);
+                }
+            }
+        }
+        append_rollback_failures(err, "plugin", &failures)
+    };
+
+    let mut applied: Vec<(&str, bool)> = Vec::new();
     for rel_file in PLUGIN_RUNTIME_FILES {
         let src_file = plugin_src.join(rel_file);
-        if !src_file.exists() {
-            continue;
+        match fs::symlink_metadata(&src_file) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    return Err(rollback_plugin_files(
+                        &applied,
+                        AgyLazyError::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "plugin runtime file '{}' is a symlink, reparse point, or non-file",
+                                src_file.display()
+                            ),
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(rollback_plugin_files(
+                    &applied,
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed inspecting plugin runtime file '{}': {err}",
+                            src_file.display()
+                        ),
+                    ),
+                ));
+            }
         }
-        verify_no_symlink_in_rel_ancestors(plugin_src, rel_file)?;
-        ensure_regular_file(&src_file, "plugin runtime file")?;
+        if let Err(err) = verify_no_symlink_in_rel_ancestors(plugin_src, rel_file) {
+            return Err(rollback_plugin_files(&applied, err));
+        }
+        if let Err(err) = ensure_regular_file(&src_file, "plugin runtime file") {
+            return Err(rollback_plugin_files(&applied, err));
+        }
         let dst_file = plugin_dir.join(rel_file);
         let dst_parent = dst_file.parent().unwrap_or(plugin_dir);
         if let Some(parent_rel) = Path::new(rel_file).parent() {
@@ -1172,11 +1704,14 @@ fn update_plugin_in_place(
                     cur.push(seg);
                     if let Ok(meta) = fs::symlink_metadata(&cur) {
                         if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                            return Err(AgyLazyError::new(
-                                ErrorCode::PolicyDenied,
-                                format!(
-                                    "plugin directory '{}' is a symlink, reparse point, or non-directory",
-                                    cur.display()
+                            return Err(rollback_plugin_files(
+                                &applied,
+                                AgyLazyError::new(
+                                    ErrorCode::PolicyDenied,
+                                    format!(
+                                        "plugin directory '{}' is a symlink, reparse point, or non-directory",
+                                        cur.display()
+                                    ),
                                 ),
                             ));
                         }
@@ -1184,32 +1719,105 @@ fn update_plugin_in_place(
                 }
             }
         }
-        fs::create_dir_all(dst_parent).map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!(
-                    "failed to create plugin directory '{}': {err}",
-                    dst_parent.display()
-                ),
-            )
-        })?;
-        let tmp_plugin = dst_parent.join(format!(".agy-lazy-upd-{}", random_hex(16)?));
-        let executable = rel_file.starts_with("scripts/") && rel_file.ends_with(".mjs");
-        write_staged_file(&src_file, &tmp_plugin, executable)?;
-        if let Err(err) = rename_replace_with_retry(&tmp_plugin, &dst_file) {
-            let _ = fs::remove_file(&tmp_plugin);
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!(
-                    "failed to update plugin file '{}': {err}",
-                    dst_file.display()
+        let existed_before = match fs::symlink_metadata(&dst_file) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    return Err(rollback_plugin_files(
+                        &applied,
+                        AgyLazyError::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "destination plugin file '{}' is a symlink, reparse point, or non-file",
+                                dst_file.display()
+                            ),
+                        ),
+                    ));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(rollback_plugin_files(
+                    &applied,
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed inspecting destination plugin file '{}': {err}",
+                            dst_file.display()
+                        ),
+                    ),
+                ));
+            }
+        };
+        if existed_before {
+            let bak_file = backup_root.join(rel_file);
+            if let Some(bak_parent) = bak_file.parent() {
+                if let Err(err) = fs::create_dir_all(bak_parent) {
+                    return Err(rollback_plugin_files(
+                        &applied,
+                        AgyLazyError::new(
+                            ErrorCode::AdapterIoError,
+                            format!(
+                                "failed creating plugin backup directory '{}': {err}",
+                                bak_parent.display()
+                            ),
+                        ),
+                    ));
+                }
+            }
+            if let Err(err) = fs::copy(&dst_file, &bak_file) {
+                return Err(rollback_plugin_files(
+                    &applied,
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed backing up plugin file '{}': {err}",
+                            dst_file.display()
+                        ),
+                    ),
+                ));
+            }
+        }
+        if let Err(err) = fs::create_dir_all(dst_parent) {
+            return Err(rollback_plugin_files(
+                &applied,
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to create plugin directory '{}': {err}",
+                        dst_parent.display()
+                    ),
                 ),
             ));
         }
-        updated_count += 1;
+        let suffix = match random_hex(16) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(rollback_plugin_files(&applied, err));
+            }
+        };
+        let tmp_plugin = dst_parent.join(format!(".agy-lazy-upd-{suffix}"));
+        let executable = rel_file.starts_with("scripts/") && rel_file.ends_with(".mjs");
+        if let Err(err) = write_staged_file(&src_file, &tmp_plugin, executable) {
+            return Err(rollback_plugin_files(&applied, err));
+        }
+        if let Err(err) = rename_replace_with_retry(&tmp_plugin, &dst_file) {
+            let _ = fs::remove_file(&tmp_plugin);
+            return Err(rollback_plugin_files(
+                &applied,
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to update plugin file '{}': {err}",
+                        dst_file.display()
+                    ),
+                ),
+            ));
+        }
+        applied.push((rel_file, existed_before));
     }
 
-    Ok((updated_count > 0, updated_count))
+    Ok((!applied.is_empty(), applied.len()))
 }
 
 fn default_install_dir() -> Result<PathBuf, AgyLazyError> {
@@ -1380,13 +1988,24 @@ mod tests {
             compare_semver("0.3.0-rc.2", "0.3.0-rc.2").unwrap(),
             Ordering::Equal
         );
-        for bad in ["v0.3.0", "0.3", "0.3.0-beta.1", "0.3.0-rc.", "0.3.0+meta"] {
+        for bad in [
+            "v0.3.0",
+            "0.3",
+            "0.3.0-beta.1",
+            "0.3.0-rc.",
+            "0.3.0+meta",
+            "01.0.0",
+            "1.02.0",
+            "1.0.03",
+            "1.0.0-rc.02",
+        ] {
             assert_eq!(
                 validate_semver(bad).unwrap_err().code,
                 ErrorCode::ConfigInvalid,
                 "bad={bad:?}"
             );
         }
+        assert!(validate_semver("0.0.0-rc.0").is_ok());
     }
 
     #[test]
@@ -1400,6 +2019,8 @@ mod tests {
             "/etc/passwd",
             r"\windows\system32\evil.dll",
             "C:/evil.exe",
+            "agy-lazy/file.txt:Zone.Identifier",
+            "agy-lazy/sub:stream/file",
             "agy-lazy/\0bad",
         ] {
             assert_eq!(
@@ -1495,8 +2116,9 @@ mod tests {
             };
             fs::write(p, content).unwrap();
         }
+        let backup_root = tmp.path().join("plugin-bak");
         assert_eq!(
-            update_plugin_in_place(&plugin_src, &plugin_dst).unwrap(),
+            update_plugin_in_place(&plugin_src, &plugin_dst, &backup_root).unwrap(),
             (false, 0)
         );
 
@@ -1505,12 +2127,198 @@ mod tests {
         fs::create_dir_all(dst_manifest.parent().unwrap()).unwrap();
         fs::write(&dst_manifest, r#"{"version":"0.3.0"}"#).unwrap();
         assert_eq!(
-            update_plugin_in_place(&plugin_src, &plugin_dst).unwrap(),
+            update_plugin_in_place(&plugin_src, &plugin_dst, &backup_root).unwrap(),
             (true, 8)
         );
         assert_eq!(
             read_installed_plugin_version(&plugin_dst).unwrap(),
             Some("0.3.1".to_string())
         );
+    }
+
+    #[test]
+    fn upgrade_action_blocks_silent_downgrade_and_short_circuits_equal() {
+        assert_eq!(
+            classify_upgrade_action(false, "1.1.0-rc.1", "1.0.0", false)
+                .unwrap_err()
+                .code,
+            ErrorCode::PolicyDenied
+        );
+        assert_eq!(
+            classify_upgrade_action(true, "1.1.0-rc.1", "1.0.0", false).unwrap(),
+            UpgradeAction::FullUpgrade
+        );
+        assert_eq!(
+            classify_upgrade_action(false, "1.0.0", "1.0.0", false).unwrap(),
+            UpgradeAction::NoOp
+        );
+        assert_eq!(
+            classify_upgrade_action(false, "1.0.0", "1.0.0", true).unwrap(),
+            UpgradeAction::PluginOnly
+        );
+        assert_eq!(
+            classify_upgrade_action(false, "1.0.0", "1.0.1", false).unwrap(),
+            UpgradeAction::FullUpgrade
+        );
+    }
+
+    #[test]
+    fn github_token_scoping_and_redirect_tag_parsing() {
+        assert!(is_api_github_url(LATEST_RELEASE_API_URL));
+        assert!(!is_api_github_url("https://example.com/repos/a/b"));
+        assert!(!is_api_github_url("http://api.github.com/repos/a/b"));
+        assert_eq!(
+            parse_latest_tag_from_location(
+                "https://github.com/modootoday/antigravity-lazy-hub/releases/tag/v1.0.1"
+            )
+            .unwrap(),
+            "1.0.1"
+        );
+        assert!(parse_latest_tag_from_location(
+            "http://github.com/modootoday/antigravity-lazy-hub/releases/tag/v1.0.1"
+        )
+        .is_err());
+        assert!(parse_latest_tag_from_location(
+            "https://github.com/modootoday/antigravity-lazy-hub/releases"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn base_url_without_version_fails_closed() {
+        let opts = UpgradeOptions {
+            version: None,
+            no_plugin_update: true,
+            base_url: Some("https://mirror.example.com/releases".to_string()),
+            install_dir: None,
+            plugin_dir: None,
+        };
+        assert_eq!(
+            run_upgrade_check(&opts).await.unwrap_err().code,
+            ErrorCode::ConfigInvalid
+        );
+        assert_eq!(
+            run_upgrade(&opts).await.unwrap_err().code,
+            ErrorCode::ConfigInvalid
+        );
+    }
+
+    #[test]
+    fn update_plugin_in_place_rolls_back_on_midway_error_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_src = tmp.path().join("plugin-src");
+        let plugin_dst = tmp.path().join("plugin-dst");
+        let backup_root = tmp.path().join("bak");
+        for rel in PLUGIN_RUNTIME_FILES {
+            let src = plugin_src.join(rel);
+            let dst = plugin_dst.join(rel);
+            fs::create_dir_all(src.parent().unwrap()).unwrap();
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::write(
+                &src,
+                if rel.ends_with("plugin.json") {
+                    r#"{"version":"1.0.1"}"#
+                } else {
+                    "NEW"
+                },
+            )
+            .unwrap();
+            fs::write(
+                &dst,
+                if rel.ends_with("plugin.json") {
+                    r#"{"version":"1.0.0"}"#
+                } else {
+                    "OLD"
+                },
+            )
+            .unwrap();
+        }
+        // Replace a mid-sequence destination parent with a regular file to trigger rollback.
+        let hooks_dst = plugin_dst.join("hooks.json");
+        fs::remove_file(&hooks_dst).unwrap();
+        fs::create_dir(&hooks_dst).unwrap();
+        let err = update_plugin_in_place(&plugin_src, &plugin_dst, &backup_root).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+        // Previously overwritten files must be restored to OLD.
+        assert_eq!(
+            fs::read_to_string(plugin_dst.join("rules/AGENTS.md")).unwrap(),
+            "OLD"
+        );
+        assert_eq!(
+            fs::read_to_string(plugin_dst.join("assets/logo.svg")).unwrap(),
+            "OLD"
+        );
+        assert_eq!(
+            read_installed_plugin_version(&plugin_dst).unwrap(),
+            Some("1.0.0".to_string())
+        );
+    }
+
+    #[test]
+    fn rollback_binary_swap_restores_previous_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dest = tmp.path().join("agy-lazy.bin");
+        let bak = tmp.path().join("prev.bak");
+        fs::write(&bin_dest, b"new-broken").unwrap();
+        fs::write(&bak, b"old-good").unwrap();
+        let failures = rollback_binary_swap(&bin_dest, &BinaryRollbackState::RestoreFile(bak));
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+        assert_eq!(fs::read(&bin_dest).unwrap(), b"old-good");
+    }
+
+    #[test]
+    fn rollback_binary_swap_surfaces_missing_backup_and_preserves_non_regular() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dest = tmp.path().join("agy-lazy.bin");
+        fs::write(&bin_dest, b"keep-me").unwrap();
+        let missing_bak = tmp.path().join("does-not-exist.bak");
+        let failures =
+            rollback_binary_swap(&bin_dest, &BinaryRollbackState::RestoreFile(missing_bak));
+        assert_eq!(failures.len(), 1);
+        assert_eq!(fs::read(&bin_dest).unwrap(), b"keep-me");
+
+        // RemoveNewlyCreated refuses to delete a directory / non-regular entry.
+        let dir_dest = tmp.path().join("dir-bin");
+        fs::create_dir(&dir_dest).unwrap();
+        let rm_failures = rollback_binary_swap(&dir_dest, &BinaryRollbackState::RemoveNewlyCreated);
+        assert_eq!(rm_failures.len(), 1);
+        assert!(dir_dest.is_dir());
+
+        // prepare_binary_rollback reports RemoveNewlyCreated when destination does not exist.
+        let absent = tmp.path().join("absent-bin");
+        assert_eq!(
+            prepare_binary_rollback(&absent, tmp.path()).unwrap(),
+            BinaryRollbackState::RemoveNewlyCreated
+        );
+    }
+
+    #[test]
+    fn prepare_binary_rollback_rejects_symlink_and_non_regular_bin_dest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_dest = tmp.path().join("agy-lazy-dir");
+        fs::create_dir(&dir_dest).unwrap();
+        let dir_err = prepare_binary_rollback(&dir_dest, tmp.path()).unwrap_err();
+        assert_eq!(dir_err.code, ErrorCode::PolicyDenied);
+        assert!(dir_dest.is_dir());
+
+        let target = tmp.path().join("real-target.bin");
+        let link = tmp.path().join("link-dest.bin");
+        fs::write(&target, b"real-bytes").unwrap();
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&target, &link);
+        if symlink_res.is_ok() {
+            let err = prepare_binary_rollback(&link, tmp.path()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PolicyDenied);
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert_eq!(fs::read(&target).unwrap(), b"real-bytes");
+
+            // RemoveNewlyCreated must also refuse to delete a symlink destination.
+            let rb_failures = rollback_binary_swap(&link, &BinaryRollbackState::RemoveNewlyCreated);
+            assert_eq!(rb_failures.len(), 1);
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert_eq!(fs::read(&target).unwrap(), b"real-bytes");
+        }
     }
 }

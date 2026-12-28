@@ -1,9 +1,9 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "1.0.0",
-  [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\agy-lazy\bin"),
-  [string]$PluginDir = (Join-Path $HOME ".gemini\config\plugins\agy-lazy"),
+  [string]$Version = "1.0.1",
+  [string]$InstallDir = "",
+  [string]$PluginDir = "",
   [string]$BaseUrl = "",
   [string]$ArchivePath = "",
   [string]$Sha256SumsPath = "",
@@ -26,12 +26,64 @@ if ($Version -notmatch '^\d+\.\d+\.\d+(-rc\.\d+)?$') {
   throw "Invalid -Version '$Version'. Expected X.Y.Z or X.Y.Z-rc.N."
 }
 
-$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-switch ($arch) {
-  ([System.Runtime.InteropServices.Architecture]::X64) { $target = "x86_64-pc-windows-msvc" }
-  ([System.Runtime.InteropServices.Architecture]::Arm64) { $target = "aarch64-pc-windows-msvc" }
-  default {
-    throw "Unsupported Windows architecture '$arch'. Supported architectures: X64 (x86_64-pc-windows-msvc), Arm64 (aarch64-pc-windows-msvc)."
+$effectiveHome = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+  $env:USERPROFILE
+} elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
+  $HOME
+} else {
+  [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+}
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+  $effectiveLocalAppData = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $env:LOCALAPPDATA
+  } elseif (-not [string]::IsNullOrWhiteSpace($effectiveHome)) {
+    Join-Path $effectiveHome "AppData\Local"
+  } else {
+    throw "LOCALAPPDATA and user profile directory are empty; pass -InstallDir explicitly."
+  }
+  $InstallDir = Join-Path $effectiveLocalAppData "Programs\agy-lazy\bin"
+}
+
+if ([string]::IsNullOrWhiteSpace($PluginDir)) {
+  if ([string]::IsNullOrWhiteSpace($effectiveHome)) {
+    if (-not $NoPluginUpdate) {
+      throw "USERPROFILE and HOME are empty; pass -PluginDir or -NoPluginUpdate explicitly."
+    }
+    $PluginDir = ""
+  } else {
+    $PluginDir = Join-Path $effectiveHome ".gemini\config\plugins\agy-lazy"
+  }
+}
+
+$target = $null
+try {
+  $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+  switch ($osArch) {
+    ([System.Runtime.InteropServices.Architecture]::X64) { $target = "x86_64-pc-windows-msvc" }
+    ([System.Runtime.InteropServices.Architecture]::Arm64) { $target = "aarch64-pc-windows-msvc" }
+  }
+}
+catch {
+  $target = $null
+}
+if ([string]::IsNullOrWhiteSpace($target)) {
+  $envArch = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+    $env:PROCESSOR_ARCHITEW6432
+  } else {
+    $env:PROCESSOR_ARCHITECTURE
+  }
+  $archName = if (-not [string]::IsNullOrWhiteSpace($envArch)) {
+    $envArch.Trim().ToUpperInvariant()
+  } else {
+    ""
+  }
+  switch ($archName) {
+    { $_ -eq "X64" -or $_ -eq "AMD64" } { $target = "x86_64-pc-windows-msvc" }
+    { $_ -eq "ARM64" } { $target = "aarch64-pc-windows-msvc" }
+    default {
+      throw "Unsupported Windows architecture '$archName'. Supported architectures: X64 (x86_64-pc-windows-msvc), Arm64 (aarch64-pc-windows-msvc)."
+    }
   }
 }
 
@@ -95,10 +147,11 @@ $dirName = "agy-lazy-$tag-$target"
 $archive = "$dirName.zip"
 $baseUrl = "$effectiveBaseRoot/$tag"
 
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-lazy-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tempDir | Out-Null
-
+$tempDir = $null
 try {
+  $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-lazy-install-" + [System.Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $tempDir | Out-Null
+
   if ($hasArchiveOverride) {
     $archiveFile = $ArchivePath
     $sumsFile = $Sha256SumsPath
@@ -108,28 +161,50 @@ try {
       param(
         [Parameter(Mandatory = $true)][string]$Uri,
         [Parameter(Mandatory = $true)][string]$OutFile,
-        [hashtable]$BaseParams = @{}
+        [hashtable]$BaseParams = @{},
+        [int]$TimeoutSec = 120,
+        [int]$MaxRetries = 2
       )
       $currentUri = $Uri
       $maxRedirects = 10
-      for ($hop = 0; $hop -le $maxRedirects; $hop++) {
+      $retryAttempt = 0
+      for ($hop = 0; $hop -le $maxRedirects; ) {
         $parsed = [Uri]$currentUri
         if ($parsed.Scheme -ne "https") {
           throw "Refusing non-HTTPS download URL: '$currentUri'"
+        }
+        if (-not [string]::IsNullOrEmpty($parsed.UserInfo)) {
+          throw "Refusing download URL containing embedded credentials: '$currentUri'"
         }
         $reqParams = @{}
         foreach ($k in $BaseParams.Keys) { $reqParams[$k] = $BaseParams[$k] }
         $reqParams["Uri"] = $currentUri
         $reqParams["OutFile"] = $OutFile
         $reqParams["MaximumRedirection"] = 0
+        $reqParams["TimeoutSec"] = $TimeoutSec
         try {
           $null = Invoke-WebRequest @reqParams
           return
         }
         catch {
-          $resp = $_.Exception.Response
-          if ($null -eq $resp) { throw }
+          $resp = $null
+          if ($_.Exception.PSObject.Properties["Response"] -and $null -ne $_.Exception.Response) {
+            $resp = $_.Exception.Response
+          }
+          if ($null -eq $resp) {
+            if ($retryAttempt -lt $MaxRetries) {
+              Start-Sleep -Milliseconds (250 * [Math]::Pow(2, $retryAttempt))
+              $retryAttempt++
+              continue
+            }
+            throw
+          }
           $status = [int]$resp.StatusCode
+          if (($status -eq 429 -or ($status -ge 500 -and $status -le 599)) -and $retryAttempt -lt $MaxRetries) {
+            Start-Sleep -Milliseconds (250 * [Math]::Pow(2, $retryAttempt))
+            $retryAttempt++
+            continue
+          }
           if ($status -notin @(301, 302, 303, 307, 308)) { throw }
           $location = $null
           $headers = $resp.Headers
@@ -161,7 +236,11 @@ try {
           if ($nextUri.Scheme -ne "https") {
             throw "Refusing HTTPS downgrade redirect to '$($nextUri.AbsoluteUri)'"
           }
+          if (-not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
+            throw "Refusing redirect containing embedded credentials: '$($nextUri.AbsoluteUri)'"
+          }
           $currentUri = $nextUri.AbsoluteUri
+          $hop++
         }
       }
       throw "Exceeded maximum redirect limit ($maxRedirects) downloading '$Uri'"
@@ -206,12 +285,48 @@ try {
     throw "SHA-256 verification failed for '$archive': expected $expected, got $actual."
   }
 
+  # Inspect zip entries before extraction to reject Zip Slip, rooted/drive/ADS paths,
+  # control characters, and symlink/reparse-point entries.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($archiveFile)
+  try {
+    foreach ($entry in $zip.Entries) {
+      $entryName = $entry.FullName
+      if ($entryName -match '[\x00-\x1f\x7f]') {
+        throw "Archive '$archive' contains control characters in entry '$entryName'."
+      }
+      if ($entryName -match '^[\\/]' -or $entryName -match '^[A-Za-z]:' -or $entryName -match ':') {
+        throw "Archive '$archive' contains unsafe rooted/drive/ADS entry '$entryName'."
+      }
+      $normEntry = $entryName -replace '\\', '/'
+      if ($normEntry -match '(^|/)\.\.(/|$)') {
+        throw "Archive '$archive' contains path traversal entry '$entryName'."
+      }
+      $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+      if ($unixMode -eq 0xA000) {
+        throw "Archive '$archive' contains forbidden symlink entry '$entryName'."
+      }
+      if (($entry.ExternalAttributes -band 0x400) -ne 0) {
+        throw "Archive '$archive' contains forbidden reparse point entry '$entryName'."
+      }
+    }
+  }
+  finally {
+    $zip.Dispose()
+  }
+
   $extractDir = Join-Path $tempDir "extract"
   Expand-Archive -LiteralPath $archiveFile -DestinationPath $extractDir -Force
 
-  $binSrc = Join-Path $extractDir (Join-Path $dirName "agy-lazy.exe")
-  if (-not (Test-Path -LiteralPath $binSrc -PathType Leaf)) {
-    throw "Archive '$archive' did not contain expected '$dirName\agy-lazy.exe'."
+  $binParent = Join-Path $extractDir $dirName
+  $binSrc = Join-Path $binParent "agy-lazy.exe"
+  $binParentItem = Get-Item -LiteralPath $binParent -Force -ErrorAction SilentlyContinue
+  if ($null -eq $binParentItem -or -not $binParentItem.PSIsContainer -or (($binParentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    throw "Archive '$archive' extracted directory '$dirName' is missing or a reparse point."
+  }
+  $binSrcItem = Get-Item -LiteralPath $binSrc -Force -ErrorAction SilentlyContinue
+  if ($null -eq $binSrcItem -or $binSrcItem.PSIsContainer -or (($binSrcItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    throw "Archive '$archive' did not contain expected regular file '$dirName\agy-lazy.exe'."
   }
 
   if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
@@ -256,7 +371,11 @@ try {
 
   # In-place live plugin update (never renames $PluginDir so Antigravity directory watchers stay unblocked).
   # Writes .antigravity-plugin\plugin.json LAST so Layer 2/3 HMR reloads cleanly once companion files are in place.
-  if (-not $NoPluginUpdate -and (Test-Path -LiteralPath (Join-Path $PluginDir ".antigravity-plugin\plugin.json") -PathType Leaf)) {
+  if (-not $NoPluginUpdate -and -not [string]::IsNullOrWhiteSpace($PluginDir) -and (Test-Path -LiteralPath (Join-Path $PluginDir ".antigravity-plugin\plugin.json") -PathType Leaf)) {
+    $pluginRootItem = Get-Item -LiteralPath $PluginDir -Force -ErrorAction SilentlyContinue
+    if ($null -ne $pluginRootItem -and (($pluginRootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+      throw "Refusing to update plugin directory that is a symlink/reparse point: '$PluginDir'"
+    }
     $pluginSrc = Join-Path $extractDir (Join-Path $dirName "plugin")
     if (Test-Path -LiteralPath $pluginSrc -PathType Container) {
       $pluginFiles = @(
@@ -269,25 +388,74 @@ try {
         "scripts\agy-lazy-session-hook.mjs",
         ".antigravity-plugin\plugin.json"
       )
-      foreach ($relFile in $pluginFiles) {
-        $srcFile = Join-Path $pluginSrc $relFile
-        if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
+      $appliedBackups = New-Object System.Collections.Generic.List[object]
+      try {
+        foreach ($relFile in $pluginFiles) {
+          $srcFile = Join-Path $pluginSrc $relFile
+          if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
+            continue
+          }
+          $srcItem = Get-Item -LiteralPath $srcFile -Force -ErrorAction SilentlyContinue
+          if ($null -eq $srcItem -or $srcItem.PSIsContainer -or (($srcItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing reparse-point plugin source file: '$srcFile'"
+          }
           $dstFile = Join-Path $PluginDir $relFile
           $dstParent = Split-Path -Parent $dstFile
           if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
             New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
           }
+          $dstParentItem = Get-Item -LiteralPath $dstParent -Force -ErrorAction SilentlyContinue
+          if ($null -ne $dstParentItem -and (($dstParentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to write inside symlink/reparse-point directory: '$dstParent'"
+          }
+          $dstItem = Get-Item -LiteralPath $dstFile -Force -ErrorAction SilentlyContinue
+          if ($null -ne $dstItem -and (($dstItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to overwrite symlink/reparse-point plugin file: '$dstFile'"
+          }
           $tmpPluginFile = Join-Path $dstParent (".agy-lazy-upd-" + [System.Guid]::NewGuid().ToString("N"))
+          $bakPluginFile = $null
+          $existed = $null -ne $dstItem
           try {
             Copy-Item -LiteralPath $srcFile -Destination $tmpPluginFile -Force
+            if ($existed) {
+              $bakPluginFile = Join-Path $dstParent (".agy-lazy-bak-" + [System.Guid]::NewGuid().ToString("N"))
+              Move-Item -LiteralPath $dstFile -Destination $bakPluginFile -Force
+            }
             Move-Item -LiteralPath $tmpPluginFile -Destination $dstFile -Force
+            $appliedBackups.Add([pscustomobject]@{
+              Dst = $dstFile
+              Bak = $bakPluginFile
+              Existed = $existed
+            }) | Out-Null
           }
           catch {
+            if ($null -ne $bakPluginFile -and (Test-Path -LiteralPath $bakPluginFile -PathType Leaf) -and -not (Test-Path -LiteralPath $dstFile -PathType Leaf)) {
+              Move-Item -LiteralPath $bakPluginFile -Destination $dstFile -Force -ErrorAction SilentlyContinue
+            }
             if (Test-Path -LiteralPath $tmpPluginFile -PathType Leaf) {
               Remove-Item -LiteralPath $tmpPluginFile -Force -ErrorAction SilentlyContinue
             }
             throw
           }
+        }
+      }
+      catch {
+        for ($i = $appliedBackups.Count - 1; $i -ge 0; $i--) {
+          $entry = $appliedBackups[$i]
+          if ($entry.Existed -and $null -ne $entry.Bak -and (Test-Path -LiteralPath $entry.Bak -PathType Leaf)) {
+            if (Test-Path -LiteralPath $entry.Dst -PathType Leaf) {
+              Remove-Item -LiteralPath $entry.Dst -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $entry.Bak -Destination $entry.Dst -Force -ErrorAction SilentlyContinue
+          } elseif (-not $entry.Existed -and (Test-Path -LiteralPath $entry.Dst -PathType Leaf)) {
+            Remove-Item -LiteralPath $entry.Dst -Force -ErrorAction SilentlyContinue
+          }
+        }
+        throw
+      }
+      foreach ($entry in $appliedBackups) {
+        if ($null -ne $entry.Bak -and (Test-Path -LiteralPath $entry.Bak -PathType Leaf)) {
+          Remove-Item -LiteralPath $entry.Bak -Force -ErrorAction SilentlyContinue
         }
       }
       Write-Host "Updated Antigravity plugin in-place at $PluginDir ($Version); running HMR will hot-reload automatically."
@@ -296,22 +464,71 @@ try {
 
   $normalizedInstallDir = $InstallDir.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
   if ($AddToPath) {
-    $userPathRaw = [Environment]::GetEnvironmentVariable("Path", "User")
-    $userEntries = @()
-    if (-not [string]::IsNullOrEmpty($userPathRaw)) {
-      $userEntries = @($userPathRaw -split ';' | Where-Object { $_ -ne "" })
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if ($null -eq $envKey) {
+      throw "Failed to open HKCU\Environment for writing."
     }
-    $normalizedUserEntries = @($userEntries | ForEach-Object {
-      $_.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
-    })
-    if ($normalizedUserEntries -inotcontains $normalizedInstallDir) {
-      $newUserPath = if ($userEntries.Count -gt 0) {
-        ($userEntries + $InstallDir) -join ';'
-      } else {
-        $InstallDir
+    $pathUpdated = $false
+    try {
+      $userPathRaw = [string]$envKey.GetValue(
+        "Path",
+        "",
+        [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+      )
+      $userEntries = @()
+      if (-not [string]::IsNullOrEmpty($userPathRaw)) {
+        $userEntries = @($userPathRaw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
       }
-      [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-      Write-Host "Added '$InstallDir' to User PATH."
+      $normalizedUserEntries = @($userEntries | ForEach-Object {
+        $_.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
+      })
+      if ($normalizedUserEntries -inotcontains $normalizedInstallDir) {
+        $newUserPath = if ($userEntries.Count -gt 0) {
+          ($userEntries + $InstallDir) -join ';'
+        } else {
+          $InstallDir
+        }
+        $envKey.SetValue(
+          "Path",
+          $newUserPath,
+          [Microsoft.Win32.RegistryValueKind]::ExpandString
+        )
+        $pathUpdated = $true
+        Write-Host "Added '$InstallDir' to User PATH."
+      }
+    }
+    finally {
+      $envKey.Close()
+    }
+    if ($pathUpdated) {
+      try {
+        if (-not ("AgyLazy.NativeMethods" -as [type])) {
+          Add-Type -Namespace "AgyLazy" -Name "NativeMethods" -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+  IntPtr hWnd,
+  uint Msg,
+  UIntPtr wParam,
+  string lParam,
+  uint fuFlags,
+  uint uTimeout,
+  out UIntPtr lpdwResult);
+'@
+        }
+        $resultPtr = [UIntPtr]::Zero
+        $null = [AgyLazy.NativeMethods]::SendMessageTimeout(
+          [IntPtr]0xffff,
+          0x001A,
+          [UIntPtr]::Zero,
+          "Environment",
+          0x0002,
+          5000,
+          [ref]$resultPtr
+        )
+      }
+      catch {
+        # Ignore broadcast failure in restricted environments.
+      }
     }
     $currentEntries = @($env:PATH -split ';' | ForEach-Object {
       $_.Trim().Trim('"').Replace('/', '\').TrimEnd('\')
@@ -329,7 +546,7 @@ try {
   }
 }
 finally {
-  if (Test-Path -LiteralPath $tempDir) {
+  if (-not [string]::IsNullOrWhiteSpace($tempDir) -and (Test-Path -LiteralPath $tempDir)) {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }

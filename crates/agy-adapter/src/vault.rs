@@ -2,7 +2,7 @@ use crate::integrity::{
     atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
-use crate::protection::extract_source_plugin;
+use crate::protection::{extract_source_plugin, plugin_name_key};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, PinTier, PluginSkillVaultTarget,
     ProjectionPlan, SnapshotManifest, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
@@ -43,11 +43,36 @@ pub(crate) struct PreparedVaultLink {
     pub(crate) entry: VaultLinkEntry,
 }
 
+/// Error returned by [`remove_vaulted_originals`] preserving whether rollback itself hit errors.
+pub(crate) struct VaultRemovalError {
+    pub(crate) error: AgyLazyError,
+    pub(crate) rollback_had_errors: bool,
+}
+
 /// Verified restore action for a vaulted junction or symlink.
 pub(crate) struct PreparedVaultLinkRestore {
     pub(crate) link_path: PathBuf,
     pub(crate) entry: VaultLinkEntry,
     pub(crate) skip_existing: bool,
+}
+
+fn parent_relative_path(relative_path: &str) -> Option<String> {
+    let norm = relative_path.replace('\\', "/");
+    norm.rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .filter(|p| !p.is_empty())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_link_probe_path(link_path: &Path, raw_target: &Path) -> PathBuf {
+    if raw_target.is_relative() {
+        link_path
+            .parent()
+            .map(|p| p.join(raw_target))
+            .unwrap_or_else(|| raw_target.to_path_buf())
+    } else {
+        raw_target.to_path_buf()
+    }
 }
 
 /// Returns `true` when `meta` (from `fs::symlink_metadata`) represents a symlink or, on
@@ -314,6 +339,10 @@ pub(crate) fn prepare_vault_plans(
     let mut plans = Vec::new();
     let mut warnings = Vec::new();
 
+    if !unique.is_empty() {
+        verify_no_symlink_ancestors(config_root, "skills")?;
+    }
+
     for dir_name in unique {
         let source_dir = resolve_contained_path(config_root, &format!("skills/{dir_name}"))?;
         let dir_meta = match fs::symlink_metadata(&source_dir) {
@@ -427,29 +456,36 @@ fn is_plugin_skill_pinned(
     pinned_items: &[CatalogItem],
     frontmatter_name: Option<&str>,
 ) -> bool {
-    let suffix = format!(":plugin:{}", target.plugin_name);
-    let fm_id = frontmatter_name.map(|n| format!("skill:{}:{n}", target.plugin_name));
+    let target_key = plugin_name_key(&target.plugin_name);
+    let matches_plugin_source = |source: &str| {
+        extract_source_plugin(source).is_some_and(|p| plugin_name_key(p) == target_key)
+    };
+    let matches_plugin_item_id = |id: &str, name: &str| {
+        id.strip_prefix("skill:")
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(p, rest_name)| {
+                plugin_name_key(p) == target_key
+                    && (rest_name == name || frontmatter_name.is_some_and(|fm| rest_name == fm))
+            })
+    };
     match target.skill_dir.as_deref() {
         None => pinned_items.iter().any(|item| {
             item.tier == PinTier::Pinned
                 && item.kind == CatalogItemKind::Skill
-                && (item.source.ends_with(&suffix)
-                    || fm_id.as_deref() == Some(item.id.as_str())
-                    || frontmatter_name
-                        .is_some_and(|n| item.name == n && item.source.ends_with(&suffix)))
+                && (matches_plugin_source(&item.source)
+                    || frontmatter_name.is_some_and(|n| {
+                        matches_plugin_item_id(&item.id, n)
+                            || (item.name == n && matches_plugin_source(&item.source))
+                    }))
         }),
-        Some(skill_dir) => {
-            let expected_id = format!("skill:{}:{skill_dir}", target.plugin_name);
-            pinned_items.iter().any(|item| {
-                item.tier == PinTier::Pinned
-                    && item.kind == CatalogItemKind::Skill
-                    && (item.id == expected_id
-                        || fm_id.as_deref() == Some(item.id.as_str())
-                        || (item.source.ends_with(&suffix)
-                            && (item.name == skill_dir
-                                || frontmatter_name.is_some_and(|n| item.name == n))))
-            })
-        }
+        Some(skill_dir) => pinned_items.iter().any(|item| {
+            item.tier == PinTier::Pinned
+                && item.kind == CatalogItemKind::Skill
+                && (matches_plugin_item_id(&item.id, skill_dir)
+                    || (matches_plugin_source(&item.source)
+                        && (item.name == skill_dir
+                            || frontmatter_name.is_some_and(|n| item.name == n))))
+        }),
     }
 }
 
@@ -468,7 +504,10 @@ pub(crate) fn preview_plugin_skill_targets(
     disabled_plugins: &[String],
     pinned_items: &[CatalogItem],
 ) -> Result<(Vec<String>, Vec<String>), AgyLazyError> {
-    let disabled: BTreeSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+    let disabled: BTreeSet<String> = disabled_plugins
+        .iter()
+        .map(|s| plugin_name_key(s))
+        .collect();
     let mut seen = BTreeSet::new();
     let mut preview = Vec::new();
     let mut warnings = Vec::new();
@@ -485,7 +524,7 @@ pub(crate) fn preview_plugin_skill_targets(
             warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
             continue;
         }
-        if disabled.contains(target.plugin_name.as_str()) {
+        if disabled.contains(&plugin_name_key(&target.plugin_name)) {
             continue;
         }
         let plugin_dir =
@@ -564,7 +603,10 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
     pinned_items: &[CatalogItem],
     backed_up_at: DateTime<Utc>,
 ) -> Result<(Vec<PreparedVaultSkill>, Vec<String>), AgyLazyError> {
-    let disabled: BTreeSet<&str> = disabled_plugins.iter().map(String::as_str).collect();
+    let disabled: BTreeSet<String> = disabled_plugins
+        .iter()
+        .map(|s| plugin_name_key(s))
+        .collect();
     let mut seen = BTreeSet::new();
     let mut plans = Vec::new();
     let mut warnings = Vec::new();
@@ -581,7 +623,7 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
             warnings.push("refusing to vault skills from self-plugin 'agy-lazy'".to_string());
             continue;
         }
-        if disabled.contains(target.plugin_name.as_str()) {
+        if disabled.contains(&plugin_name_key(&target.plugin_name)) {
             continue;
         }
 
@@ -764,14 +806,17 @@ pub(crate) fn write_and_verify_vault(plans: &[PreparedVaultSkill]) -> Result<(),
 pub(crate) fn remove_vaulted_originals(
     config_root: &Path,
     plans: &[PreparedVaultSkill],
-) -> Result<(), AgyLazyError> {
+) -> Result<(), VaultRemovalError> {
     let mut removed: Vec<&PreparedVaultSkill> = Vec::new();
     for plan in plans {
         let src_rel = &plan.skill_entry.source_rel_path;
         if let Err(mut err) = verify_no_symlink_ancestors(config_root, src_rel) {
             let rb_errors = rollback_removed_originals(config_root, &removed);
             err.message = format_rollback_failure(err.message, &rb_errors);
-            return Err(err);
+            return Err(VaultRemovalError {
+                error: err,
+                rollback_had_errors: !rb_errors.is_empty(),
+            });
         }
         let meta = match fs::symlink_metadata(&plan.source_dir) {
             Ok(meta) => meta,
@@ -782,7 +827,10 @@ pub(crate) fn remove_vaulted_originals(
                     format!("failed to re-stat vaulted skill directory '{src_rel}': {err}"),
                     &rb_errors,
                 );
-                return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
+                return Err(VaultRemovalError {
+                    error: AgyLazyError::new(ErrorCode::AdapterIoError, msg),
+                    rollback_had_errors: !rb_errors.is_empty(),
+                });
             }
         };
         if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
@@ -793,7 +841,10 @@ pub(crate) fn remove_vaulted_originals(
                 ),
                 &rb_errors,
             );
-            return Err(AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg));
+            return Err(VaultRemovalError {
+                error: AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg),
+                rollback_had_errors: !rb_errors.is_empty(),
+            });
         }
         if let Err(err) = fs::remove_dir_all(&plan.source_dir) {
             // `remove_dir_all` may have partially deleted `plan.source_dir`, so include `plan`
@@ -804,7 +855,10 @@ pub(crate) fn remove_vaulted_originals(
                 format!("failed to remove vaulted skill directory '{src_rel}': {err}"),
                 &rb_errors,
             );
-            return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
+            return Err(VaultRemovalError {
+                error: AgyLazyError::new(ErrorCode::AdapterIoError, msg),
+                rollback_had_errors: !rb_errors.is_empty(),
+            });
         }
         removed.push(plan);
     }
@@ -823,6 +877,15 @@ fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill
     let mut errors = Vec::new();
     for plan in removed {
         for (entry, file) in plan.snapshot_entries.iter().zip(plan.files.iter()) {
+            if let Err(err) = verify_no_symlink_ancestors(config_root, &entry.relative_path) {
+                tracing::error!(
+                    path = %entry.relative_path,
+                    error = %err,
+                    "refusing to roll back vaulted skill file under symlink ancestor"
+                );
+                errors.push(format!("{}: {err}", entry.relative_path));
+                continue;
+            }
             match resolve_contained_path(config_root, &entry.relative_path) {
                 Ok(target_path) => {
                     if let Err(err) = atomic_write_bytes(&target_path, &file.bytes) {
@@ -860,6 +923,8 @@ fn format_rollback_failure(base_msg: String, rollback_errors: &[String]) -> Stri
     }
 }
 
+pub(crate) type VerifiedVaultRestoreEntry = (String, PathBuf, Vec<u8>, String);
+
 /// Phase 1 of restore (fail-closed): verifies EVERY vaulted file exists in `snapshot_dir`,
 /// is not a symlink (nor under a symlink ancestor), and matches its recorded SHA-256 digest
 /// before touching disk.
@@ -868,7 +933,7 @@ pub(crate) fn verify_vault_for_restore(
     snapshot_dir: &Path,
     vault_entries: &[VaultSnapshotEntry],
     verify_checksums: bool,
-) -> Result<Vec<(PathBuf, Vec<u8>, String)>, AgyLazyError> {
+) -> Result<Vec<VerifiedVaultRestoreEntry>, AgyLazyError> {
     let mut plan = Vec::with_capacity(vault_entries.len());
     for entry in vault_entries {
         verify_no_symlink_ancestors(config_root, &entry.relative_path)?;
@@ -918,22 +983,30 @@ pub(crate) fn verify_vault_for_restore(
             }
         }
 
-        plan.push((target_path, bytes, entry.sha256.clone()));
+        plan.push((
+            entry.relative_path.clone(),
+            target_path,
+            bytes,
+            entry.sha256.clone(),
+        ));
     }
     Ok(plan)
 }
 
 /// Phase 2 of restore: restores all verified vaulted files and checks restored SHA-256.
+/// Re-verifies symlink ancestors immediately before each mutation (TOCTOU guard).
 /// Never deletes `vault/` unconditionally; caller runs refcounted blob GC after active
 /// manifests are removed.
 pub(crate) fn apply_vault_restore(
-    restore_plan: &[(PathBuf, Vec<u8>, String)],
+    config_root: &Path,
+    restore_plan: &[(String, PathBuf, Vec<u8>, String)],
     verify_checksums: bool,
 ) -> Result<(), AgyLazyError> {
     if restore_plan.is_empty() {
         return Ok(());
     }
-    for (target_path, bytes, expected_sha) in restore_plan {
+    for (rel_path, target_path, bytes, expected_sha) in restore_plan {
+        verify_no_symlink_ancestors(config_root, rel_path)?;
         atomic_write_bytes(target_path, bytes)?;
         if verify_checksums {
             let restored = fs::read(target_path).map_err(|err| {
@@ -1280,6 +1353,9 @@ pub(crate) fn prepare_vault_link_plans(
 
     let mut plans = Vec::new();
     let mut warnings = Vec::new();
+    if !unique.is_empty() {
+        verify_no_symlink_ancestors(config_root, "skills")?;
+    }
     for dir_name in unique {
         let rel_path = format!("skills/{dir_name}");
         let link_path = resolve_contained_path(config_root, &rel_path)?;
@@ -1328,14 +1404,27 @@ pub(crate) fn prepare_vault_link_plans(
 /// and `inventory.json` are committed. Re-verifies `is_reparse_or_symlink` immediately before
 /// unlinking (TOCTOU guard), NEVER calls `remove_dir_all`, and rolls back already-unlinked
 /// links on failure.
-pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), AgyLazyError> {
+pub(crate) fn unlink_vaulted_links(
+    config_root: &Path,
+    plans: &[PreparedVaultLink],
+) -> Result<(), VaultRemovalError> {
     let mut unlinked: Vec<&PreparedVaultLink> = Vec::new();
     for plan in plans {
+        if let Some(parent_rel) = parent_relative_path(&plan.entry.relative_path) {
+            if let Err(mut err) = verify_no_symlink_ancestors(config_root, &parent_rel) {
+                let rb_errors = restore_unlinked_links_refs(config_root, &unlinked);
+                err.message = format_rollback_failure(err.message, &rb_errors);
+                return Err(VaultRemovalError {
+                    error: err,
+                    rollback_had_errors: !rb_errors.is_empty(),
+                });
+            }
+        }
         let meta = match fs::symlink_metadata(&plan.link_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                let rb_errors = restore_unlinked_links_refs(&unlinked);
+                let rb_errors = restore_unlinked_links_refs(config_root, &unlinked);
                 let msg = format_rollback_failure(
                     format!(
                         "failed to re-stat link '{}' before unlinking: {err}",
@@ -1343,11 +1432,14 @@ pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), Ag
                     ),
                     &rb_errors,
                 );
-                return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
+                return Err(VaultRemovalError {
+                    error: AgyLazyError::new(ErrorCode::AdapterIoError, msg),
+                    rollback_had_errors: !rb_errors.is_empty(),
+                });
             }
         };
         if !is_reparse_or_symlink(&meta) {
-            let rb_errors = restore_unlinked_links_refs(&unlinked);
+            let rb_errors = restore_unlinked_links_refs(config_root, &unlinked);
             let msg = format_rollback_failure(
                 format!(
                     "refusing to unlink '{}': path is no longer a symlink or reparse point",
@@ -1355,7 +1447,10 @@ pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), Ag
                 ),
                 &rb_errors,
             );
-            return Err(AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg));
+            return Err(VaultRemovalError {
+                error: AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg),
+                rollback_had_errors: !rb_errors.is_empty(),
+            });
         }
 
         #[cfg(windows)]
@@ -1368,31 +1463,60 @@ pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), Ag
         let unlink_res = fs::remove_file(&plan.link_path);
 
         if let Err(err) = unlink_res {
-            let rb_errors = restore_unlinked_links_refs(&unlinked);
+            let rb_errors = restore_unlinked_links_refs(config_root, &unlinked);
             let msg = format_rollback_failure(
                 format!("failed to unlink '{}': {err}", plan.entry.relative_path),
                 &rb_errors,
             );
-            return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
+            return Err(VaultRemovalError {
+                error: AgyLazyError::new(ErrorCode::AdapterIoError, msg),
+                rollback_had_errors: !rb_errors.is_empty(),
+            });
         }
         unlinked.push(plan);
     }
     Ok(())
 }
 
-pub(crate) fn restore_unlinked_links_best_effort(plans: &[PreparedVaultLink]) -> Vec<String> {
+pub(crate) fn restore_unlinked_links_best_effort(
+    config_root: &Path,
+    plans: &[PreparedVaultLink],
+) -> Vec<String> {
     let refs: Vec<&PreparedVaultLink> = plans.iter().collect();
-    restore_unlinked_links_refs(&refs)
+    restore_unlinked_links_refs(config_root, &refs)
 }
 
-fn restore_unlinked_links_refs(unlinked: &[&PreparedVaultLink]) -> Vec<String> {
+fn restore_unlinked_links_refs(config_root: &Path, unlinked: &[&PreparedVaultLink]) -> Vec<String> {
     let mut errors = Vec::new();
     for plan in unlinked {
+        let parent_rel = parent_relative_path(&plan.entry.relative_path);
+        if let Some(ref rel) = parent_rel {
+            if let Err(err) = verify_no_symlink_ancestors(config_root, rel) {
+                tracing::error!(
+                    path = %plan.entry.relative_path,
+                    error = %err,
+                    "refusing to roll back unlinked vault link under symlink ancestor"
+                );
+                errors.push(format!("{}: {err}", plan.entry.relative_path));
+                continue;
+            }
+        }
         if fs::symlink_metadata(&plan.link_path).is_ok() {
             continue;
         }
         if let Some(parent) = plan.link_path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
+                errors.push(format!("{}: {err}", plan.entry.relative_path));
+                continue;
+            }
+        }
+        if let Some(ref rel) = parent_rel {
+            if let Err(err) = verify_no_symlink_ancestors(config_root, rel) {
+                tracing::error!(
+                    path = %plan.entry.relative_path,
+                    error = %err,
+                    "refusing to create restored vault link under symlink ancestor"
+                );
                 errors.push(format!("{}: {err}", plan.entry.relative_path));
                 continue;
             }
@@ -1421,6 +1545,9 @@ pub(crate) fn verify_vault_links_for_restore(
         entry.validate()?;
         reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
         reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
+        if let Some(parent_rel) = parent_relative_path(&entry.relative_path) {
+            verify_no_symlink_ancestors(config_root, &parent_rel)?;
+        }
         let link_path = resolve_contained_path(config_root, &entry.relative_path)?;
 
         let skip_existing = match fs::symlink_metadata(&link_path) {
@@ -1478,6 +1605,7 @@ pub(crate) fn verify_vault_links_for_restore(
 /// Phase 2 of link restore: recreates each verified junction/symlink (skipping identical
 /// existing links) and verifies the restored link target matches the manifest.
 pub(crate) fn apply_vault_links_restore(
+    config_root: &Path,
     plans: &[PreparedVaultLinkRestore],
 ) -> Result<(), AgyLazyError> {
     for plan in plans {
@@ -1485,6 +1613,9 @@ pub(crate) fn apply_vault_links_restore(
             continue;
         }
         plan.entry.validate()?;
+        if let Some(parent_rel) = parent_relative_path(&plan.entry.relative_path) {
+            verify_no_symlink_ancestors(config_root, &parent_rel)?;
+        }
         if let Some(parent) = plan.link_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 AgyLazyError::new(
@@ -1577,7 +1708,8 @@ fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), 
         }
         VaultLinkKind::Symlink => {
             let target = Path::new(&entry.target_path);
-            let is_dir = match fs::metadata(target) {
+            let probe_target = resolve_link_probe_path(link_path, target);
+            let is_dir = match fs::metadata(&probe_target) {
                 Ok(meta) => meta.is_dir(),
                 Err(_) => entry.target_is_dir.unwrap_or(true),
             };
@@ -1620,13 +1752,16 @@ pub(crate) fn detect_duplicate_direct_skill_warnings(
     plan: &ProjectionPlan,
     disabled_plugins: &[String],
 ) -> Vec<String> {
-    let disabled_set: BTreeSet<&str> = disabled_plugins.iter().map(|s| s.trim()).collect();
+    let disabled_set: BTreeSet<String> = disabled_plugins
+        .iter()
+        .map(|s| plugin_name_key(s))
+        .collect();
 
     // Active plugin skill lookup by lowercased skill name -> (plugin_name, skill_name).
     let mut active_plugin_skills: BTreeMap<String, (String, String)> = BTreeMap::new();
     for skill in &plan.inventory.skills {
         if let Some(plugin) = extract_source_plugin(&skill.source) {
-            if !disabled_set.contains(plugin) {
+            if !disabled_set.contains(&plugin_name_key(plugin)) {
                 active_plugin_skills
                     .entry(skill.name.trim().to_ascii_lowercase())
                     .or_insert_with(|| (plugin.to_string(), skill.name.clone()));
@@ -1640,7 +1775,7 @@ pub(crate) fn detect_duplicate_direct_skill_warnings(
     if let Ok(plugin_entries) = fs::read_dir(&plugins_dir) {
         for p_entry in plugin_entries.flatten() {
             let p_name = p_entry.file_name().to_string_lossy().into_owned();
-            if disabled_set.contains(p_name.as_str()) {
+            if disabled_set.contains(&plugin_name_key(&p_name)) {
                 continue;
             }
             let p_skills_dir = p_entry.path().join("skills");
@@ -1795,5 +1930,113 @@ Tag value: Mount Point
             parse_windows_reparse_tag("Reparse Tag Value : 0x100000000\n"),
             None
         );
+    }
+
+    #[test]
+    fn resolve_link_probe_path_resolves_relative_target_against_link_parent() {
+        use std::path::{Path, PathBuf};
+        let link = Path::new("C:/cfg/skills/my-skill");
+        let resolved = super::resolve_link_probe_path(link, Path::new("../shared/my-skill"));
+        assert_eq!(resolved, PathBuf::from("C:/cfg/skills/../shared/my-skill"));
+
+        let abs_target = Path::new("D:/external/my-skill");
+        assert_eq!(
+            super::resolve_link_probe_path(link, abs_target),
+            PathBuf::from("D:/external/my-skill")
+        );
+    }
+
+    #[test]
+    fn rollback_functions_reject_symlink_ancestor_mutations() {
+        use super::{
+            restore_unlinked_links_refs, rollback_removed_originals, PreparedVaultFile,
+            PreparedVaultLink, PreparedVaultSkill,
+        };
+        use agy_lazy_contracts::{
+            VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry,
+        };
+        use chrono::Utc;
+        use std::fs;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let link_ancestor = cfg.join("skills");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link_ancestor).is_ok();
+        #[cfg(windows)]
+        let linked = {
+            if std::os::windows::fs::symlink_dir(&outside, &link_ancestor).is_ok() {
+                true
+            } else {
+                std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link_ancestor.to_string_lossy(),
+                        &outside.to_string_lossy(),
+                    ])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }
+        };
+        if !linked {
+            return;
+        }
+
+        let skill_plan = PreparedVaultSkill {
+            source_dir: link_ancestor.join("demo"),
+            files: vec![PreparedVaultFile {
+                vault_path: tmp.path().join("blob"),
+                bytes: b"secret".to_vec(),
+                sha256: "0".repeat(64),
+            }],
+            skill_entry: VaultedSkillEntry {
+                dir_name: "demo".to_string(),
+                name: "demo".to_string(),
+                description: String::new(),
+                source_rel_path: "skills/demo".to_string(),
+                vault_rel_path: "vault/demo".to_string(),
+                file_count: 1,
+                sha256: "0".repeat(64),
+            },
+            snapshot_entries: vec![VaultSnapshotEntry {
+                relative_path: "skills/demo/SKILL.md".to_string(),
+                vault_rel_path: "vault/blobs/abc".to_string(),
+                sha256: "0".repeat(64),
+                size_bytes: 6,
+                backed_up_at: Utc::now(),
+            }],
+        };
+
+        let file_errors = rollback_removed_originals(&cfg, &[&skill_plan]);
+        assert!(
+            !file_errors.is_empty(),
+            "file rollback must reject symlink/junction ancestor"
+        );
+        assert!(!outside.join("demo").join("SKILL.md").exists());
+
+        let link_plan = PreparedVaultLink {
+            link_path: link_ancestor.join("ext-skill"),
+            entry: VaultLinkEntry {
+                link_type: VaultLinkKind::Junction,
+                relative_path: "skills/ext-skill".to_string(),
+                target_path: outside.to_string_lossy().replace('\\', "/"),
+                target_is_dir: Some(true),
+                backed_up_at: Some(Utc::now()),
+            },
+        };
+        let link_errors = restore_unlinked_links_refs(&cfg, &[&link_plan]);
+        assert!(
+            !link_errors.is_empty(),
+            "link rollback must reject symlink/junction ancestor"
+        );
+        assert!(!outside.join("ext-skill").exists());
     }
 }

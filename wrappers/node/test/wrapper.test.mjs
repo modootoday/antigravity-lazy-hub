@@ -19,10 +19,16 @@ import {
   resolveTarget,
 } from "../lib/platform.mjs";
 import {
+  DOWNLOAD_TIMEOUT_MS,
+  MAX_ARCHIVE_BYTES,
+  MAX_SHA256SUMS_BYTES,
+  buildZipInspectionScript,
   ensureBinary,
   fetchHttpsWithManualRedirects,
   installStagedBinary,
   isTrustedRegularStat,
+  parseRetryAfterMs,
+  validateTarListing,
 } from "../bin/agy-lazy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -560,4 +566,195 @@ test("wrapper fetchHttpsWithManualRedirects retries transient 503 -> 200", async
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "ok");
   assert.equal(attempts, 3);
+});
+
+test("wrapper installStagedBinary writes .sha256 sidecar before rename", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-wrapper-order-"));
+  try {
+    // 1) Fresh install: sidecar pre-written before renameFn.
+    const staged = path.join(tmpDir, "agy-lazy.tmp");
+    const dest = path.join(tmpDir, "agy-lazy");
+    await fsp.writeFile(staged, "wrapper-bytes");
+    let sidecarAtRename = false;
+    await installStagedBinary(staged, dest, {
+      renameFn: async (src, dst) => {
+        sidecarAtRename = fs.existsSync(`${dst}.sha256`);
+        await fsp.rename(src, dst);
+      },
+    });
+    assert.equal(sidecarAtRename, true);
+    const oldDigest = sha256Buffer(Buffer.from("wrapper-bytes"));
+    assert.equal((await fsp.readFile(`${dest}.sha256`, "utf8")).trim(), oldDigest);
+
+    // 2) Overwrite success: prior sidecar intact during rename, updated after.
+    const stagedV2 = path.join(tmpDir, "agy-lazy-v2.tmp");
+    await fsp.writeFile(stagedV2, "wrapper-v2");
+    let digestDuringRename = "";
+    await installStagedBinary(stagedV2, dest, {
+      renameFn: async (src, dst) => {
+        digestDuringRename = fs.readFileSync(`${dst}.sha256`, "utf8").trim();
+        await fsp.rename(src, dst);
+      },
+    });
+    assert.equal(digestDuringRename, oldDigest);
+    const v2Digest = sha256Buffer(Buffer.from("wrapper-v2"));
+    assert.equal((await fsp.readFile(`${dest}.sha256`, "utf8")).trim(), v2Digest);
+
+    // 3) Overwrite failure (EBUSY with mismatched digest): prior sidecar preserved.
+    const stagedV3 = path.join(tmpDir, "agy-lazy-v3.tmp");
+    await fsp.writeFile(stagedV3, "wrapper-v3");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV3, dest, {
+          renameFn: async () => {
+            const err = new Error("busy");
+            err.code = "EBUSY";
+            throw err;
+          },
+        }),
+      /busy/,
+    );
+    assert.equal((await fsp.readFile(`${dest}.sha256`, "utf8")).trim(), v2Digest);
+
+    // 4) Overwrite failure with no prior sidecar: no orphan sidecar created.
+    const noSidecarDest = path.join(tmpDir, "agy-lazy-nosidecar");
+    await fsp.writeFile(noSidecarDest, "existing");
+    const stagedV4 = path.join(tmpDir, "agy-lazy-v4.tmp");
+    await fsp.writeFile(stagedV4, "other");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV4, noSidecarDest, {
+          renameFn: async () => {
+            const err = new Error("cross-device");
+            err.code = "EXDEV";
+            throw err;
+          },
+        }),
+      /cross-device/,
+    );
+    assert.equal(fs.existsSync(`${noSidecarDest}.sha256`), false);
+
+    // 5) Overwrite failure must NOT clobber a concurrent writer's newly committed sidecar.
+    const concurrentDigest = sha256Buffer(Buffer.from("wrapper-concurrent-v5"));
+    const stagedV5 = path.join(tmpDir, "agy-lazy-v5.tmp");
+    await fsp.writeFile(stagedV5, "wrapper-stale-v5");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV5, dest, {
+          renameFn: async () => {
+            await fsp.writeFile(`${dest}.sha256`, `${concurrentDigest}\n`, "utf8");
+            const err = new Error("busy");
+            err.code = "EBUSY";
+            throw err;
+          },
+        }),
+      /busy/,
+    );
+    assert.equal(
+      (await fsp.readFile(`${dest}.sha256`, "utf8")).trim(),
+      concurrentDigest,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("wrapper validates tar/zip listings and enforces download limits + 429 retry", async () => {
+  validateTarListing("-rwxr-xr-x 0/0 1 2026-01-01 00:00 pkg/agy-lazy\n", "pkg/agy-lazy\n");
+  assert.throws(
+    () => validateTarListing("lrwxrwxrwx 0/0 0 2026-01-01 00:00 pkg/link -> /bin/sh\n", "pkg/link\n"),
+    /forbidden/i,
+  );
+  assert.throws(
+    () => validateTarListing("-rw-r--r-- 0/0 1 2026-01-01 00:00 x\n", "pkg\\..\\evil\n"),
+    /unsafe/i,
+  );
+  assert.throws(
+    () => validateTarListing("-rw-r--r-- 0/0 1 2026-01-01 00:00 x\n", "pkg/a\x07b\n"),
+    /control/i,
+  );
+  const script = buildZipInspectionScript("C:\\tmp\\test.zip");
+  assert.match(script, /ZipFile\]::OpenRead/);
+  assert.match(script, /0xA000/);
+  assert.match(
+    buildZipInspectionScript(),
+    /ZipFile\]::OpenRead\(\$env:AGY_LAZY_ZIP_PATH\)/,
+  );
+  const curlyPayload = "a\u2019); Write-Output PWNED; #";
+  const curlyScript = buildZipInspectionScript(curlyPayload);
+  assert.match(
+    curlyScript,
+    /OpenRead\('a\u2019\u2019\); Write-Output PWNED; #'\)/,
+  );
+  assert.match(
+    buildZipInspectionScript("a'\u2018\u2019\u201a\u201bz"),
+    /OpenRead\('a''\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201bz'\)/,
+  );
+  assert.throws(
+    () => validateTarListing("-rw-r--r-- 0/0 1 2026-01-01 00:00 x\n", "a\rb\n"),
+    /control/i,
+  );
+  let credCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchHttpsWithManualRedirects("https://user:pass@example.com/file", {
+        retryBaseDelayMs: 1,
+        fetchImpl: async () => {
+          credCalls += 1;
+          return { ok: true, status: 200, type: "basic", headers: new Headers() };
+        },
+      }),
+    /credentials/i,
+  );
+  assert.equal(credCalls, 0);
+
+  assert.equal(DOWNLOAD_TIMEOUT_MS, 120_000);
+  assert.equal(MAX_SHA256SUMS_BYTES, 1024 * 1024);
+  assert.equal(MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
+  assert.equal(parseRetryAfterMs("1"), 1000);
+  assert.equal(parseRetryAfterMs("999"), 30_000);
+
+  let attempts = 0;
+  const res = await fetchHttpsWithManualRedirects("https://example.com/429", {
+    retryBaseDelayMs: 5,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 429,
+          type: "basic",
+          headers: new Headers({ "Retry-After": "0" }),
+          body: { async cancel() {} },
+        };
+      }
+      return { ok: true, status: 200, type: "basic", headers: new Headers() };
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(attempts, 2);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-wrapper-cap-"));
+  try {
+    const cacheEnv =
+      process.platform === "win32"
+        ? { LOCALAPPDATA: path.join(tmpDir, "local") }
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg") };
+    await assert.rejects(
+      () =>
+        ensureBinary({
+          env: cacheEnv,
+          version: "1.0.0",
+          fetchImpl: async (url) => {
+            if (url.endsWith("SHA256SUMS")) {
+              return new Response("x".repeat(MAX_SHA256SUMS_BYTES + 1), { status: 200 });
+            }
+            return new Response(new Uint8Array([1]), { status: 200 });
+          },
+        }),
+      /exceeds .* bytes/i,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });

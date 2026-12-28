@@ -9,9 +9,13 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DOWNLOAD_TIMEOUT_MS,
+  MAX_ARCHIVE_BYTES,
+  MAX_SHA256SUMS_BYTES,
   RELEASE_BASE_URL,
   binaryMatchesVersion,
   buildReleaseAsset,
+  buildZipInspectionScript,
   ensureBinary,
   fetchHttpsWithManualRedirects,
   findOnPath,
@@ -19,12 +23,14 @@ import {
   installStagedBinary,
   isTrustedRegularStat,
   loadHmrModule,
+  parseRetryAfterMs,
   parseSha256Sums,
   releasePluginRootCwd,
   resolveReleaseBaseUrl,
   resolveTarget,
   runFixedLoader,
   sha256Buffer,
+  validateTarListing,
   verifyArchiveChecksum,
 } from "../scripts/agy-lazy-mcp.mjs";
 import { fetchHttpsWithManualRedirects as wrapperFetchHttpsWithManualRedirects } from "../wrappers/node/bin/agy-lazy.mjs";
@@ -62,7 +68,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "1.0.0");
+  assert.equal(plugin.version, "1.0.1");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -856,11 +862,22 @@ test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain
     const initReplies = h.messages.filter((m) => m.id === 1);
     assert.equal(initReplies.length, 1, "Client must never receive duplicate initialize replies");
 
-    assert.throws(
-      () => process.kill(v1Pid, 0),
-      /ESRCH|EPERM/,
-      "Old v1 worker process should have exited after hot-swap",
-    );
+    // oldState stops asynchronously after newState takes over and pendingQueue flushes.
+    const exitDeadline = Date.now() + 2000;
+    let oldExited = false;
+    while (Date.now() < exitDeadline) {
+      try {
+        process.kill(v1Pid, 0);
+      } catch (err) {
+        if (err && (err.code === "ESRCH" || err.code === "EPERM")) {
+          oldExited = true;
+          break;
+        }
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(oldExited, true, "Old v1 worker process should have exited after hot-swap");
     assert.match(h.getStderr(), /hot-swapped MCP worker \(binary\)/);
 
     const listChanged = h.messages.filter(
@@ -2307,7 +2324,7 @@ test("HMR post-swap newChild crash during old worker teardown triggers respawn",
       let buf = "";
       spawnedChildren[1].stdout.on("data", (chunk) => {
         buf += chunk.toString("utf8");
-        if (buf.includes("__agy_lazy_hmr_probe_tools_list__")) {
+        if (/__agy_lazy_hmr_probe_[0-9a-f]+__/.test(buf)) {
           clearTimeout(timer);
           setTimeout(resolve, 15);
         }
@@ -3119,7 +3136,9 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
 
     // Confirm probe ID never leaked to client stdout.
     assert.equal(
-      h.messages.some((m) => m.id === "__agy_lazy_hmr_probe_tools_list__"),
+      h.messages.some((m) =>
+        /^__agy_lazy_hmr_probe_[0-9a-f]+__$/.test(String(m.id ?? "")),
+      ),
       false,
     );
 
@@ -3694,4 +3713,747 @@ test("install.sh supports AGY_LAZY_BASE_URL HTTPS check, AGY_LAZY_ARCHIVE_PATH o
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---- v1.0.1 Track 4 security & stability hardening regression tests ----
+
+test("validateTarListing and buildZipInspectionScript reject traversal, symlinks, drive/ADS, backslashes, and control chars", () => {
+  // Safe tar entries pass
+  validateTarListing(
+    "drwxr-xr-x 0/0 0 2026-01-01 00:00 agy-lazy-v1.0.0/\n-rwxr-xr-x 0/0 12 2026-01-01 00:00 agy-lazy-v1.0.0/agy-lazy\n",
+    "agy-lazy-v1.0.0/\nagy-lazy-v1.0.0/agy-lazy\n",
+  );
+  // Forbidden entry types
+  for (const line of [
+    "lrwxrwxrwx 0/0 0 2026-01-01 00:00 foo -> /etc/passwd",
+    "hrwxr-xr-x 0/0 0 2026-01-01 00:00 foo link to bar",
+    "prw-r--r-- 0/0 0 2026-01-01 00:00 pipe",
+    "brw-r--r-- 0/0 0 2026-01-01 00:00 dev",
+  ]) {
+    assert.throws(() => validateTarListing(line, "foo\n"), /forbidden/i);
+  }
+  // Unsafe paths
+  for (const badPath of [
+    "/etc/passwd",
+    "C:/Windows/win.ini",
+    "dir\\evil.exe",
+    "../escape",
+    "a/../../b",
+    "bad\x07name",
+    "bad\x7fname",
+  ]) {
+    assert.throws(
+      () => validateTarListing("-rw-r--r-- 0/0 1 2026-01-01 00:00 x\n", `${badPath}\n`),
+      /unsafe|control/i,
+    );
+  }
+
+  const zipScript = buildZipInspectionScript("C:\\tmp\\a'b.zip");
+  assert.match(zipScript, /ZipFile\]::OpenRead\('C:\\tmp\\a''b\.zip'\)/);
+  assert.match(zipScript, /0xA000/);
+  assert.match(zipScript, /0x400/);
+  assert.match(zipScript, /\\x00-\\x1f\\x7f/);
+
+  // No-arg form reads $env:AGY_LAZY_ZIP_PATH (zero string interpolation).
+  const envZipScript = buildZipInspectionScript();
+  assert.match(envZipScript, /ZipFile\]::OpenRead\(\$env:AGY_LAZY_ZIP_PATH\)/);
+
+  // Embedded CR (not trailing CRLF) is rejected before stripping trailing \r.
+  assert.throws(
+    () => validateTarListing("-rw-r--r-- 0/0 1 2026-01-01 00:00 x\n", "a\rb\n"),
+    /control/i,
+  );
+
+  // All 5 PowerShell single-quote delimiters (', U+2018..U+201B) are doubled.
+  const curlyPayload = "a\u2019); Write-Output PWNED; #";
+  const curlyScript = buildZipInspectionScript(curlyPayload);
+  assert.match(
+    curlyScript,
+    /OpenRead\('a\u2019\u2019\); Write-Output PWNED; #'\)/,
+  );
+  const allQuotes = "a'\u2018\u2019\u201a\u201bz";
+  const allQuotesScript = buildZipInspectionScript(allQuotes);
+  assert.match(
+    allQuotesScript,
+    /OpenRead\('a''\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201bz'\)/,
+  );
+  if (process.platform === "win32") {
+    const pwshCheck = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+      encoding: "utf8",
+    });
+    if (pwshCheck.status === 0) {
+      const exec = spawnSync(
+        "pwsh",
+        ["-NoProfile", "-NonInteractive", "-Command", curlyScript],
+        { encoding: "utf8" },
+      );
+      assert.notEqual(exec.status, 0);
+      assert.doesNotMatch(exec.stdout, /PWNED/);
+      assert.match(exec.stderr, /Could not find file/i);
+    }
+  }
+});
+
+test("installStagedBinary writes .sha256 sidecar before renaming binary into place", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-sidecar-order-"));
+  try {
+    // 1) Fresh install: sidecar is pre-written before renameFn.
+    const staged = path.join(tmpDir, "agy-lazy.tmp");
+    const dest = path.join(tmpDir, "agy-lazy");
+    await fsp.writeFile(staged, "new-binary");
+
+    let sidecarExistedAtRename = false;
+    let sidecarDigestAtRename = "";
+    await installStagedBinary(staged, dest, {
+      renameFn: async (src, dst) => {
+        sidecarExistedAtRename = fs.existsSync(`${dst}.sha256`);
+        sidecarDigestAtRename = sidecarExistedAtRename
+          ? fs.readFileSync(`${dst}.sha256`, "utf8").trim()
+          : "";
+        await fsp.rename(src, dst);
+      },
+    });
+    assert.equal(sidecarExistedAtRename, true);
+    assert.equal(sidecarDigestAtRename, sha256Buffer(Buffer.from("new-binary")));
+
+    // 2) Overwrite success: sidecar stays intact during rename, updates after.
+    const oldDigest = sha256Buffer(Buffer.from("new-binary"));
+    const stagedV2 = path.join(tmpDir, "agy-lazy-v2.tmp");
+    await fsp.writeFile(stagedV2, "v2-binary");
+    let digestDuringOverwrite = "";
+    await installStagedBinary(stagedV2, dest, {
+      renameFn: async (src, dst) => {
+        digestDuringOverwrite = fs.readFileSync(`${dst}.sha256`, "utf8").trim();
+        await fsp.rename(src, dst);
+      },
+    });
+    assert.equal(digestDuringOverwrite, oldDigest);
+    assert.equal(
+      (await fsp.readFile(`${dest}.sha256`, "utf8")).trim(),
+      sha256Buffer(Buffer.from("v2-binary")),
+    );
+
+    // 3) Overwrite failure (EBUSY with mismatched digest): prior sidecar preserved.
+    const v2Digest = sha256Buffer(Buffer.from("v2-binary"));
+    const stagedV3 = path.join(tmpDir, "agy-lazy-v3.tmp");
+    await fsp.writeFile(stagedV3, "v3-binary");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV3, dest, {
+          renameFn: async () => {
+            const err = new Error("busy");
+            err.code = "EBUSY";
+            throw err;
+          },
+        }),
+      /busy/,
+    );
+    assert.equal((await fsp.readFile(`${dest}.sha256`, "utf8")).trim(), v2Digest);
+
+    // 4) Overwrite failure when no prior sidecar existed: no orphan sidecar created.
+    const noSidecarDest = path.join(tmpDir, "agy-lazy-nosidecar");
+    await fsp.writeFile(noSidecarDest, "existing-bytes");
+    const stagedV4 = path.join(tmpDir, "agy-lazy-v4.tmp");
+    await fsp.writeFile(stagedV4, "other-bytes");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV4, noSidecarDest, {
+          renameFn: async () => {
+            const err = new Error("cross-device");
+            err.code = "EXDEV";
+            throw err;
+          },
+        }),
+      /cross-device/,
+    );
+    assert.equal(fs.existsSync(`${noSidecarDest}.sha256`), false);
+
+    // 5) Overwrite failure must NOT clobber a concurrent writer's newly committed sidecar.
+    const concurrentDigest = sha256Buffer(Buffer.from("concurrent-v5"));
+    const stagedV5 = path.join(tmpDir, "agy-lazy-v5.tmp");
+    await fsp.writeFile(stagedV5, "stale-v5-bytes");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedV5, dest, {
+          renameFn: async () => {
+            await fsp.writeFile(`${dest}.sha256`, `${concurrentDigest}\n`, "utf8");
+            const err = new Error("busy");
+            err.code = "EBUSY";
+            throw err;
+          },
+        }),
+      /busy/,
+    );
+    assert.equal(
+      (await fsp.readFile(`${dest}.sha256`, "utf8")).trim(),
+      concurrentDigest,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runHmrSession omits inventoryPaths without TDZ ReferenceError", async () => {
+  const result = await runHmrSession({
+    args: ["serve"],
+    resolveBinary: async () => {
+      throw new Error("boom");
+    },
+    isShuttingDown: () => true,
+  });
+  assert.equal(result.action, "exit");
+  assert.equal(result.code, 0);
+});
+
+test("download hardening enforces 120s timeout, 1 MiB SHA256SUMS cap, 256 MiB archive cap, and HTTP 429 Retry-After", async () => {
+  assert.equal(DOWNLOAD_TIMEOUT_MS, 120_000);
+  assert.equal(MAX_SHA256SUMS_BYTES, 1024 * 1024);
+  assert.equal(MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
+  assert.equal(parseRetryAfterMs("0"), 0);
+  assert.equal(parseRetryAfterMs("2"), 2000);
+  assert.equal(parseRetryAfterMs("9999"), 30_000);
+  assert.equal(parseRetryAfterMs("invalid"), null);
+
+  let attempts = 0;
+  const res = await fetchHttpsWithManualRedirects("https://example.com/rl", {
+    retryBaseDelayMs: 5,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 429,
+          type: "basic",
+          headers: new Headers({ "Retry-After": "0" }),
+          body: { async cancel() {} },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: new Headers(),
+        text: async () => "ok",
+      };
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(attempts, 2);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-dl-cap-"));
+  try {
+    const manifestPath = path.join(tmpDir, "plugin.json");
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "1.0.0" }));
+    const cacheEnv =
+      process.platform === "win32"
+        ? { LOCALAPPDATA: path.join(tmpDir, "local"), PATH: "" }
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg"), PATH: "" };
+    const oversizedSums = "a".repeat(MAX_SHA256SUMS_BYTES + 10);
+    await assert.rejects(
+      () =>
+        ensureBinary({
+          env: cacheEnv,
+          manifestCandidates: [manifestPath],
+          fetchImpl: async (url) => {
+            if (url.endsWith("SHA256SUMS")) {
+              return new Response(oversizedSums, { status: 200 });
+            }
+            return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+          },
+        }),
+      /exceeds .* bytes/i,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runFixedLoader handles stdout and stdin EPIPE errors gracefully without uncaught crash", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-epipe-"));
+  try {
+    const serverScript = path.join(tmpDir, "mock.mjs");
+    await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1" }));
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 0,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+    });
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    const epipe = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+    h.stdout.emit("error", epipe);
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR tracks failedWorkerFingerprint with backoff, skips spin, and swaps immediately on new fingerprint", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-backoff-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const serverScript = path.join(tmpDir, "mock.mjs");
+    await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }));
+
+    let resolveCalls = 0;
+    let shouldFail = true;
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => {
+        resolveCalls += 1;
+        if (resolveCalls >= 2 && shouldFail) {
+          throw new Error("simulated transient failure");
+        }
+        return serverScript;
+      },
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 25,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Trigger broken update v2 -> rolls back once, then backs off (no 25ms spin).
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) => s.includes("HMR rollback"));
+    const callsAfterRollback = resolveCalls;
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(resolveCalls, callsAfterRollback, "must not spin on failedWorkerFingerprint");
+
+    // New fingerprint v3 swaps immediately without waiting for backoff.
+    shouldFail = false;
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
+    bumpMtime(invPath, 6);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.invTag, "v3");
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR caps pendingQueue with -32000, forwards notifications/cancelled during drain, checks isShuttingDown before initial spawn, and uses USERPROFILE-first on win32", async () => {
+  // USERPROFILE-first on Windows
+  const winPaths = defaultInventoryPaths({
+    cwd: "C:\\work",
+    env: { USERPROFILE: "C:\\Users\\WinUser", HOME: "C:\\WrongHome" },
+    platform: "win32",
+  });
+  assert.ok(winPaths[0].startsWith("C:\\Users\\WinUser"));
+
+  // isShuttingDown() checked before spawning initialChild
+  let spawned = 0;
+  const earlyExit = await runHmrSession({
+    args: ["serve"],
+    resolveBinary: async () => {
+      spawned += 1;
+      return "never";
+    },
+    spawnChild: () => {
+      spawned += 1;
+      return null;
+    },
+    isShuttingDown: () => true,
+    pollIntervalMs: 0,
+    inventoryPaths: [],
+    manifestCandidates: [],
+    env: {},
+  });
+  assert.equal(earlyExit.action, "exit");
+  assert.equal(spawned, 0);
+
+  // pendingQueue cap + notifications/cancelled forwarding during drain
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-cancel-"));
+  try {
+    const cancelLog = path.join(tmpDir, "cancelled.json");
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const serverScript = path.join(tmpDir, "cancel-server.mjs");
+    await fsp.writeFile(
+      serverScript,
+      [
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `const CANCEL_LOG = ${JSON.stringify(cancelLog)};`,
+        `const INV_PATH = ${JSON.stringify(invPath)};`,
+        'const INV_TAG = JSON.parse(fs.readFileSync(INV_PATH, "utf8")).tag;',
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26" } }) + "\\n");',
+        '  } else if (msg.method === "tools/call" && msg.params?.name === "wait_cancel") {',
+        '    setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tag: INV_TAG, cancelled: false } }) + "\\n"), 2000);',
+        '  } else if (msg.method === "notifications/cancelled") {',
+        '    fs.writeFileSync(CANCEL_LOG, JSON.stringify(msg.params));',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.params.requestId, result: { tag: INV_TAG, cancelled: true } }) + "\\n");',
+        '  } else if (msg.method === "tools/call") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tag: INV_TAG } }) + "\\n");',
+        '  }',
+        '});',
+        'process.stdin.on("end", () => process.exit(0));',
+      ].join("\n"),
+    );
+
+    const h = createNdjsonHarness();
+    const lineBusSubscribers = [];
+    const lineBus = {
+      subscribe(sub) {
+        lineBusSubscribers.push(sub);
+        return () => {};
+      },
+    };
+    const sessionPromise = runHmrSession({
+      args: ["serve"],
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      lineBus,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 25,
+      drainTimeoutMs: 1500,
+      maxPendingQueue: 1,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    while (lineBusSubscribers.length === 0) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const push = (obj) => lineBusSubscribers[0].onLine(JSON.stringify(obj));
+
+    push({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    push({ jsonrpc: "2.0", method: "notifications/initialized" });
+    // Start slow in-flight request 10
+    push({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "wait_cancel" } });
+    // Trigger swap -> enters draining
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Queue 1 item (fits maxPendingQueue=1) and send a 2nd (rejected with -32000)
+    push({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "echo" } });
+    push({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "echo" } });
+    const rejected = await h.waitForMessage((m) => m.id === 12);
+    assert.equal(rejected.error.code, -32000);
+    assert.match(rejected.error.message, /queue full/i);
+
+    // Send notifications/cancelled for in-flight ID 10 -> forwarded to oldState directly
+    push({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 10 } });
+    const cancelledReply = await h.waitForMessage((m) => m.id === 10);
+    assert.equal(cancelledReply.result.cancelled, true);
+    assert.equal(JSON.parse(fs.readFileSync(cancelLog, "utf8")).requestId, 10);
+
+    // Swap completes and queued id 11 is served by v2
+    const r11 = await h.waitForMessage((m) => m.id === 11);
+    assert.equal(r11.result.tag, "v2");
+
+    lineBusSubscribers[0].onEnd();
+    assert.equal((await sessionPromise).action, "exit");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HMR snapshots targetFingerprint before spawnChild so mid-swap updates are not swallowed", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-snap-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const serverScript = path.join(tmpDir, "mock.mjs");
+    await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }));
+
+    let spawnCount = 0;
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) => {
+        spawnCount += 1;
+        if (spawnCount === 2) {
+          // Mutate inventory mid-swap (after targetFingerprint snapshot, before swap commits).
+          fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
+          bumpMtime(invPath, 10);
+        }
+        return spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] });
+      },
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 30,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Trigger swap #1 (v1 -> v2); spawnChild #2 writes v3 mid-swap.
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+
+    // Wait until a 3rd child spawns (proving v3 was NOT swallowed).
+    const deadline = Date.now() + 4000;
+    while (spawnCount < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(spawnCount >= 3, `expected follow-up swap for v3, got spawnCount=${spawnCount}`);
+
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.invTag, "v3");
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("session-hook stream-hashes large binaries, surfaces skewNote in user_markdown, normalizes win32 paths, and prefers USERPROFILE", async () => {
+  const {
+    buildSessionStartOutput,
+    detectVersionSkew,
+    resolveBinaryPath,
+    sha256FileSync,
+  } = await import("../scripts/agy-lazy-session-hook.mjs");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hook-v101-"));
+  try {
+    // 1. Stream-hash > 64 KiB file accurately
+    const bigFile = path.join(tmpDir, "big.bin");
+    const bigBuf = Buffer.alloc(150 * 1024, 0x5a);
+    bigBuf[0] = 0x11;
+    bigBuf[bigBuf.length - 1] = 0xee;
+    await fsp.writeFile(bigFile, bigBuf);
+    assert.equal(sha256FileSync(bigFile).toString("hex"), sha256Buffer(bigBuf));
+
+    // 2. skewNote surfaced in metadata.user_markdown with strict ["injectSteps"]
+    const out = buildSessionStartOutput(
+      { has_drift: true, summary: "1 plugin" },
+      { skewNote: "cached binary v0.9.0 differs from installed plugin v1.0.0" },
+    );
+    assert.deepEqual(Object.keys(out), ["injectSteps"]);
+    const msg = out.injectSteps[0].systemMessage;
+    assert.match(msg.systemMessage, /cached binary v0\.9\.0 differs from installed plugin v1\.0\.0/);
+    assert.match(msg.metadata.user_markdown, /cached binary v0\.9\.0 differs from installed plugin v1\.0\.0/);
+
+    // 3. detectVersionSkew normalizes Windows path casing
+    const winSkew = detectVersionSkew(
+      "c:\\users\\dev\\appdata\\local\\agy-lazy\\cache\\v0.9.0\\x86_64-pc-windows-msvc\\agy-lazy.exe",
+      "1.0.0",
+      {
+        env: { LOCALAPPDATA: "C:\\Users\\Dev\\AppData\\Local" },
+        platform: "win32",
+        homeDir: "C:\\Users\\Dev",
+      },
+    );
+    assert.match(winSkew, /v0\.9\.0.*v1\.0\.0/);
+
+    // 4. resolveBinaryPath uses USERPROFILE before HOME on win32
+    const winBin = path.join(tmpDir, "AppData", "Local", "Programs", "agy-lazy", "bin", "agy-lazy.exe");
+    await fsp.mkdir(path.dirname(winBin), { recursive: true });
+    await fsp.writeFile(winBin, "stub");
+    if (process.platform === "win32") {
+      const found = resolveBinaryPath(
+        { USERPROFILE: tmpDir, HOME: path.join(tmpDir, "wrong-home"), PATH: "" },
+        "win32",
+      );
+      assert.equal(found, winBin);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("install.ps1 and install.sh include v1.0.1 hardening guards", async () => {
+  const ps1Path = path.join(repoRoot, "wrappers", "shell", "install.ps1");
+  const shPath = path.join(repoRoot, "wrappers", "shell", "install.sh");
+  const ps1Src = await fsp.readFile(ps1Path, "utf8");
+  const shSrc = await fsp.readFile(shPath, "utf8");
+
+  // install.ps1 checks
+  assert.match(ps1Src, /PSObject\.Properties\["Response"\]/);
+  assert.match(ps1Src, /\$nextUri\.UserInfo/);
+  assert.match(ps1Src, /TimeoutSec/);
+  assert.match(ps1Src, /DoNotExpandEnvironmentNames/);
+  assert.match(ps1Src, /RegistryValueKind\]::ExpandString/);
+  assert.match(ps1Src, /SendMessageTimeout/);
+  assert.match(ps1Src, /AgyLazy\.NativeMethods/);
+  assert.match(ps1Src, /ZipFile\]::OpenRead/);
+  assert.match(ps1Src, /ReparsePoint/);
+  assert.match(ps1Src, /PROCESSOR_ARCHITEW6432/);
+  assert.match(ps1Src, /\$tempDir = \$null\r?\ntry \{/);
+  assert.match(ps1Src, /appliedBackups/);
+
+  // install.sh checks
+  assert.match(shSrc, /SAFE_HOME="\$\{HOME:-\}"/);
+  assert.match(shSrc, /trap cleanup EXIT[\s\S]*mktemp -d/);
+  assert.match(shSrc, /--retry 2/);
+  assert.match(shSrc, /tar_verbose="\$\((?:LC_ALL=C )?tar -tvzf/);
+  assert.match(shSrc, /tar_names="\$\((?:LC_ALL=C )?tar -tzf/);
+  assert.match(shSrc, /LC_ALL=C awk/);
+  assert.match(shSrc, /--no-same-owner/);
+  assert.match(shSrc, /rollback_plugin/);
+  assert.match(shSrc, /\[ ! -L "\$PLUGIN_DIR" \]/);
+  assert.match(shSrc, /if \[ -L "\$dst_file" \]/);
+
+  if (process.platform === "win32") {
+    const psExe =
+      spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+        encoding: "utf8",
+      }).status === 0
+        ? "pwsh"
+        : "powershell.exe";
+    const syntaxCheck = spawnSync(
+      psExe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replaceAll("'", "''")}', [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { throw ($errs | Out-String) }; Write-Output 'PARSE_OK'`,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(syntaxCheck.status, 0, syntaxCheck.stderr || syntaxCheck.stdout);
+    assert.match(syntaxCheck.stdout, /PARSE_OK/);
+  }
+});
+
+test("HMR applies failedWorkerFingerprint backoff when candidate binary path differs from activeBinaryPath", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-diffbin-"));
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    const activeScript = path.join(tmpDir, "active.mjs");
+    const brokenCandidateScript = path.join(tmpDir, "candidate-broken.mjs");
+    await fsp.writeFile(
+      activeScript,
+      buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }),
+    );
+    await fsp.writeFile(
+      brokenCandidateScript,
+      "process.exit(1);\n",
+    );
+
+    let resolveCalls = 0;
+    let useBroken = true;
+    const h = createNdjsonHarness();
+    const loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => {
+        resolveCalls += 1;
+        if (resolveCalls >= 2 && useBroken) {
+          return brokenCandidateScript;
+        }
+        return activeScript;
+      },
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 25,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    // Trigger update v2 where resolveBinary() returns a DIFFERENT path that fails handshake.
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) => s.includes("HMR rollback"));
+    const callsAfterRollback = resolveCalls;
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      resolveCalls,
+      callsAfterRollback,
+      "must apply backoff even when candidate binary path differs from activeBinaryPath",
+    );
+
+    // Next update v3 recovers immediately.
+    useBroken = false;
+    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
+    bumpMtime(invPath, 6);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("fetchHttpsWithManualRedirects fails closed immediately on credentialed URLs without retrying", async () => {
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      fetchHttpsWithManualRedirects("https://user:pass@example.com/archive.tar.gz", {
+        retryBaseDelayMs: 1,
+        fetchImpl: async () => {
+          calls += 1;
+          return { ok: true, status: 200, type: "basic", headers: new Headers() };
+        },
+      }),
+    /credentials/i,
+  );
+  assert.equal(calls, 0);
+
+  let redirectCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchHttpsWithManualRedirects("https://example.com/start", {
+        retryBaseDelayMs: 1,
+        fetchImpl: async () => {
+          redirectCalls += 1;
+          return {
+            ok: false,
+            status: 302,
+            type: "basic",
+            headers: new Headers({ Location: "https://u:p@cdn.example.com/file" }),
+            body: { async cancel() {} },
+          };
+        },
+      }),
+    /credentials/i,
+  );
+  assert.equal(redirectCalls, 1);
 });

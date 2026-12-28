@@ -57,6 +57,35 @@ function isTrustedRegularFile(filePath, platform = process.platform) {
   return true;
 }
 
+const HASH_CHUNK_BYTES = 64 * 1024;
+
+function resolveDefaultHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    return env.USERPROFILE || env.HOME || os.homedir();
+  }
+  return env.HOME || env.USERPROFILE || os.homedir();
+}
+
+export function sha256FileSync(filePath) {
+  const hash = crypto.createHash("sha256");
+  const buf = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, HASH_CHUNK_BYTES, null);
+      if (bytesRead <= 0) {
+        break;
+      }
+      hash.update(
+        bytesRead === HASH_CHUNK_BYTES ? buf : buf.subarray(0, bytesRead),
+      );
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest();
+}
+
 function isTrustedCachedBinary(candidate, platform = process.platform) {
   try {
     if (!isTrustedRegularFile(candidate, platform)) {
@@ -76,10 +105,7 @@ function isTrustedCachedBinary(candidate, platform = process.platform) {
       return false;
     }
 
-    const actualDigest = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(candidate))
-      .digest();
+    const actualDigest = sha256FileSync(candidate);
     const expectedDigest = Buffer.from(expectedHex, "hex");
     if (actualDigest.length !== 32 || expectedDigest.length !== 32) {
       return false;
@@ -176,7 +202,7 @@ export function compareVersionTagsDesc(a, b) {
 function getCacheRoot(
   env = process.env,
   platform = process.platform,
-  homeDir = os.homedir(),
+  homeDir = resolveDefaultHomeDir(env, platform),
 ) {
   if (platform === "win32") {
     return path.join(
@@ -197,7 +223,7 @@ function getCacheRoot(
 export function findCachedLauncherBinary(
   env = process.env,
   platform = process.platform,
-  homeDir = os.homedir(),
+  homeDir = resolveDefaultHomeDir(env, platform),
   { preferredVersion = null } = {},
 ) {
   const cacheRoot = getCacheRoot(env, platform, homeDir);
@@ -253,7 +279,11 @@ export function findCachedLauncherBinary(
 export function detectVersionSkew(
   binPath,
   pluginVersion,
-  { env = process.env, platform = process.platform, homeDir = os.homedir() } = {},
+  {
+    env = process.env,
+    platform = process.platform,
+    homeDir = resolveDefaultHomeDir(env, platform),
+  } = {},
 ) {
   if (!binPath || typeof pluginVersion !== "string" || !pluginVersion.trim()) {
     return null;
@@ -263,13 +293,23 @@ export function detectVersionSkew(
     return null;
   }
   const expectedTag = `v${cleanPluginVer}`;
-  const cacheRoot = path.resolve(getCacheRoot(env, platform, homeDir));
-  const resolvedBin = path.resolve(binPath);
-  const rel = path.relative(cacheRoot, resolvedBin);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const normalizeForCompare = (value) => {
+    let resolved;
+    try {
+      resolved = fs.realpathSync(value);
+    } catch {
+      resolved = pathMod.resolve(value);
+    }
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const cacheRoot = normalizeForCompare(getCacheRoot(env, platform, homeDir));
+  const resolvedBin = normalizeForCompare(binPath);
+  const rel = pathMod.relative(cacheRoot, resolvedBin);
+  if (!rel || rel.startsWith("..") || pathMod.isAbsolute(rel)) {
     return null;
   }
-  const parts = rel.split(path.sep);
+  const parts = rel.split(pathMod.sep);
   if (parts.length !== 3) {
     return null;
   }
@@ -285,7 +325,7 @@ export function detectVersionSkew(
 export function resolveBinaryPath(
   env = process.env,
   platform = process.platform,
-  homeDir = os.homedir(),
+  homeDir = resolveDefaultHomeDir(env, platform),
   { preferredVersion = null } = {},
 ) {
   const explicit = (env.AGY_LAZY_BIN || "").trim();
@@ -393,17 +433,19 @@ export function buildSessionStartOutput(status, { skewNote = null } = {}) {
     return {};
   }
   const detail = summarizeDrift(status);
-  const safeSkew =
+  const cleanedSkew =
     typeof skewNote === "string" && skewNote.trim().length > 0
-      ? ` Note: ${sanitizeDetail(skewNote)}.`
+      ? sanitizeDetail(skewNote)
       : "";
+  const safeSkew = cleanedSkew ? ` Note: ${cleanedSkew}.` : "";
+  const userSkew = cleanedSkew ? ` (${cleanedSkew})` : "";
   return {
     injectSteps: [
       {
         systemMessage: {
           systemMessage: `[agy-lazy] Unabsorbed external plugins/skills detected (${detail}).${safeSkew} Do NOT run sync automatically; inform the user only if relevant, and if the user asks to absorb/sync them, run \`agy-lazy sync --scope global --index\`.`,
           metadata: {
-            user_markdown: `**[agy-lazy]** 새 외부 플러그인/스킬이 감지되었습니다 (${detail}). 흡수하려면 \`agy-lazy로 흡수해줘\`라고 요청하거나 \`agy-lazy sync --scope global --index\`를 실행하세요.`,
+            user_markdown: `**[agy-lazy]** 새 외부 플러그인/스킬이 감지되었습니다 (${detail})${userSkew}. 흡수하려면 \`agy-lazy로 흡수해줘\`라고 요청하거나 \`agy-lazy sync --scope global --index\`를 실행하세요.`,
           },
         },
       },
@@ -414,7 +456,7 @@ export function buildSessionStartOutput(status, { skewNote = null } = {}) {
 export function runSessionHook({
   env = process.env,
   platform = process.platform,
-  homeDir = os.homedir(),
+  homeDir = resolveDefaultHomeDir(env, platform),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   spawnFn = spawnSync,
   manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,

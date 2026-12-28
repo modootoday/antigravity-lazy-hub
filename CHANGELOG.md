@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-28
+
+Security and stability hardening patch release following the 4-track `v1.0.0` deep audit and multi-round independent Zero-Bug delta verification (`[[change:agy-lazy/20261228083713]]`).
+
+### Security
+- **Lua 5.4 Sandbox (`crates/policy-lua/`, `policies/default-pinning.lua`):** Replaced `in_class` scanning with a shared `consume_char_class` helper matching Lua 5.4.7 `lstrlib.c` `classend` (eliminating `[]`/`[^]`/`%f[]` desync bypasses), treated `%bxy` balance matchers as unanchored/unbounded, enforced `allow_caret_anchor = false` for `string.gmatch` across both pattern guards, replaced the `^%s*(.-)%s*$` trim allowlist with two linear passes (`^%s+`, `%s+$`), capped `table.move` ranges with `i128` overflow protection while charging `instructions_used`, and caught `json_to_lua` depth/size overflows inside `try_call`.
+- **TOCTOU, Path & Redaction Hardening (`crates/contracts/`, `crates/discovery/`, `crates/registry/`, `crates/telemetry/`):** Added per-arch Unix `O_NOFOLLOW | O_NONBLOCK` + `dev`/`ino` and Windows `FILE_FLAG_OPEN_REPARSE_POINT` handle checks on health/telemetry locks, telemetry JSONL I/O, and `EmbeddingsPack::from_file`; blocked mixed-slash UNC (`\/`, `/\`), device prefixes, and drive-relative paths in `validate_vault_link_target_path`; fixed non-ASCII UTF-8 slicing panic and multi-URL/escaped-quote/unquoted-scheme/`x-api-key`/`x-auth-token` redaction in `redact_secrets` (including running URL/KV redaction before trailing-colon lookahead).
+- **Transport, OAuth & Adapter Isolation (`crates/router/`, `crates/agy-adapter/`):** Enforced `redirect::Policy::none()`, `AGY_LAZY_*` env interpolation denial, case-insensitive workspace scoping, multi-header `WWW-Authenticate` Bearer detection, bounded 1 MiB OAuth reads, concurrent loopback callback with duplicate query rejection, quoted/line-buffered stderr secret redaction, Unix `leader_reaped`/`pgid_to_signal` PID/PGID reuse protection, `draining` pool tracking with `shutdown_graceful`, atomic `prune_plugin` staging, symlink-ancestor re-checks across all vault/link/projection rollbacks, and rollback-error gating before removing manifests.
+- **Untrusted Workspace, Self-Upgrade & Installers (`crates/cli/`, `scripts/`, `wrappers/`):** Blocked untrusted workspace `ws_inventory`, server shadowing, `[storage]` overrides, and JSON `null` overlay resets; enforced pre-spawn trust gate in `plugin enable`; hardened `upgrade` with upfront symlink/non-regular `bin_dest` rejection, 2-variant `BinaryRollbackState`, downgrade guard, host-scoped tokens, and surfaced rollback errors; eliminated PowerShell Unicode curly-quote injection via env-passed zip paths and 5-quote escaping; prevented concurrent sidecar clobbering in `installStagedBinary`; and closed the `install.sh` signal/rollback log window.
+
+### Fixed
+- Fixed `run_gc --scope global --config-root <dir>` ignoring the override for configured global `output_guard.offload_dir`.
+- Fixed Windows `resolve_agy_bin_with_pathext` picking extensionless npm/pnpm POSIX shims ahead of `PATHEXT` `.cmd`/`.exe` wrappers.
+- Fixed `runHmrSession` default-parameter TDZ `ReferenceError`, `defaultInventoryPaths` `USERPROFILE`/`HOME` precedence, `failedWorkerFingerprint` path-mismatch backoff, `in_flight` request-ID leak on task panic, `reload_runtime_once` `client_cwd_slot` race, `frontmatter` mid-token quote comment stripping and `\u+123` hex parsing, and `BM25F` `f64` overflow saturation.
+- Updated `e2e_cli` fixtures for explicit `--server` non-zero probe failure exit codes and untrusted workspace isolation.
+
 ## [1.0.0] - 2026-12-28
 
 First General Availability (GA) release of `antigravity-lazy-hub` (`agy-lazy`). Immutable promotion of verified `v1.0.0-rc.1` (`5c1f5f4`, 8/8 targets + SPDX 2.3 `SBOM.spdx.json` + SLSA provenance + live workstation smoke check) with **zero production code changes**.

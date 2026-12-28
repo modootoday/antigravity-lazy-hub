@@ -110,6 +110,7 @@ pub async fn run_index(
     let now_ms = current_unix_ms();
 
     let mut summary = IndexSummary::default();
+    let mut last_err_msg: Option<String> = None;
     for server in targets {
         if ignore_set.contains(server.name.as_str()) {
             summary.skipped_ignored += 1;
@@ -168,8 +169,21 @@ pub async fn run_index(
                     error = %err,
                     "failed to index downstream MCP server"
                 );
+                last_err_msg = Some(err.message);
                 summary.failed_servers.push(server.name.clone());
             }
+        }
+    }
+
+    if let Some(ref requested) = server_filter {
+        if !summary.failed_servers.is_empty() {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!(
+                    "failed to index downstream MCP server '{requested}': {}",
+                    last_err_msg.unwrap_or_else(|| "probe failed".to_string())
+                ),
+            ));
         }
     }
 
@@ -792,14 +806,36 @@ pub fn run_gc(
     config_root_override: Option<PathBuf>,
     dry_run: bool,
 ) -> Result<GcReport, AgyLazyError> {
+    if scope == ProjectionScope::Workspace && !app.workspace_trusted {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "refusing to run workspace garbage collection in untrusted workspace '{}'; run `agy-lazy trust --workspace \"{}\"` first",
+                app.workspace.display(),
+                app.workspace.display()
+            ),
+        ));
+    }
     let storage = app.config.storage.clone().unwrap_or_default();
     let config_root = app.resolve_config_root(scope, config_root_override.clone())?;
     let adapter = app.adapter(config_root.clone(), scope);
     let adapter_report = adapter.gc_storage(storage.history_max_snapshots, dry_run)?;
 
     let offload_dir = match scope {
-        ProjectionScope::Global => config_root.join(DEFAULT_OFFLOAD_REL),
-        ProjectionScope::Workspace => app.offload_dir.clone(),
+        ProjectionScope::Global => {
+            if config_root_override.is_none() && app.offload_dir_is_global {
+                app.offload_dir.clone()
+            } else {
+                config_root.join(DEFAULT_OFFLOAD_REL)
+            }
+        }
+        ProjectionScope::Workspace => {
+            if app.offload_dir_is_global {
+                app.workspace.join(DEFAULT_OFFLOAD_REL)
+            } else {
+                app.offload_dir.clone()
+            }
+        }
     };
     let (offload_files_pruned, offload_bytes_reclaimed) = sweep_offload_dir(
         &offload_dir,
@@ -1168,8 +1204,16 @@ pub fn run_doctor(
     let now_ms = current_unix_ms();
     let mut open_circuits: Vec<String> = Vec::new();
     let mut health_dirs = vec![workspace.join(DEFAULT_CACHE_REL)];
-    if let Some(global_root) = default_global_config_dir() {
-        health_dirs.push(global_root.join(DEFAULT_CACHE_REL));
+    let global_health_root = if scope == ProjectionScope::Global {
+        Some(config_root.clone())
+    } else {
+        default_global_config_dir()
+    };
+    if let Some(global_root) = global_health_root {
+        let g_cache = global_root.join(DEFAULT_CACHE_REL);
+        if !health_dirs.contains(&g_cache) {
+            health_dirs.push(g_cache);
+        }
     }
     for dir in health_dirs {
         for entry in ServerHealthStore::new(dir).list_unhealthy(now_ms) {
@@ -1490,12 +1534,35 @@ pub fn run_audit(
                         ids.insert(format!("skill:{clean}"));
                     }
                 }
-                let target_skill_md = Path::new(&link.target_path).join("SKILL.md");
-                if target_skill_md.is_file() {
-                    if let Ok(raw) = fs::read_to_string(&target_skill_md) {
-                        if let Ok(fm) = parse_skill_markdown(&raw) {
-                            if let Some(fm_name) = fm.name {
-                                ids.insert(format!("skill:{fm_name}"));
+                let target_dir = Path::new(&link.target_path);
+                let Ok(t_meta) = fs::symlink_metadata(target_dir) else {
+                    continue;
+                };
+                if is_symlink_or_reparse(&t_meta) || !t_meta.file_type().is_dir() {
+                    continue;
+                }
+                let target_skill_md = target_dir.join("SKILL.md");
+                let Ok(md_meta) = fs::symlink_metadata(&target_skill_md) else {
+                    continue;
+                };
+                if is_symlink_or_reparse(&md_meta) || !md_meta.file_type().is_file() {
+                    continue;
+                }
+                if let (Ok(canon_dir), Ok(canon_md)) = (
+                    fs::canonicalize(target_dir),
+                    fs::canonicalize(&target_skill_md),
+                ) {
+                    if canon_md.starts_with(&canon_dir) {
+                        if let Ok(raw_bytes) = crate::runtime::read_file_bounded(
+                            &canon_md,
+                            crate::runtime::MAX_SKILL_RESOURCE_BYTES,
+                        ) {
+                            if let Ok(raw) = String::from_utf8(raw_bytes) {
+                                if let Ok(fm) = parse_skill_markdown(&raw) {
+                                    if let Some(fm_name) = fm.name {
+                                        ids.insert(format!("skill:{fm_name}"));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1604,12 +1671,21 @@ pub fn run_audit(
         std::collections::BTreeMap::new();
     let mut before_mcp_tokens = 0u64;
     for item in &app.catalog_items {
-        if item.kind != CatalogItemKind::McpTool {
+        if item.kind != CatalogItemKind::McpTool || item.tier == PinTier::Excluded {
             continue;
         }
         let in_scope =
             item.source == scope_prefix || item.source.starts_with(&format!("{scope_prefix}:"));
         if !in_scope {
+            continue;
+        }
+        let plugin_name = item
+            .source
+            .strip_prefix(&format!("{scope_prefix}:plugin:"))
+            .filter(|n| !n.is_empty());
+        let is_pre_disabled = plugin_name
+            .is_some_and(|p| plugin_disabled.contains(p) && !agy_lazy_disabled.contains(p));
+        if is_pre_disabled {
             continue;
         }
         let schema_str = item
@@ -1632,7 +1708,7 @@ pub fn run_audit(
     }
 
     // Count active MCP servers from BOTH top-level `mcp_config.json` AND every enabled plugin's
-    // `mcp_config.json` (excluding `agy-lazy` and disabled plugins).
+    // `mcp_config.json` (excluding self servers and disabled plugins).
     let mut after_mcp_tokens = 0u64;
     let mut seen_active_servers: BTreeSet<String> = BTreeSet::new();
     let mut unindexed_servers: Vec<String> = Vec::new();
@@ -1656,18 +1732,21 @@ pub fn run_audit(
 
     let live_mcp_path = config_root.join("mcp_config.json");
     if let Ok(raw) = fs::read_to_string(&live_mcp_path) {
-        if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) {
-            if let Some(Value::Object(servers)) = root.get("mcpServers") {
-                for (name, spec) in servers {
-                    if spec.get("disabled").and_then(Value::as_bool) == Some(true)
-                        || name.eq_ignore_ascii_case("agy-lazy")
-                        || name.eq_ignore_ascii_case("agy-lazy_hub")
-                        || name == "hub"
-                    {
+        match parse_mcp_config_detailed(&raw, scope_prefix, None) {
+            Ok(parsed) => {
+                for srv in parsed {
+                    if is_self_server(&srv.config) {
                         continue;
                     }
-                    record_active_server(name, "eagerly loaded top-level MCP server");
+                    record_active_server(&srv.config.name, "eagerly loaded top-level MCP server");
                 }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %live_mcp_path.display(),
+                    error = %err.message,
+                    "failed to parse top-level mcp_config.json while auditing active MCP servers"
+                );
             }
         }
     }
@@ -1833,9 +1912,13 @@ pub fn run_optimize(
             .map(|rec| rec.id.as_str())
             .collect();
 
+        let base_pinned = match scope {
+            ProjectionScope::Workspace => &app.config.pinning.pinned,
+            ProjectionScope::Global => &loaded.config.pinning.pinned,
+        };
         let mut next_pinned: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for existing in &loaded.config.pinning.pinned {
+        for existing in base_pinned {
             if !demoted.contains(existing.as_str()) && seen.insert(existing.clone()) {
                 next_pinned.push(existing.clone());
             }
@@ -2040,13 +2123,15 @@ pub fn run_auth_logout(app: &AppRuntime, server: &str) -> Result<Value, AgyLazyE
     }))
 }
 
+fn config_parent_dir(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn write_config_atomic(target: &Path, config: &AgyLazyConfig) -> Result<(), AgyLazyError> {
-    let parent = target.parent().ok_or_else(|| {
-        AgyLazyError::new(
-            ErrorCode::ConfigInvalid,
-            format!("config path '{}' has no parent directory", target.display()),
-        )
-    })?;
+    let parent = config_parent_dir(target);
     fs::create_dir_all(parent).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::AdapterIoError,
@@ -2083,19 +2168,22 @@ fn write_config_atomic(target: &Path, config: &AgyLazyConfig) -> Result<(), AgyL
     let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!(
-                    "failed to create temp config '{}': {err}",
-                    tmp_path.display()
-                ),
-            )
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to create temp config '{}': {err}",
+                tmp_path.display()
+            ),
+        )
+    })?;
     if let Err(err) = file
         .write_all(content.as_bytes())
         .and_then(|()| file.sync_all())
@@ -2112,7 +2200,7 @@ fn write_config_atomic(target: &Path, config: &AgyLazyConfig) -> Result<(), AgyL
     }
     drop(file);
 
-    fs::rename(&tmp_path, target).map_err(|err| {
+    crate::upgrade::rename_replace_with_retry(&tmp_path, target).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         AgyLazyError::new(
             ErrorCode::AdapterIoError,
@@ -2226,8 +2314,17 @@ mod tests {
             "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:stale-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
 
-        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path.clone())).unwrap();
+        let app = AppRuntime::load_with_trust_file(
+            tmp.path().to_path_buf(),
+            Some(cfg_path.clone()),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
         let now = Utc::now();
         // Seed old event so demotion guard opens (> 14 days span).
         app.telemetry
@@ -2606,8 +2703,17 @@ mod tests {
             "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:keep-me\"]\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
 
-        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path.clone())).unwrap();
+        let app = AppRuntime::load_with_trust_file(
+            tmp.path().to_path_buf(),
+            Some(cfg_path.clone()),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
         app.telemetry
             .record_event(&TelemetryEvent::Call {
                 timestamp: Utc::now() - Duration::days(20),
@@ -2695,8 +2801,17 @@ mod tests {
             "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
 
-        let app = AppRuntime::load(ws.clone(), Some(cfg_path.clone())).unwrap();
+        let app = AppRuntime::load_with_trust_file(
+            ws.clone(),
+            Some(cfg_path.clone()),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
         let dry = run_gc(&app, ProjectionScope::Workspace, None, true).unwrap();
         assert!(dry.dry_run);
         assert_eq!(dry.offload_files_pruned, 1);
@@ -2757,12 +2872,15 @@ mod tests {
             "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
 
-        let app = AppRuntime::load_with_overrides(
+        let app = AppRuntime::load_with_trust_file(
             ws.clone(),
             Some(cfg_path),
             None,
             Some(global_root.clone()),
+            Some(trust_file),
         )
         .unwrap();
         let global_gc = run_gc(
@@ -2884,5 +3002,244 @@ mod tests {
             c_bad["hint"],
             json!("run 'agy-lazy upgrade' to align binary and plugin versions")
         );
+    }
+
+    #[test]
+    fn run_gc_refuses_untrusted_workspace_and_respects_global_offload_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("untrusted-ws");
+        let global_root = tmp.path().join("global");
+        let global_offload = tmp.path().join("custom-global-offload");
+        let ws_offload = ws.join(DEFAULT_OFFLOAD_REL);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&global_root).unwrap();
+        fs::create_dir_all(&global_offload).unwrap();
+        fs::create_dir_all(&ws_offload).unwrap();
+
+        fs::write(global_offload.join("g.json"), vec![b'g'; 1_200_000]).unwrap();
+        fs::write(ws_offload.join("w.json"), vec![b'w'; 1_200_000]).unwrap();
+
+        let trust_file = tmp.path().join("trust.json");
+        let mut app = AppRuntime::load_with_trust_file(
+            ws.clone(),
+            None,
+            None,
+            Some(global_root.clone()),
+            Some(trust_file.clone()),
+        )
+        .unwrap();
+        app.config.storage = Some(agy_lazy_contracts::StorageConfig {
+            history_max_snapshots: 1,
+            offload_ttl_hours: 24,
+            offload_max_bytes: 1_048_576,
+            telemetry_max_bytes: 65_536,
+        });
+        app.offload_dir = global_offload.clone();
+        app.offload_dir_is_global = true;
+
+        // Untrusted workspace GC must fail closed.
+        let err = run_gc(&app, ProjectionScope::Workspace, None, true).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+
+        // Global GC with explicit --config-root override must sweep override offload dir,
+        // NOT the user's real configured global offload dir.
+        let override_root = tmp.path().join("override-global");
+        let override_offload = override_root.join(DEFAULT_OFFLOAD_REL);
+        fs::create_dir_all(&override_offload).unwrap();
+        fs::write(override_offload.join("o.json"), vec![b'o'; 1_200_000]).unwrap();
+        let o_gc = run_gc(&app, ProjectionScope::Global, Some(override_root), false).unwrap();
+        assert_eq!(o_gc.offload_files_pruned, 1);
+        assert!(!override_offload.join("o.json").exists());
+        assert!(global_offload.join("g.json").exists());
+        assert!(ws_offload.join("w.json").exists());
+
+        // Global GC without override sweeps global configured offload dir.
+        let g_gc = run_gc(&app, ProjectionScope::Global, None, false).unwrap();
+        assert_eq!(g_gc.offload_files_pruned, 1);
+        assert!(!global_offload.join("g.json").exists());
+        assert!(ws_offload.join("w.json").exists());
+
+        // Trusted workspace GC must NOT sweep global offload dir; it sweeps ws default offload dir.
+        app.workspace_trusted = true;
+        let w_gc = run_gc(&app, ProjectionScope::Workspace, None, false).unwrap();
+        assert_eq!(w_gc.offload_files_pruned, 1);
+        assert!(!ws_offload.join("w.json").exists());
+    }
+
+    #[test]
+    fn run_doctor_health_dirs_honor_global_config_root_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let custom_global = tmp.path().join("custom-global");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&custom_global).unwrap();
+        let health = ServerHealthStore::new(custom_global.join(DEFAULT_CACHE_REL));
+        for _ in 0..3 {
+            health
+                .record_failure("custom-broken-srv", "down", current_unix_ms(), 2, 1800)
+                .unwrap();
+        }
+        let report = run_doctor(ws, None, ProjectionScope::Global, Some(custom_global));
+        let health_check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "server_health")
+            .unwrap();
+        assert!(health_check["open_circuits"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("custom-broken-srv")));
+    }
+
+    #[test]
+    fn run_optimize_workspace_apply_preserves_effective_global_pins() {
+        use agy_lazy_contracts::TelemetryEvent;
+        use chrono::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let cfg_dir = ws.join(".agy-lazy");
+        let skill_dir = ws.join(".agents").join("skills").join("ws-hot");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: ws-hot\ndescription: Hot ws skill.\n---\n# Hot\n",
+        )
+        .unwrap();
+        let ws_cfg = cfg_dir.join("config.toml");
+        fs::write(
+            &ws_cfg,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
+
+        let mut app = AppRuntime::load_with_trust_file(
+            ws,
+            Some(ws_cfg.clone()),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
+        // Simulate an effective merged global pin present in app.config but absent from ws_cfg.
+        app.config.pinning.pinned = vec!["skill:global-keep".to_string()];
+
+        for _ in 0..4 {
+            app.telemetry
+                .record_event(&TelemetryEvent::Call {
+                    timestamp: Utc::now() - Duration::hours(1),
+                    id: "skill:ws-hot".to_string(),
+                    latency_ms: 1,
+                    spawned_cold: false,
+                    ok: true,
+                })
+                .unwrap();
+        }
+        run_optimize(
+            &app,
+            Some(ws_cfg.clone()),
+            true,
+            None,
+            ProjectionScope::Workspace,
+            false,
+        )
+        .unwrap();
+        let saved = load_single_config_file(Some(ws_cfg)).unwrap();
+        assert!(saved
+            .config
+            .pinning
+            .pinned
+            .contains(&"skill:global-keep".to_string()));
+        assert!(saved
+            .config
+            .pinning
+            .pinned
+            .contains(&"skill:ws-hot".to_string()));
+    }
+
+    #[tokio::test]
+    async fn run_index_returns_error_when_explicit_server_probe_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::write(
+            ws.join(".agents").join("mcp_config.json"),
+            r#"{"mcpServers":{"bad-srv":{"command":"nonexistent-binary-agy-lazy-test","args":[]}}}"#,
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
+        let app = AppRuntime::load_with_trust_file(ws, None, None, None, Some(trust_file)).unwrap();
+        let err = run_index(&app, Some("bad-srv".to_string()), true, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert!(err.message.contains("bad-srv"));
+    }
+
+    #[test]
+    fn write_config_atomic_handles_bare_relative_filename() {
+        assert_eq!(config_parent_dir(Path::new("bare.toml")), Path::new("."));
+        assert_eq!(
+            config_parent_dir(Path::new("sub/cfg.toml")),
+            Path::new("sub")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("written.toml");
+        write_config_atomic(&target, &AgyLazyConfig::default()).expect("write config");
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn run_audit_excludes_pre_disabled_plugins_and_excluded_mcp_tools() {
+        use agy_lazy_contracts::McpToolDescriptor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(global_root.join("plugins").join("user-off")).unwrap();
+        fs::write(
+            global_root.join("config.json"),
+            r#"{"plugins":{"user-off":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let mut app =
+            AppRuntime::load_with_overrides(ws, None, None, Some(global_root.clone())).unwrap();
+        let mk_item = |id: &str, src: &str, tier: PinTier| {
+            let mut it = CatalogItem::from_mcp_tool(
+                McpToolDescriptor {
+                    id: id.to_string(),
+                    server_name: "s".to_string(),
+                    name: "op".to_string(),
+                    source: src.to_string(),
+                    summary: "desc".to_string(),
+                    description: "A very verbose tool description for audit token accounting"
+                        .to_string(),
+                    input_schema: json!({"type":"object"}),
+                    tags: vec![],
+                    estimated_tokens: 50,
+                    ttl_ms: None,
+                    cache_scope: None,
+                },
+                tier,
+            );
+            it.tier = tier;
+            it
+        };
+        app.catalog_items = vec![
+            mk_item("mcp:off:op", "global:plugin:user-off", PinTier::Lazy),
+            mk_item("mcp:excl:op", "global", PinTier::Excluded),
+        ];
+
+        let report = run_audit(&app, ProjectionScope::Global, Some(global_root), None).unwrap();
+        assert_eq!(report.before_per_turn.mcp_schema_tokens, 0);
+        assert_eq!(report.after_per_turn.mcp_schema_tokens, 0);
     }
 }

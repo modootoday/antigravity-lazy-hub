@@ -1,7 +1,7 @@
 use crate::commands;
 use crate::runtime::{
-    default_global_config_dir, load_raw_and_validate_config, AppRuntime, DEFAULT_CACHE_REL,
-    DEFAULT_CONFIG_ROOT_REL,
+    default_global_config_dir, load_and_validate_config, load_raw_and_validate_config, AppRuntime,
+    DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL,
 };
 use agy_lazy_adapter::{evaluate_protection, AntigravityAdapter};
 use agy_lazy_contracts::{
@@ -57,8 +57,100 @@ fn agy_bin_path() -> std::ffi::OsString {
     std::env::var_os("AGY_BIN").unwrap_or_else(|| std::ffi::OsString::from("agy"))
 }
 
+fn has_cmd_metacharacters(arg: &str) -> bool {
+    arg.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n' | '\0'
+        )
+    })
+}
+
+fn is_cmd_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn resolve_agy_bin_with_pathext(
+    bin: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let bin_path = PathBuf::from(bin);
+    if bin_path.components().count() > 1 || bin_path.extension().is_some() {
+        return bin_path;
+    }
+    let Some(path_var) = path_var else {
+        return bin_path;
+    };
+    let exts: Vec<String> = pathext_var
+        .map(|s| {
+            s.to_string_lossy()
+                .split(';')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(|e| {
+                    if e.starts_with('.') {
+                        e.to_string()
+                    } else {
+                        format!(".{e}")
+                    }
+                })
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                ".COM".to_string(),
+                ".EXE".to_string(),
+                ".BAT".to_string(),
+                ".CMD".to_string(),
+            ]
+        });
+    let base_name = bin.to_string_lossy();
+    for dir in std::env::split_paths(path_var) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{base_name}{ext}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    bin_path
+}
+
+fn validate_cmd_wrapper_args(bin: &Path, args: &[&str]) -> Result<(), AgyLazyError> {
+    if is_cmd_script(bin) {
+        for arg in args {
+            if has_cmd_metacharacters(arg) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "refusing to pass shell metacharacters to batch wrapper '{}'",
+                        bin.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_agy_plugin(args: &[&str]) -> Result<AgyCmdOutput, AgyLazyError> {
-    let bin = agy_bin_path();
+    let raw_bin = agy_bin_path();
+    let bin = if cfg!(windows) {
+        resolve_agy_bin_with_pathext(
+            &raw_bin,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    } else {
+        PathBuf::from(raw_bin)
+    };
+    if cfg!(windows) {
+        validate_cmd_wrapper_args(&bin, args)?;
+    }
     let output = Command::new(&bin)
         .arg("plugin")
         .args(args)
@@ -616,7 +708,9 @@ pub(crate) fn run_plugin_status_fast(
 
     let plugins_dir = config_root.join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
-        for entry in entries.flatten() {
+        let mut sorted_entries: Vec<_> = entries.flatten().collect();
+        sorted_entries.sort_by_key(|e| e.file_name());
+        for entry in sorted_entries {
             let plugin_dir = entry.path();
             let Some(plugin_name) = plugin_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -1086,7 +1180,7 @@ pub(crate) fn run_plugin_uninstall(
     force: bool,
 ) -> Result<Value, AgyLazyError> {
     let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
-    let loaded = load_raw_and_validate_config(&workspace, explicit_config)?;
+    let loaded = load_and_validate_config(&workspace, explicit_config)?;
     let resolved_root = resolve_config_root_fast(&workspace, scope, config_root)?;
     let adapter = AntigravityAdapter::new_with_scope(resolved_root, &loaded.config.adapter, scope);
     let snap_dir = adapter.snapshot_dir().to_path_buf();
@@ -1162,7 +1256,11 @@ pub(crate) fn run_plugin_list(
     let capabilities = scan_plugin_capabilities(&resolved_root, &external_meta)?;
     let cap_map: BTreeMap<String, _> = capabilities
         .into_iter()
-        .map(|c| (c.plugin_name.clone(), c))
+        .map(|c| (plugin_name_key(&c.plugin_name), c))
+        .collect();
+    let external_meta_keyed: BTreeMap<String, _> = external_meta
+        .into_iter()
+        .map(|(k, v)| (plugin_name_key(&k), v))
         .collect();
     let config_disabled: BTreeSet<String> = read_disabled_plugins_from_config(&resolved_root)
         .into_iter()
@@ -1209,7 +1307,12 @@ pub(crate) fn run_plugin_list(
         for entry in entries.flatten() {
             let path = entry.path();
             if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.file_type().is_dir() || is_reparse_or_symlink(&meta) {
+                let is_valid_dir = if is_reparse_or_symlink(&meta) {
+                    path.is_dir()
+                } else {
+                    meta.file_type().is_dir()
+                };
+                if is_valid_dir {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         plugin_names.insert(name.to_string());
                     }
@@ -1237,8 +1340,8 @@ pub(crate) fn run_plugin_list(
         } else {
             "protected"
         };
-        let cap = cap_map.get(&name);
-        let ext = external_meta.get(&name);
+        let cap = cap_map.get(&lower);
+        let ext = external_meta_keyed.get(&lower);
         plugins.push(json!({
             "name": name,
             "agy_lazy_state": state,
@@ -1270,6 +1373,18 @@ pub(crate) fn run_plugin_enable(
     no_sync: bool,
 ) -> Result<Value, AgyLazyError> {
     let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
+    let validated_adapter = if !no_sync {
+        let loaded = load_and_validate_config(&workspace, explicit_config)?;
+        let resolved_root = resolve_config_root_fast(&workspace, scope, config_root)?;
+        Some(AntigravityAdapter::new_with_scope(
+            resolved_root,
+            &loaded.config.adapter,
+            scope,
+        ))
+    } else {
+        None
+    };
+
     let out = run_agy_plugin(&["enable", target.as_str()])?;
     if !out.success {
         return Err(AgyLazyError::new(
@@ -1288,11 +1403,7 @@ pub(crate) fn run_plugin_enable(
     }
 
     let mut note: Option<String> = None;
-    if !no_sync {
-        let loaded = load_raw_and_validate_config(&workspace, explicit_config)?;
-        let resolved_root = resolve_config_root_fast(&workspace, scope, config_root)?;
-        let adapter =
-            AntigravityAdapter::new_with_scope(resolved_root, &loaded.config.adapter, scope);
+    if let Some(adapter) = validated_adapter {
         if let Ok(Some(inv)) = adapter.load_inventory() {
             let plugin_name = extract_plugin_name(&target);
             if inv
@@ -1897,5 +2008,116 @@ mod tests {
             Some("antigravity-plugins-official")
         );
         assert_eq!(local_meta["official-plug"].enabled, Some(true));
+    }
+
+    #[test]
+    fn pathext_resolution_and_cmd_metacharacter_rejection() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        // Extensionless POSIX shim (common in npm/pnpm/yarn/bun bins) must NOT shadow `agy.CMD`.
+        fs::write(bin_dir.join("agy"), "#!/bin/sh\necho shim\n").unwrap();
+        let cmd_path = bin_dir.join("agy.CMD");
+        fs::write(&cmd_path, "@echo off\r\n").unwrap();
+
+        let path_var = std::env::join_paths([&bin_dir]).unwrap();
+        let resolved = resolve_agy_bin_with_pathext(
+            std::ffi::OsStr::new("agy"),
+            Some(&path_var),
+            Some(std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD")),
+        );
+        assert_eq!(resolved, cmd_path);
+        assert!(is_cmd_script(&resolved));
+        assert!(validate_cmd_wrapper_args(&resolved, &["install", "my-plugin@official"]).is_ok());
+        for bad in [
+            "a&calc", "a|b", "a>out", "a<in", "a^b", "%PATH%", "!VAR!", "a\"b",
+        ] {
+            assert_eq!(
+                validate_cmd_wrapper_args(&resolved, &["install", bad])
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ConfigInvalid,
+                "bad={bad:?}"
+            );
+        }
+        assert!(validate_cmd_wrapper_args(Path::new("/usr/bin/agy"), &["a&b"]).is_ok());
+    }
+
+    #[test]
+    fn plugin_uninstall_and_enable_enforce_untrusted_workspace_snapshot_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("untrusted-ws");
+        let cfg_dir = ws.join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \"../../escape\"\n",
+        )
+        .unwrap();
+
+        let err_uninstall = run_plugin_uninstall(
+            ws.clone(),
+            None,
+            "some-plugin".to_string(),
+            ProjectionScope::Workspace,
+            Some(tmp.path().join("agents")),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_uninstall.code, ErrorCode::PolicyDenied);
+
+        let err_enable = run_plugin_enable(
+            ws,
+            None,
+            "some-plugin".to_string(),
+            ProjectionScope::Workspace,
+            Some(tmp.path().join("agents")),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_enable.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn plugin_list_skips_dangling_and_file_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let plugins_dir = global_root.join("plugins");
+        let real_plugin = plugins_dir.join("real-plug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&real_plugin).unwrap();
+        fs::write(real_plugin.join("plugin.json"), r#"{"name":"real-plug"}"#).unwrap();
+        fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        let target_file = tmp.path().join("not-a-dir.txt");
+        fs::write(&target_file, b"hi").unwrap();
+        fs::write(plugins_dir.join("plain-file"), b"hi").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&target_file, plugins_dir.join("file-link"));
+            let _ = std::os::unix::fs::symlink(
+                tmp.path().join("does-not-exist"),
+                plugins_dir.join("dangling-link"),
+            );
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(&target_file, plugins_dir.join("file-link"));
+            let _ = std::os::windows::fs::symlink_dir(
+                tmp.path().join("does-not-exist"),
+                plugins_dir.join("dangling-link"),
+            );
+        }
+
+        let listed = run_plugin_list(ws, None, ProjectionScope::Global, Some(global_root)).unwrap();
+        let names: Vec<&str> = listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["real-plug"]);
     }
 }
