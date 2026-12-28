@@ -62,15 +62,17 @@ pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 }
 
 fn normalize_path_key(resolved: &Path) -> String {
-    let mut s = resolved.to_string_lossy().into_owned();
+    let raw = resolved.to_string_lossy();
     #[cfg(windows)]
-    {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            s = format!(r"\\{rest}");
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            s = rest.to_string();
-        }
-    }
+    let s = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(not(windows))]
+    let s = raw.into_owned();
     let normalized = s.replace('\\', "/");
     let trimmed = normalized.trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
