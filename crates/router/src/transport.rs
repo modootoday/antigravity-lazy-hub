@@ -845,6 +845,7 @@ impl LazyMcpTransport {
                 last_used: Instant::now(),
             },
         );
+        drop(_pending_guard);
         Ok((session, true))
     }
 

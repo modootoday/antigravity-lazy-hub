@@ -211,23 +211,33 @@ pub fn scan_plugin_capabilities(
             collect_provider_keys(&plugin_dir.join(rel), &mut auth_provider_set);
         }
 
-        let mut mcp_server_count = 0usize;
-        let mut oauth_managed_servers = Vec::new();
-        let mcp_path = plugin_dir.join("mcp_config.json");
-        if mcp_path.is_file() {
+        let mut seen_server_names = BTreeSet::new();
+        let mut oauth_managed_set = BTreeSet::new();
+        for &rel in PLUGIN_MCP_CONFIG_CANDIDATES {
+            let mcp_path = plugin_dir.join(rel);
+            let Ok(meta) = fs::symlink_metadata(&mcp_path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
             match fs::read_to_string(&mcp_path) {
                 Ok(raw) => {
                     collect_mcp_auth_provider_types_from_str(&raw, &mut auth_provider_set);
+                    let effective_raw = if rel == "com.google.antigravity/mcp_config.json" {
+                        strip_partial_auth_overlay_entries_json(&raw)
+                    } else {
+                        raw
+                    };
                     let source = format!("global:plugin:{plugin_name}");
-                    match parse_mcp_config_detailed(&raw, &source, Some(&plugin_dir)) {
+                    match parse_mcp_config_detailed(&effective_raw, &source, Some(&plugin_dir)) {
                         Ok(parsed) => {
-                            mcp_server_count = parsed.len();
-                            oauth_managed_servers = parsed
-                                .into_iter()
-                                .filter(|p| p.oauth_managed)
-                                .map(|p| p.config.name)
-                                .collect();
-                            oauth_managed_servers.sort();
+                            for p in parsed {
+                                seen_server_names.insert(p.config.name.clone());
+                                if p.oauth_managed {
+                                    oauth_managed_set.insert(p.config.name);
+                                }
+                            }
                         }
                         Err(err) => {
                             eprintln!(
@@ -246,13 +256,8 @@ pub fn scan_plugin_capabilities(
                 }
             }
         }
-
-        collect_mcp_auth_provider_types(
-            &plugin_dir
-                .join("com.google.antigravity")
-                .join("mcp_config.json"),
-            &mut auth_provider_set,
-        );
+        let mcp_server_count = seen_server_names.len();
+        let oauth_managed_servers: Vec<String> = oauth_managed_set.into_iter().collect();
 
         let auth_providers: Vec<String> = auth_provider_set.into_iter().collect();
         let has_auth_providers = !auth_providers.is_empty();
@@ -424,13 +429,6 @@ fn collect_provider_keys(path: &Path, out: &mut BTreeSet<String>) {
             out.insert(trimmed.to_string());
         }
     }
-}
-
-fn collect_mcp_auth_provider_types(path: &Path, out: &mut BTreeSet<String>) {
-    let Some(root) = read_optional_json_object(path) else {
-        return;
-    };
-    extract_mcp_auth_provider_types(&root, out);
 }
 
 fn collect_mcp_auth_provider_types_from_str(raw: &str, out: &mut BTreeSet<String>) {
@@ -1193,4 +1191,30 @@ pub fn discover_plugin_mcp_proxy_targets(
 
     targets.sort();
     targets
+}
+
+/// Strips partial overlay server entries (carrying `authProviderType` without any
+/// endpoint field such as `command`, `url`, or `serverUrl`) from
+/// `com.google.antigravity/mcp_config.json` so sibling full server definitions parse cleanly.
+pub(crate) fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(servers) = val.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return raw.to_string();
+    };
+    servers.retain(|_, spec| {
+        let Some(obj) = spec.as_object() else {
+            return true;
+        };
+        let has_endpoint =
+            obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl");
+        let has_auth_provider = obj.get("authProviderType").is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
+        has_endpoint || !has_auth_provider
+    });
+    serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
 }

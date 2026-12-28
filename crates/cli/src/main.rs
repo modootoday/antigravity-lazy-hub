@@ -716,7 +716,8 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                     config_root,
                     no_sync,
                     no_index,
-                )?;
+                )
+                .await?;
                 commands::write_json_stdout(&output)
             }
             PluginCommand::Validate {
@@ -743,16 +744,12 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 Ok(())
             }
             PluginCommand::Status { scope, config_root } => {
-                let global_override = (scope == ScopeArg::Global)
-                    .then(|| config_root.clone())
-                    .flatten();
-                let app = runtime::AppRuntime::load_with_overrides(
-                    workspace,
+                let report = plugin_cmd::run_plugin_status_fast(
+                    &workspace,
                     cli.config,
-                    None,
-                    global_override,
+                    scope.into(),
+                    config_root,
                 )?;
-                let report = plugin_cmd::compute_plugin_drift(&app, scope.into(), config_root)?;
                 commands::write_json_stdout(&report)
             }
         },

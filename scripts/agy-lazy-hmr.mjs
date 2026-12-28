@@ -1184,6 +1184,8 @@ export async function runHmrSession({
         !shuttingDown &&
         !sessionEnded &&
         !reloadingHmr &&
+        !newState.retired &&
+        !newState.exitHandled &&
         Boolean(cachedInitializedFrame || cachedInitializeFrame) &&
         shouldEmitToolsListChanged(reason)
       ) {
@@ -1200,10 +1202,9 @@ export async function runHmrSession({
       if (!shuttingDown && !sessionEnded && !reloadingHmr) {
         if (
           activeState &&
-          activeState === oldState &&
-          (oldState.retired || oldState.exitHandled)
+          (activeState.retired || activeState.exitHandled)
         ) {
-          void handleUnexpectedExit(oldState, null, null);
+          void handleUnexpectedExit(activeState, null, null);
         } else {
           flushPendingQueue(activeState);
         }

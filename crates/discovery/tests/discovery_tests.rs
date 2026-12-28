@@ -2053,3 +2053,44 @@ fn manifest_filter_parses_entries_objects() {
         ]
     );
 }
+
+#[test]
+fn scan_plugin_capabilities_scans_all_mcp_config_candidates() {
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+    let pdir = global.join("plugins").join("multi-cap");
+    fs::create_dir_all(pdir.join(".antigravity-plugin")).unwrap();
+    fs::create_dir_all(pdir.join("com.google.antigravity")).unwrap();
+    fs::write(pdir.join("plugin.json"), r#"{"name":"multi-cap"}"#).unwrap();
+    fs::write(
+        pdir.join(".antigravity-plugin/mcp_config.json"),
+        r#"{"mcpServers":{"dot-oauth":{"serverUrl":"https://api.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("mcp.json"),
+        r#"{"mcpServers":{"spec-oauth":{"url":"https://spec.example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pdir.join("com.google.antigravity/mcp_config.json"),
+        r#"{"mcpServers":{"spec-oauth":{"authProviderType":"google_credentials"}}}"#,
+    )
+    .unwrap();
+
+    let caps = scan_plugin_capabilities(&global, &std::collections::BTreeMap::new()).unwrap();
+    let multi = caps
+        .iter()
+        .find(|c| c.plugin_name == "multi-cap")
+        .expect("multi-cap present");
+    assert_eq!(multi.mcp_server_count, 2);
+    assert!(multi
+        .oauth_managed_servers
+        .contains(&"dot-oauth".to_string()));
+    assert!(multi
+        .oauth_managed_servers
+        .contains(&"spec-oauth".to_string()));
+    assert!(multi
+        .auth_providers
+        .contains(&"google_credentials".to_string()));
+}
