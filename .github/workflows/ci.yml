@@ -20,6 +20,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   SPECFOLD_VERSION: "0.7.2"
+  SPECFOLD_SHA256: "eb615c29ff739b13266c77c15c95950c39c4e2469c010f69bdb263d2fe5018cd"
 
 jobs:
   canon:
@@ -27,7 +28,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -47,9 +48,8 @@ jobs:
           cd "$SPECFOLD_DIR"
           archive="specfold-x86_64-unknown-linux-gnu.tar.gz"
           base_url="https://github.com/modootoday/specfold/releases/download/v${SPECFOLD_VERSION}"
-          curl -fsSL -O "${base_url}/${archive}"
-          curl -fsSL -O "${base_url}/${archive}.sha256"
-          sha256sum -c "${archive}.sha256"
+          curl -fsSL --proto '=https' --proto-redir '=https' -O "${base_url}/${archive}"
+          printf '%s  %s\n' "${SPECFOLD_SHA256}" "${archive}" | sha256sum -c -
           tar -xzf "${archive}"
           bin_path="$(find "$SPECFOLD_DIR" -type f -name specfold | head -n 1)"
           test -n "$bin_path"
@@ -78,16 +78,16 @@ jobs:
     runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - name: Ensure jsonschema is installed
+      - name: Ensure jsonschema[format-nongpl] is installed
         shell: bash
         run: |
-          python3 -c "import jsonschema" 2>/dev/null \
-            || python3 -m pip install --quiet --break-system-packages jsonschema \
-            || python3 -m pip install --quiet jsonschema
+          python3 -c "import jsonschema, rfc3339_validator" 2>/dev/null \
+            || python3 -m pip install --quiet --break-system-packages "jsonschema[format-nongpl]" \
+            || python3 -m pip install --quiet "jsonschema[format-nongpl]"
 
       - name: Validate JSON files and Draft 2020-12 schemas
         shell: bash
@@ -96,13 +96,20 @@ jobs:
           import json
           import pathlib
           import sys
+          import jsonschema
 
           json_files = [
               *sorted(pathlib.Path("schemas").glob("*.json")),
               *sorted(pathlib.Path(".github/rulesets").glob("*.json")),
               pathlib.Path(".github/labels.json"),
               pathlib.Path(".security-audit/secrets-tracked.json"),
+              pathlib.Path(".antigravity-plugin/plugin.json"),
+              pathlib.Path("mcp_config.json"),
+              pathlib.Path("hooks.json"),
+              pathlib.Path("wrappers/node/package.json"),
           ]
+          format_checker = jsonschema.FormatChecker()
+          assert "date-time" in format_checker.checkers, "date-time format checker not registered"
           for p in json_files:
               if not p.exists():
                   print(f"MISSING: {p}", file=sys.stderr)
@@ -110,13 +117,10 @@ jobs:
               data = json.loads(p.read_text(encoding="utf-8"))
               print(f"OK JSON: {p}")
               if p.parent.name == "schemas":
-                  try:
-                      import jsonschema
-                      jsonschema.Draft202012Validator.check_schema(data)
-                      print(f"OK Draft 2020-12: {p}")
-                  except ImportError:
-                      assert data.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
-                      print(f"WARN jsonschema not installed; checked $schema header for {p}")
+                  jsonschema.Draft202012Validator.check_schema(data)
+                  validator = jsonschema.Draft202012Validator(data, format_checker=format_checker)
+                  assert validator.format_checker is format_checker
+                  print(f"OK Draft 2020-12 (format checker ready): {p}")
           PY
 
       - name: Forbid flat technical-layer directories (utils/helpers/common/misc)
@@ -147,3 +151,28 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
+
+  cross-platform-test:
+    name: cross-platform test (${{ matrix.os }})
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Run workspace Rust tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Run Node plugin bootstrap & wrapper tests
+        shell: bash
+        run: node --test tests/plugin-bootstrap.test.mjs wrappers/node/test/wrapper.test.mjs

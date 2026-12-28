@@ -1040,14 +1040,18 @@ impl AppRuntime {
     }
 }
 
-/// Counts per-item hits across `Find.returned_ids`, `Inspect.id`, and successful `Call.id`.
+/// Counts per-item hits across `Find.returned_ids` (deduplicated per event),
+/// `Inspect.id`, and successful `Call.id`.
 fn count_search_hits(events: &[TelemetryEvent]) -> HashMap<String, u64> {
     let mut counts: HashMap<String, u64> = HashMap::new();
     for event in events {
         match event {
             TelemetryEvent::Find { returned_ids, .. } => {
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
                 for id in returned_ids {
-                    *counts.entry(id.clone()).or_insert(0) += 1;
+                    if seen.insert(id.as_str()) {
+                        *counts.entry(id.clone()).or_insert(0) += 1;
+                    }
                 }
             }
             TelemetryEvent::Inspect { id, .. } => {
@@ -1304,29 +1308,37 @@ pub fn validate_config_bounds(config: &AgyLazyConfig) -> Result<(), AgyLazyError
             ),
         ));
     }
-    if !tel.decay_half_life_days.is_finite() || tel.decay_half_life_days <= 0.0 {
+    if !tel.decay_half_life_days.is_finite()
+        || tel.decay_half_life_days <= 0.0
+        || tel.decay_half_life_days > 3650.0
+    {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!(
-                "telemetry.decay_half_life_days must be finite and > 0.0 (got {})",
+                "telemetry.decay_half_life_days must be finite and in (0.0, 3650.0] (got {})",
                 tel.decay_half_life_days
             ),
         ));
     }
-    if !tel.demote_after_idle_days.is_finite() || tel.demote_after_idle_days < 1.0 {
+    if !tel.demote_after_idle_days.is_finite()
+        || !(1.0..=3650.0).contains(&tel.demote_after_idle_days)
+    {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!(
-                "telemetry.demote_after_idle_days must be finite and >= 1.0 (got {})",
+                "telemetry.demote_after_idle_days must be finite and in 1.0..=3650.0 (got {})",
                 tel.demote_after_idle_days
             ),
         ));
     }
-    if !tel.promote_score_threshold.is_finite() || tel.promote_score_threshold <= 0.0 {
+    if !tel.promote_score_threshold.is_finite()
+        || tel.promote_score_threshold <= 0.0
+        || tel.promote_score_threshold > 1_000_000.0
+    {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!(
-                "telemetry.promote_score_threshold must be finite and > 0.0 (got {})",
+                "telemetry.promote_score_threshold must be finite and in (0.0, 1000000.0] (got {})",
                 tel.promote_score_threshold
             ),
         ));
@@ -1340,10 +1352,12 @@ pub fn validate_config_bounds(config: &AgyLazyConfig) -> Result<(), AgyLazyError
             ("summary", w.summary),
             ("args", w.args),
         ] {
-            if !val.is_finite() || val <= 0.0 {
+            if !val.is_finite() || val <= 0.0 || val > 100.0 {
                 return Err(AgyLazyError::new(
                     ErrorCode::ConfigInvalid,
-                    format!("retrieval.bm25f_weights.{label} must be finite and > 0.0 (got {val})"),
+                    format!(
+                        "retrieval.bm25f_weights.{label} must be finite and > 0.0 and <= 100.0 (got {val})"
+                    ),
                 ));
             }
         }
@@ -4029,6 +4043,135 @@ mod tests {
         assert_eq!(beta.tier, PinTier::Pinned);
         assert_eq!(alpha.search_hits, 0);
         assert_eq!(alpha.tier, PinTier::Lazy);
+    }
+
+    #[test]
+    fn count_search_hits_deduplicates_returned_ids_per_find_event() {
+        let now = Utc::now();
+        let events = [
+            TelemetryEvent::Find {
+                timestamp: now,
+                query: "dup".to_string(),
+                returned_ids: vec![
+                    "skill:a".to_string(),
+                    "skill:a".to_string(),
+                    "skill:b".to_string(),
+                ],
+                estimated_tokens: 10,
+            },
+            TelemetryEvent::Find {
+                timestamp: now,
+                query: "second".to_string(),
+                returned_ids: vec!["skill:a".to_string()],
+                estimated_tokens: 10,
+            },
+        ];
+        let counts = count_search_hits(&events);
+        assert_eq!(counts.get("skill:a").copied(), Some(2));
+        assert_eq!(counts.get("skill:b").copied(), Some(1));
+    }
+
+    #[test]
+    fn validate_config_bounds_enforces_finite_upper_bounds() {
+        use agy_lazy_contracts::{Bm25fWeights, RetrievalConfig};
+
+        // Valid upper-bound and lower-bound edge values pass.
+        let mut valid = AgyLazyConfig::default();
+        valid.telemetry.decay_half_life_days = 3650.0;
+        valid.telemetry.demote_after_idle_days = 3650.0;
+        valid.telemetry.promote_score_threshold = 1_000_000.0;
+        valid.retrieval = Some(RetrievalConfig {
+            bm25f_weights: Bm25fWeights {
+                name: 100.0,
+                tags: 100.0,
+                summary: 100.0,
+                args: 100.0,
+            },
+            ..RetrievalConfig::default()
+        });
+        validate_config_bounds(&valid).unwrap();
+
+        let mut valid_low = AgyLazyConfig::default();
+        valid_low.telemetry.decay_half_life_days = 0.001;
+        valid_low.telemetry.demote_after_idle_days = 1.0;
+        valid_low.telemetry.promote_score_threshold = 0.001;
+        valid_low.retrieval = Some(RetrievalConfig {
+            bm25f_weights: Bm25fWeights {
+                name: 0.001,
+                tags: 0.001,
+                summary: 0.001,
+                args: 0.001,
+            },
+            ..RetrievalConfig::default()
+        });
+        validate_config_bounds(&valid_low).unwrap();
+
+        // Out-of-range, negative, zero, NaN, and Infinity rejections.
+        for bad in [
+            0.0,
+            -1.0,
+            3650.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut cfg = AgyLazyConfig::default();
+            cfg.telemetry.decay_half_life_days = bad;
+            let err = validate_config_bounds(&cfg).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+            assert!(err.message.contains("decay_half_life_days"));
+        }
+        for bad in [
+            0.99,
+            0.0,
+            -5.0,
+            3650.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut cfg = AgyLazyConfig::default();
+            cfg.telemetry.demote_after_idle_days = bad;
+            let err = validate_config_bounds(&cfg).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+            assert!(err.message.contains("demote_after_idle_days"));
+        }
+        for bad in [
+            0.0,
+            -0.5,
+            1_000_000.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut cfg = AgyLazyConfig::default();
+            cfg.telemetry.promote_score_threshold = bad;
+            let err = validate_config_bounds(&cfg).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+            assert!(err.message.contains("promote_score_threshold"));
+        }
+        for field in ["name", "tags", "summary", "args"] {
+            for bad in [0.0, -1.0, 100.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut w = Bm25fWeights::default();
+                match field {
+                    "name" => w.name = bad,
+                    "tags" => w.tags = bad,
+                    "summary" => w.summary = bad,
+                    "args" => w.args = bad,
+                    _ => unreachable!(),
+                }
+                let cfg = AgyLazyConfig {
+                    retrieval: Some(RetrievalConfig {
+                        bm25f_weights: w,
+                        ..RetrievalConfig::default()
+                    }),
+                    ..AgyLazyConfig::default()
+                };
+                let err = validate_config_bounds(&cfg).unwrap_err();
+                assert_eq!(err.code, ErrorCode::ConfigInvalid);
+                assert!(err.message.contains(&format!("bm25f_weights.{field}")));
+            }
+        }
     }
 
     #[test]

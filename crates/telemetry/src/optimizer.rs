@@ -1,6 +1,8 @@
+use crate::calculator::ServerEagerAccounting;
 use agy_lazy_contracts::{
-    AgyLazyError, ApplyTiming, CatalogItem, ErrorCode, OptimizationAction, OptimizationPlan,
-    OptimizationRecommendation, PinTier, TelemetryEvent, OPTIMIZATION_PLAN_SCHEMA_VERSION,
+    AgyLazyError, ApplyTiming, CatalogItem, CatalogItemKind, ErrorCode, OptimizationAction,
+    OptimizationPlan, OptimizationRecommendation, PinTier, TelemetryEvent,
+    OPTIMIZATION_PLAN_SCHEMA_VERSION,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,7 +82,7 @@ impl TelemetryOptimizer {
     /// - `age_days = ((generated_at - event.timestamp).num_seconds() as f64 / 86_400.0).max(0.0)`
     /// - `decayed_score = sum(weight * 2^(-age_days / half_life_days))`
     /// - Weights: `Call { ok: true } = 1.0`, `Call { ok: false } = 0.0`, `Inspect = 0.5`,
-    ///   `Find` (per `returned_ids` entry) = `0.25`.
+    ///   `Find` (per unique `returned_ids` entry in the event) = `0.25`.
     /// - `last_used_at`: latest timestamp of `Inspect` or `Call { ok: true }` (passive `Find`
     ///   and failed `Call` events are excluded so stale pinned items still age out).
     ///
@@ -101,10 +103,13 @@ impl TelemetryOptimizer {
 
             match event {
                 TelemetryEvent::Find { returned_ids, .. } => {
+                    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
                     for id in returned_ids {
-                        let entry = stats_by_id.entry(id.as_str()).or_default();
-                        entry.raw_hits = entry.raw_hits.saturating_add(1);
-                        entry.record_score(WEIGHT_FIND, age_days, input.half_life_days);
+                        if seen_ids.insert(id.as_str()) {
+                            let entry = stats_by_id.entry(id.as_str()).or_default();
+                            entry.raw_hits = entry.raw_hits.saturating_add(1);
+                            entry.record_score(WEIGHT_FIND, age_days, input.half_life_days);
+                        }
                     }
                 }
                 TelemetryEvent::Inspect { id, .. } => {
@@ -125,12 +130,8 @@ impl TelemetryOptimizer {
             }
         }
 
-        let current_pinned_tokens: u64 = input
-            .catalog
-            .iter()
-            .filter(|item| item.tier == PinTier::Pinned)
-            .map(|item| item.estimated_tokens)
-            .fold(0u64, u64::saturating_add);
+        let mut accounting = ServerEagerAccounting::from_catalog(input.catalog);
+        let current_pinned_tokens = accounting.total_pinned_tokens;
 
         let history_span_days = oldest_event_ts.map(|ts| compute_age_days(input.generated_at, ts));
         let demotion_guard_open =
@@ -140,7 +141,20 @@ impl TelemetryOptimizer {
         let mut recommendations: Vec<OptimizationRecommendation> = Vec::new();
 
         // Phase 1: compute demotions first to reclaim pinned token budget before promotions.
+        // Sort eligible demotions by `id` before decrementing server-level pinned counts so
+        // reclaimed server attribution is deterministic regardless of input catalog order.
         if demotion_guard_open {
+            struct DemoteCandidate<'a> {
+                item: &'a CatalogItem,
+                decayed_score: f64,
+                raw_hits: u64,
+                call_count: u64,
+                last_used_at: Option<DateTime<Utc>>,
+                idle_days: Option<f64>,
+                days: f64,
+            }
+
+            let mut demote_candidates: Vec<DemoteCandidate<'_>> = Vec::new();
             for item in input.catalog {
                 if item.tier != PinTier::Pinned || input.protected_ids.contains(&item.id) {
                     continue;
@@ -177,12 +191,50 @@ impl TelemetryOptimizer {
                     continue;
                 }
 
-                projected_pinned_tokens =
-                    projected_pinned_tokens.saturating_sub(item.estimated_tokens);
-                let savings_delta = i64::try_from(item.estimated_tokens).unwrap_or(i64::MAX);
+                demote_candidates.push(DemoteCandidate {
+                    item,
+                    decayed_score,
+                    raw_hits,
+                    call_count,
+                    last_used_at,
+                    idle_days,
+                    days,
+                });
+            }
+
+            demote_candidates.sort_by(|a, b| a.item.id.cmp(&b.item.id));
+
+            for candidate in demote_candidates {
+                let item = candidate.item;
+                let reclaimed_tokens = match (item.kind, item.server_name.as_deref()) {
+                    (CatalogItemKind::McpTool, Some(srv)) => {
+                        if let Some(count) = accounting.server_pinned_counts.get_mut(srv) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                accounting.pinned_servers.remove(srv);
+                                accounting
+                                    .server_total_tokens
+                                    .get(srv)
+                                    .copied()
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    _ => item.estimated_tokens,
+                };
+
+                projected_pinned_tokens = projected_pinned_tokens.saturating_sub(reclaimed_tokens);
+                let savings_delta = i64::try_from(reclaimed_tokens).unwrap_or(i64::MAX);
                 let reason = format!(
-                    "idle {days:.2}d >= demote_after_idle_days ({:.2}d) and decayed_score ({decayed_score:.4}) < promote_score_threshold ({:.4})",
-                    input.demote_after_idle_days, input.promote_score_threshold
+                    "idle {:.2}d >= demote_after_idle_days ({:.2}d) and decayed_score ({:.4}) < promote_score_threshold ({:.4})",
+                    candidate.days,
+                    input.demote_after_idle_days,
+                    candidate.decayed_score,
+                    input.promote_score_threshold
                 );
 
                 recommendations.push(OptimizationRecommendation {
@@ -191,11 +243,11 @@ impl TelemetryOptimizer {
                     action: OptimizationAction::Demote,
                     current_tier: PinTier::Pinned,
                     target_tier: PinTier::Lazy,
-                    decayed_score,
-                    raw_hits,
-                    call_count,
-                    last_used_at,
-                    idle_days,
+                    decayed_score: candidate.decayed_score,
+                    raw_hits: candidate.raw_hits,
+                    call_count: candidate.call_count,
+                    last_used_at: candidate.last_used_at,
+                    idle_days: candidate.idle_days,
                     estimated_tokens: item.estimated_tokens,
                     estimated_savings_delta_tokens: savings_delta,
                     reason,
@@ -248,17 +300,34 @@ impl TelemetryOptimizer {
         });
 
         for candidate in promote_candidates {
-            let Some(next_pinned_tokens) =
-                projected_pinned_tokens.checked_add(candidate.item.estimated_tokens)
-            else {
+            let cost = match (candidate.item.kind, candidate.item.server_name.as_deref()) {
+                (CatalogItemKind::McpTool, Some(srv)) => {
+                    if accounting.pinned_servers.contains(srv) {
+                        0
+                    } else {
+                        accounting
+                            .server_total_tokens
+                            .get(srv)
+                            .copied()
+                            .unwrap_or(candidate.item.estimated_tokens)
+                    }
+                }
+                _ => candidate.item.estimated_tokens,
+            };
+            let Some(next_pinned_tokens) = projected_pinned_tokens.checked_add(cost) else {
                 continue;
             };
             if next_pinned_tokens > input.max_pinned_tokens {
                 continue;
             }
             projected_pinned_tokens = next_pinned_tokens;
+            if candidate.item.kind == CatalogItemKind::McpTool {
+                if let Some(srv) = candidate.item.server_name.as_deref() {
+                    accounting.pinned_servers.insert(srv);
+                }
+            }
 
-            let token_cost = i64::try_from(candidate.item.estimated_tokens).unwrap_or(i64::MAX);
+            let token_cost = i64::try_from(cost).unwrap_or(i64::MAX);
             let savings_delta = token_cost.saturating_neg();
             let reason = if input.inversion_detected {
                 format!(

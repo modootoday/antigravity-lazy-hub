@@ -2,8 +2,9 @@ use agy_lazy_contracts::{LazyFindInput, LazyFindKind};
 
 pub(crate) const CURSOR_VERSION: u8 = 2;
 
-/// Compute a deterministic 64-bit FNV-1a fingerprint binding a cursor to `(query, kind, source)`.
-pub(crate) fn query_fingerprint(input: &LazyFindInput) -> u64 {
+/// Compute a deterministic 64-bit FNV-1a fingerprint binding a cursor to
+/// `(query, kind, source, catalog_epoch)`.
+pub(crate) fn query_fingerprint(input: &LazyFindInput, catalog_epoch: u64) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let prime: u64 = 0x0000_0100_0000_01b3;
 
@@ -27,6 +28,7 @@ pub(crate) fn query_fingerprint(input: &LazyFindInput) -> u64 {
         Some(src) => feed(src.trim().to_lowercase().as_bytes()),
         None => feed(b""),
     }
+    feed(&catalog_epoch.to_be_bytes());
 
     hash
 }

@@ -19,7 +19,13 @@ fn load_optimization_plan_schema() -> Value {
     serde_json::from_str(&raw).expect("optimization-plan schema JSON must parse")
 }
 
-fn make_item(id: &str, kind: CatalogItemKind, tier: PinTier, estimated_tokens: u64) -> CatalogItem {
+fn make_item_on_server(
+    id: &str,
+    server: &str,
+    kind: CatalogItemKind,
+    tier: PinTier,
+    estimated_tokens: u64,
+) -> CatalogItem {
     CatalogItem {
         id: id.to_string(),
         kind,
@@ -27,7 +33,7 @@ fn make_item(id: &str, kind: CatalogItemKind, tier: PinTier, estimated_tokens: u
         source: "test".to_string(),
         summary: "summary".to_string(),
         description: "description".to_string(),
-        server_name: (kind == CatalogItemKind::McpTool).then(|| "srv".to_string()),
+        server_name: (kind == CatalogItemKind::McpTool).then(|| server.to_string()),
         input_schema: None,
         skill_body: None,
         references: Vec::new(),
@@ -36,6 +42,10 @@ fn make_item(id: &str, kind: CatalogItemKind, tier: PinTier, estimated_tokens: u
         estimated_tokens,
         search_hits: 0,
     }
+}
+
+fn make_item(id: &str, kind: CatalogItemKind, tier: PinTier, estimated_tokens: u64) -> CatalogItem {
+    make_item_on_server(id, "srv", kind, tier, estimated_tokens)
 }
 
 fn base_time() -> DateTime<Utc> {
@@ -114,6 +124,7 @@ fn exponential_decay_half_life_and_event_weights_match_spec() {
         call_event(now - Duration::days(14), "mcp:srv:calc", true),
         inspect_event(now, "mcp:srv:calc"),
         find_event(now, &["mcp:srv:calc", "mcp:srv:calc"]),
+        find_event(now, &["mcp:srv:calc"]),
         call_event(now + Duration::days(2), "mcp:srv:calc", true),
         call_event(now, "mcp:srv:calc", false),
     ];
@@ -237,21 +248,30 @@ fn empty_and_short_history_never_demote_pinned_items() {
 fn demotions_reclaim_budget_before_promotions_and_excluded_never_promoted() {
     let now = base_time();
     let catalog = vec![
-        make_item(
+        make_item_on_server(
             "mcp:srv:stale",
+            "srv-stale",
             CatalogItemKind::McpTool,
             PinTier::Pinned,
             400,
         ),
-        make_item("mcp:srv:hot", CatalogItemKind::McpTool, PinTier::Lazy, 350),
-        make_item(
+        make_item_on_server(
+            "mcp:srv:hot",
+            "srv-hot",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            350,
+        ),
+        make_item_on_server(
             "mcp:srv:overflow",
+            "srv-overflow",
             CatalogItemKind::McpTool,
             PinTier::Lazy,
             200,
         ),
-        make_item(
+        make_item_on_server(
             "mcp:srv:excluded",
+            "srv-excluded",
             CatalogItemKind::McpTool,
             PinTier::Excluded,
             50,
@@ -321,39 +341,51 @@ fn protected_ids_are_never_demoted() {
 fn deterministic_sort_and_schema_round_trip() {
     let now = base_time();
     let catalog = vec![
-        make_item(
+        make_item_on_server(
             "mcp:d:small",
+            "d-small",
             CatalogItemKind::McpTool,
             PinTier::Pinned,
             100,
         ),
-        make_item(
+        make_item_on_server(
             "mcp:d:large_b",
+            "d-large-b",
             CatalogItemKind::McpTool,
             PinTier::Pinned,
             300,
         ),
-        make_item(
+        make_item_on_server(
             "mcp:d:large_a",
+            "d-large-a",
             CatalogItemKind::McpTool,
             PinTier::Pinned,
             300,
         ),
-        make_item("mcp:p:big", CatalogItemKind::McpTool, PinTier::Lazy, 200),
-        make_item(
+        make_item_on_server(
+            "mcp:p:big",
+            "p-big",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            200,
+        ),
+        make_item_on_server(
             "mcp:p:small_b",
+            "p-small-b",
             CatalogItemKind::McpTool,
             PinTier::Lazy,
             100,
         ),
-        make_item(
+        make_item_on_server(
             "mcp:p:small_a",
+            "p-small-a",
             CatalogItemKind::McpTool,
             PinTier::Lazy,
             100,
         ),
-        make_item(
+        make_item_on_server(
             "mcp:p:small_hot",
+            "p-small-hot",
             CatalogItemKind::McpTool,
             PinTier::Lazy,
             100,
@@ -578,5 +610,157 @@ fn no_promote_demote_oscillation_across_boundary_states() {
         second_plan.recommendations.is_empty(),
         "re-evaluation must not oscillate: {:?}",
         second_plan.recommendations
+    );
+}
+
+#[test]
+fn optimizer_aligns_server_level_eager_accounting_with_pinning_engine() {
+    let now = base_time();
+    let protected = BTreeSet::new();
+
+    // Case 1: Server "srv_a" has 2 pinned tools (100, 150) + 1 lazy tool (250) + 1 excluded (1000).
+    // Full non-excluded eager cost = 500.
+    // Demoting only t1 while t2 stays active reclaims 0 tokens and keeps srv_a pinned.
+    // Promoting t3 (hot lazy sibling on already-pinned srv_a) costs 0 marginal tokens.
+    let catalog_shared = vec![
+        make_item_on_server(
+            "mcp:srv_a:t1",
+            "srv_a",
+            CatalogItemKind::McpTool,
+            PinTier::Pinned,
+            100,
+        ),
+        make_item_on_server(
+            "mcp:srv_a:t2",
+            "srv_a",
+            CatalogItemKind::McpTool,
+            PinTier::Pinned,
+            150,
+        ),
+        make_item_on_server(
+            "mcp:srv_a:t3",
+            "srv_a",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            250,
+        ),
+        make_item_on_server(
+            "mcp:srv_a:excl",
+            "srv_a",
+            CatalogItemKind::McpTool,
+            PinTier::Excluded,
+            1_000,
+        ),
+        // Unpinned server "srv_big" totals 600 (> remaining budget 0), so hot tool must NOT promote.
+        make_item_on_server(
+            "mcp:srv_big:b1",
+            "srv_big",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            100,
+        ),
+        make_item_on_server(
+            "mcp:srv_big:b2",
+            "srv_big",
+            CatalogItemKind::McpTool,
+            PinTier::Lazy,
+            500,
+        ),
+    ];
+    let events_shared = vec![
+        call_event(now - Duration::days(20), "mcp:srv_a:t1", true),
+        call_event(now, "mcp:srv_a:t2", true),
+        call_event(now, "mcp:srv_a:t3", true),
+        call_event(now, "mcp:srv_a:t3", true),
+        call_event(now, "mcp:srv_a:t3", true),
+        call_event(now, "mcp:srv_big:b1", true),
+        call_event(now, "mcp:srv_big:b1", true),
+        call_event(now, "mcp:srv_big:b1", true),
+        call_event(now, "mcp:srv_big:b1", true),
+    ];
+    let plan_shared = TelemetryOptimizer::build_plan(&default_input(
+        &catalog_shared,
+        &events_shared,
+        &protected,
+        now,
+        500,
+    ))
+    .unwrap();
+    assert_eq!(plan_shared.current_pinned_tokens, 500);
+    assert_eq!(plan_shared.projected_pinned_tokens, 500);
+    assert_eq!(plan_shared.recommendations.len(), 2);
+    assert_eq!(plan_shared.recommendations[0].id, "mcp:srv_a:t1");
+    assert_eq!(
+        plan_shared.recommendations[0].action,
+        OptimizationAction::Demote
+    );
+    assert_eq!(
+        plan_shared.recommendations[0].estimated_savings_delta_tokens,
+        0
+    );
+    assert_eq!(plan_shared.recommendations[1].id, "mcp:srv_a:t3");
+    assert_eq!(
+        plan_shared.recommendations[1].action,
+        OptimizationAction::Promote
+    );
+    assert_eq!(
+        plan_shared.recommendations[1].estimated_savings_delta_tokens,
+        0
+    );
+
+    // Case 2: Demoting BOTH pinned tools on srv_a reclaims the full 500 tokens once,
+    // independent of input catalog order, enabling srv_big (600) to fit in max=600.
+    let events_both_stale = vec![
+        call_event(now - Duration::days(20), "mcp:srv_a:t1", true),
+        call_event(now - Duration::days(20), "mcp:srv_a:t2", true),
+        call_event(now, "mcp:srv_big:b1", true),
+        call_event(now, "mcp:srv_big:b1", true),
+        call_event(now, "mcp:srv_big:b1", true),
+    ];
+    let plan_fwd = TelemetryOptimizer::build_plan(&default_input(
+        &catalog_shared,
+        &events_both_stale,
+        &protected,
+        now,
+        600,
+    ))
+    .unwrap();
+    let mut reversed_catalog = catalog_shared.clone();
+    reversed_catalog.reverse();
+    let plan_rev = TelemetryOptimizer::build_plan(&default_input(
+        &reversed_catalog,
+        &events_both_stale,
+        &protected,
+        now,
+        600,
+    ))
+    .unwrap();
+    assert_eq!(plan_fwd.recommendations, plan_rev.recommendations);
+    assert_eq!(plan_fwd.current_pinned_tokens, 500);
+    assert_eq!(plan_fwd.projected_pinned_tokens, 600);
+    let sum_deltas: i64 = plan_fwd
+        .recommendations
+        .iter()
+        .map(|r| r.estimated_savings_delta_tokens)
+        .sum();
+    assert_eq!(
+        i64::try_from(plan_fwd.current_pinned_tokens).unwrap()
+            - i64::try_from(plan_fwd.projected_pinned_tokens).unwrap(),
+        sum_deltas
+    );
+    assert_eq!(plan_fwd.recommendations[0].id, "mcp:srv_a:t2");
+    assert_eq!(
+        plan_fwd.recommendations[0].estimated_savings_delta_tokens,
+        500
+    );
+    assert_eq!(plan_fwd.recommendations[1].id, "mcp:srv_a:t1");
+    assert_eq!(
+        plan_fwd.recommendations[1].estimated_savings_delta_tokens,
+        0
+    );
+    assert_eq!(plan_fwd.recommendations[2].id, "mcp:srv_big:b1");
+    assert_eq!(
+        plan_fwd.recommendations[2].estimated_savings_delta_tokens,
+        -600
     );
 }

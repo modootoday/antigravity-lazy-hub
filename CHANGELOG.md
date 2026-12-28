@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0-rc.1] - 2026-12-28
+
+Release candidate for Milestone B: full SPDX 2.3/NTIA SBOM, Node 24 SHA-pinned Actions, cross-platform CI matrix, repository hygiene, and telemetry/registry/config parity (`[[change:agy-lazy/20261228091957]]`).
+
+### Added
+- **Full SPDX 2.3 / NTIA `SBOM.spdx.json` (`.github/workflows/release.yml`):** Walks the resolved binary graph from `agy-lazy-cli` (excluding dev-only crates), emits `licenseDeclared` (normalizing legacy Cargo slash syntax to `OR`), `supplier`, `downloadLocation`, `pkg:cargo/` PURLs, explicit packages for bundled JS plugin scripts (with SHA-256) and vendored Lua 5.4 (`lua-src`), and `DESCRIBES`/`DEPENDS_ON`/`CONTAINS` relationships with post-generation invariant checks.
+- **Cross-Platform CI & Supply-Chain Hardening (`.github/workflows/{ci,release}.yml`, `deny.toml`, `.gitattributes`):** Upgraded Actions to Node 24-compatible pinned 40-hex SHAs (`actions/checkout@v5`, `actions/upload-artifact@v6`, `actions/download-artifact@v7`, `actions/attest-build-provenance@v3`); pinned `SPECFOLD_SHA256` with HTTPS-only `curl`; added `cross-platform-test` matrix (`windows-2025`, `macos-15`); added reproducible Unix/macOS tar packaging (`--sort=name --owner=0 --group=0 --numeric-owner --mtime='@0'` / `COPYFILE_DISABLE=1` + `gzip -n`), native `--version` exact smoke checks, pinned `rust-toolchain` in `publish`, fail-closed `wrappers/node/package.json` and `dry_run` checks, idempotent draft release handling, `deny.toml` (`advisory-dbs`), `.gitattributes` LF normalization (`*.ps1` CRLF), and `jsonschema[format-nongpl]` `date-time` checker enforcement.
+- **Registry Catalog Epoch (`crates/registry/`):** Added deterministic order-independent `catalog_epoch()` covering indexed items (`doc.tf`, canonical `input_schema`, `server_name` presence tag, length-prefixed slices), `EmbeddingsPack::digest()`, and `RetrievalConfig`, bound into `cursor::query_fingerprint` so stale pagination cursors fail closed on reload.
+
+### Fixed & Changed
+- **Telemetry & Pinning Parity (`crates/telemetry/`):** Aligned `TelemetryCalculator` and `TelemetryOptimizer` server-level eager token accounting with `PinningEngine` via shared `ServerEagerAccounting`, and deduplicated `Find.returned_ids` per event across `calculator.rs`, `optimizer.rs`, and `cli/src/runtime.rs`.
+- **Finite Config Upper Bounds (`schemas/config.schema.json`, `crates/cli/src/runtime.rs`):** Added matching finite upper bounds for `decay_half_life_days` (`<= 3650`), `demote_after_idle_days` (`<= 3650`), `promote_score_threshold` (`<= 1000000`), and `bm25f_weights.*` (`<= 100`).
+- **SpecFold Audit Hygiene (`.spec/`, `README.md`):** Cleared `openitem` and 3 orphan RC change notes (`specfold audit` reduced `15 -> 11` expected root-SoT-governed crate/wrapper gaps) and reconciled `.index-stamp` documentation.
+
 ## [1.0.1] - 2026-12-28
 
 Security and stability hardening patch release following the 4-track `v1.0.0` deep audit and multi-round independent Zero-Bug delta verification (`[[change:agy-lazy/20261228083713]]`).

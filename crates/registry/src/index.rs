@@ -1,5 +1,5 @@
 use crate::cursor::{decode_cursor, encode_cursor, query_fingerprint};
-use crate::search::{rank_items, IndexStats, IndexedDoc, RankInput};
+use crate::search::{rank_items, splitmix64, IndexStats, IndexedDoc, RankInput};
 use crate::semantic::{DenseMatrix, EmbeddingsPack};
 use crate::text::{compact_summary, truncate_utf8_chars};
 use agy_lazy_contracts::{
@@ -21,7 +21,9 @@ pub struct CatalogRegistry {
     matrix: DenseMatrix,
     retrieval: RetrievalConfig,
     embeddings_pack: Option<EmbeddingsPack>,
+    embeddings_digest: u64,
     last_embeddings_warning: Option<String>,
+    catalog_items_hash: u64,
 }
 
 impl Default for CatalogRegistry {
@@ -47,7 +49,9 @@ impl CatalogRegistry {
             matrix: DenseMatrix::default(),
             retrieval,
             embeddings_pack: None,
+            embeddings_digest: 0,
             last_embeddings_warning: None,
+            catalog_items_hash: 0,
         };
         if let Some(path) = reg.retrieval.embeddings_path.clone() {
             let trimmed = path.trim();
@@ -71,6 +75,7 @@ impl CatalogRegistry {
     pub fn load_embeddings_pack(&mut self, path: &Path) -> Result<(), String> {
         match EmbeddingsPack::from_file(path) {
             Ok(pack) => {
+                self.embeddings_digest = pack.digest();
                 self.embeddings_pack = Some(pack);
                 self.last_embeddings_warning = None;
                 Ok(())
@@ -84,6 +89,7 @@ impl CatalogRegistry {
 
     /// Install an already-validated external [`EmbeddingsPack`].
     pub fn set_embeddings_pack(&mut self, pack: EmbeddingsPack) {
+        self.embeddings_digest = pack.digest();
         self.embeddings_pack = Some(pack);
         self.last_embeddings_warning = None;
     }
@@ -91,6 +97,7 @@ impl CatalogRegistry {
     /// Clear any external [`EmbeddingsPack`], reverting strictly to built-in TDWA vectors.
     pub fn clear_embeddings_pack(&mut self) {
         self.embeddings_pack = None;
+        self.embeddings_digest = 0;
     }
 
     /// Last warning produced when loading an external `embeddings.json` pack, if any.
@@ -104,6 +111,22 @@ impl CatalogRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Deterministic 64-bit generation epoch derived from all indexed items,
+    /// active embeddings pack, and ranking config (order-independent across reloads;
+    /// invalidates pagination cursors on any add, remove, update, pack, or retrieval change).
+    pub fn catalog_epoch(&self) -> u64 {
+        let mut h = self.catalog_items_hash ^ (self.items.len() as u64).rotate_left(17);
+        h = splitmix64(h ^ self.embeddings_digest.rotate_left(31));
+        let r = &self.retrieval;
+        h = splitmix64(h ^ r.bm25f_weights.name.to_bits());
+        h = splitmix64(h ^ r.bm25f_weights.tags.to_bits());
+        h = splitmix64(h ^ r.bm25f_weights.summary.to_bits());
+        h = splitmix64(h ^ r.bm25f_weights.args.to_bits());
+        h = splitmix64(h ^ u64::from(r.rrf_k));
+        let flags = u64::from(r.enable_synonyms) | (u64::from(r.enable_semantic_rrf) << 1);
+        splitmix64(h ^ flags)
     }
 
     /// Inspect an item by canonical `id`, enforcing `max_chars` and optional `include_examples`.
@@ -191,8 +214,10 @@ impl CatalogIndexPort for CatalogRegistry {
         };
 
         self.stats.add_doc(&doc);
+        self.catalog_items_hash = self.catalog_items_hash.wrapping_add(doc.doc_hash);
         if let Some(old_doc) = self.items.insert(id, doc) {
             self.stats.remove_doc(&old_doc);
+            self.catalog_items_hash = self.catalog_items_hash.wrapping_sub(old_doc.doc_hash);
         }
     }
 
@@ -213,7 +238,7 @@ impl CatalogIndexPort for CatalogRegistry {
             source_filter: input.source.as_deref(),
         });
         let total = ranked.len();
-        let fp = query_fingerprint(input);
+        let fp = query_fingerprint(input, self.catalog_epoch());
 
         let offset = match input.cursor.as_deref() {
             None => 0,

@@ -48,6 +48,7 @@ pub(crate) struct IndexedDoc {
     pub all_trigrams: Vec<u64>,
     pub token_trigrams: Vec<Vec<u64>>,
     pub tdwa_row: usize,
+    pub doc_hash: u64,
 }
 
 impl IndexedDoc {
@@ -130,7 +131,7 @@ impl IndexedDoc {
 
         let tdwa_vec = encode_doc_tdwa(&tf, &config.bm25f_weights, config.enable_synonyms);
 
-        let doc = Self {
+        let mut doc = Self {
             item,
             tf,
             field_len,
@@ -143,9 +144,89 @@ impl IndexedDoc {
             all_trigrams,
             token_trigrams,
             tdwa_row,
+            doc_hash: 0,
         };
+        doc.doc_hash = compute_doc_hash(&doc);
         (doc, tdwa_vec)
     }
+}
+
+/// Deterministic order-independent 64-bit hash over a document's catalog identity and searchable fields.
+fn compute_doc_hash(doc: &IndexedDoc) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0000_0100_0000_01b3;
+
+    let mut feed = |bytes: &[u8]| {
+        hash ^= (bytes.len() as u64).to_be();
+        hash = hash.wrapping_mul(prime);
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(prime);
+    };
+
+    let item = &doc.item;
+    feed(item.id.as_bytes());
+    feed(&[match item.kind {
+        CatalogItemKind::Skill => 1,
+        CatalogItemKind::McpTool => 2,
+    }]);
+    feed(&[match item.tier {
+        PinTier::Pinned => 1,
+        PinTier::Lazy => 2,
+        PinTier::Excluded => 3,
+    }]);
+    feed(item.source.as_bytes());
+    feed(item.name.as_bytes());
+    feed(item.summary.as_bytes());
+    feed(item.description.as_bytes());
+    match item.server_name.as_deref() {
+        Some(srv) => {
+            feed(&[1]);
+            feed(srv.as_bytes());
+        }
+        None => feed(&[0]),
+    }
+    feed(&item.estimated_tokens.to_be_bytes());
+    feed(&item.search_hits.to_be_bytes());
+    feed(&(item.tags.len() as u64).to_be_bytes());
+    for tag in &item.tags {
+        feed(tag.as_bytes());
+    }
+    for len in doc.field_len {
+        feed(&(len as u64).to_be_bytes());
+    }
+    feed(&(doc.tf.len() as u64).to_be_bytes());
+    for tf_list in &doc.tf {
+        feed(&(tf_list.len() as u64).to_be_bytes());
+        for (term, tf) in tf_list {
+            feed(term.as_bytes());
+            feed(&(*tf as u64).to_be_bytes());
+        }
+    }
+    match &item.input_schema {
+        Some(schema) => {
+            feed(&[1]);
+            let canonical = serde_json::to_vec(schema).unwrap_or_default();
+            feed(&canonical);
+        }
+        None => feed(&[0]),
+    }
+    feed(&(doc.all_terms.len() as u64).to_be_bytes());
+    for term in &doc.all_terms {
+        feed(term.as_bytes());
+    }
+
+    splitmix64(hash)
+}
+
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// Incremental corpus-level statistics excluding `PinTier::Excluded` entries.

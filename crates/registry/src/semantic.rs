@@ -293,6 +293,33 @@ pub struct EmbeddingsPack {
 }
 
 impl EmbeddingsPack {
+    /// Deterministic order-independent 64-bit digest over model, dimensions, item, and token vectors.
+    pub(crate) fn digest(&self) -> u64 {
+        let mut items_acc: u64 = 0;
+        for (id, vec) in &self.items {
+            let mut h = hash_feature(b"emb:item:", id.as_bytes());
+            for &v in vec {
+                h = h.wrapping_mul(FNV_PRIME) ^ u64::from(v.to_bits());
+            }
+            items_acc = items_acc.wrapping_add(hash_feature(b"emb:if:", &h.to_be_bytes()));
+        }
+        let mut tokens_acc: u64 = 0;
+        for (tok, vec) in &self.tokens {
+            let mut h = hash_feature(b"emb:tok:", tok.as_bytes());
+            for &v in vec {
+                h = h.wrapping_mul(FNV_PRIME) ^ u64::from(v.to_bits());
+            }
+            tokens_acc = tokens_acc.wrapping_add(hash_feature(b"emb:tf:", &h.to_be_bytes()));
+        }
+        let mut h = hash_feature(b"emb:model:", self.model.as_bytes());
+        h ^= (self.dimensions as u64).rotate_left(13);
+        h = h.wrapping_mul(FNV_PRIME) ^ items_acc;
+        h = h.wrapping_mul(FNV_PRIME) ^ tokens_acc;
+        h = h.wrapping_mul(FNV_PRIME) ^ (self.items.len() as u64);
+        h = h.wrapping_mul(FNV_PRIME) ^ (self.tokens.len() as u64);
+        (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    }
+
     /// Load and strictly validate an `embeddings.json` file from disk.
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let mut opts = OpenOptions::new();
