@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -22,6 +22,8 @@ const PER_CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SAFE_SERVER_NAME_LEN: usize = 96;
 const MAX_OAUTH_ERROR_LEN: usize = 64;
+const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 const HTML_HEADERS_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n";
 const HTML_HEADERS_BAD: &str = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n";
@@ -851,13 +853,68 @@ impl OAuthBroker {
             .clone()
     }
 
+    fn refresh_lock_path(&self, server_name: &str) -> Result<PathBuf, AgyLazyError> {
+        validate_safe_server_name(server_name)?;
+        let filename = format!(".{server_name}.refresh.lock");
+        let path = self.auth_dir.join(filename);
+        if path.parent() != Some(self.auth_dir.as_path()) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                "refresh lock path escaped configured auth_dir",
+            ));
+        }
+        Ok(path)
+    }
+
+    async fn acquire_refresh_lock(
+        &self,
+        server_name: &str,
+    ) -> Result<RefreshLockGuard, AgyLazyError> {
+        create_owner_dir_all(&self.auth_dir)?;
+        let lock_path = self.refresh_lock_path(server_name)?;
+        let deadline = tokio::time::Instant::now() + REFRESH_LOCK_TIMEOUT;
+
+        loop {
+            match try_acquire_refresh_lock(&lock_path) {
+                Ok(guard) => return Ok(guard),
+                Err(LockAcquireError::Contended) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::RouterTimeout,
+                            format!("timed out waiting for OAuth refresh lock for '{server_name}'"),
+                        ));
+                    }
+                    tokio::time::sleep(REFRESH_LOCK_POLL_INTERVAL).await;
+                }
+                Err(LockAcquireError::Symlink(msg)) => {
+                    return Err(AgyLazyError::new(ErrorCode::PolicyDenied, msg));
+                }
+                Err(LockAcquireError::Io(err)) => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to acquire OAuth refresh lock '{}': {err}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     async fn refresh_token_locked(&self, server_name: &str) -> Result<StoredToken, AgyLazyError> {
+        let _file_lock = self.acquire_refresh_lock(server_name).await?;
+
         let current = self.load_token(server_name)?.ok_or_else(|| {
             AgyLazyError::new(
                 ErrorCode::RouterNotFound,
                 format!("no OAuth token stored for server '{server_name}'"),
             )
         })?;
+        if !current.is_expiring_within(self.config.refresh_skew_sec) {
+            return Ok(current);
+        }
+
         let refresh = current.refresh_token.clone().ok_or_else(|| {
             AgyLazyError::new(
                 ErrorCode::RouterTransportError,
@@ -879,7 +936,11 @@ impl OAuthBroker {
             Ok(raw) => raw,
             Err(err) => {
                 if err.message.contains("invalid_grant") {
-                    let _ = self.logout(server_name);
+                    if let Ok(Some(disk_token)) = self.load_token(server_name) {
+                        if disk_token.refresh_token.as_deref() == Some(refresh.as_str()) {
+                            let _ = self.logout(server_name);
+                        }
+                    }
                 }
                 return Err(err);
             }
@@ -1346,6 +1407,117 @@ fn create_owner_dir_all(dir: &Path) -> Result<(), AgyLazyError> {
             format!("failed to create auth_dir '{}': {err}", dir.display()),
         )
     })
+}
+
+struct RefreshLockGuard {
+    file: File,
+}
+
+impl Drop for RefreshLockGuard {
+    fn drop(&mut self) {
+        // Kernel releases the advisory lock when `file` closes; explicitly unlock first
+        // and never unlink the lockfile so concurrent waiters cannot race on inodes.
+        let _ = self.file.unlock();
+    }
+}
+
+#[derive(Debug)]
+enum LockAcquireError {
+    Contended,
+    Symlink(String),
+    Io(std::io::Error),
+}
+
+fn current_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn verify_lockfile_not_symlink(lock_path: &Path) -> Result<Option<fs::Metadata>, LockAcquireError> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+                return Err(LockAcquireError::Symlink(format!(
+                    "refusing to use symlink, reparse-point, or non-file OAuth refresh lock '{}'",
+                    lock_path.display()
+                )));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(LockAcquireError::Io(err)),
+    }
+}
+
+fn try_acquire_refresh_lock(lock_path: &Path) -> Result<RefreshLockGuard, LockAcquireError> {
+    let _pre_meta = verify_lockfile_not_symlink(lock_path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(lock_path).map_err(LockAcquireError::Io)?;
+
+    let post_meta = verify_lockfile_not_symlink(lock_path)?.ok_or_else(|| {
+        LockAcquireError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "refresh lockfile disappeared immediately after open",
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let handle_meta = file.metadata().map_err(LockAcquireError::Io)?;
+        if handle_meta.dev() != post_meta.dev() || handle_meta.ino() != post_meta.ino() {
+            return Err(LockAcquireError::Symlink(format!(
+                "OAuth refresh lockfile '{}' changed identity during open",
+                lock_path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = post_meta;
+
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(LockAcquireError::Contended),
+        Err(TryLockError::Error(err)) => return Err(LockAcquireError::Io(err)),
+    }
+
+    let body = format!(
+        "pid={}\ntimestamp_ms={}\n",
+        std::process::id(),
+        current_unix_ms()
+    );
+    if let Err(err) = file
+        .set_len(0)
+        .and_then(|()| file.seek(SeekFrom::Start(0)))
+        .and_then(|_| file.write_all(body.as_bytes()))
+        .and_then(|()| file.sync_all())
+    {
+        let _ = file.unlock();
+        return Err(LockAcquireError::Io(err));
+    }
+    Ok(RefreshLockGuard { file })
 }
 
 fn open_owner_file_create_new(path: &Path) -> Result<fs::File, AgyLazyError> {
@@ -1883,5 +2055,249 @@ mod tests {
     fn parse_www_authenticate_handles_multibyte_utf8_without_panic() {
         assert!(parse_www_authenticate("éééé").is_none());
         assert!(parse_www_authenticate("Bearer realm=\"test\"").is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_lockfile_recovers_stale_lock_and_returns_fresh_disk_token() {
+        let dir = tempdir().unwrap();
+        let broker = Arc::new(
+            OAuthBroker::new(
+                dir.path().to_path_buf(),
+                OAuthBrokerConfig {
+                    enabled: true,
+                    callback_timeout_sec: 5,
+                    refresh_skew_sec: 60,
+                },
+            )
+            .unwrap(),
+        );
+
+        // Case 1: Pre-existing stale/unowned lockfile on disk with no active OS advisory lock
+        // is immediately locked cleanly without sleeping for a stale timeout.
+        let base = spawn_mock_oauth_server(false, false, "keep_refresh").await;
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "stale-srv".to_string(),
+                issuer: format!("{base}/auth"),
+                resource: format!("{base}/mcp"),
+                token_endpoint: format!("{base}/token"),
+                client_id: "cid".to_string(),
+                access_token: "old-access".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("old-refresh".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .unwrap();
+        let stale_lock = dir.path().join(".stale-srv.refresh.lock");
+        fs::write(&stale_lock, "pid=999999\ntimestamp_ms=1000\n").unwrap();
+
+        let refreshed = broker
+            .refresh_token("stale-srv")
+            .await
+            .expect("unowned stale lockfile locked cleanly and refresh succeeded");
+        assert_eq!(refreshed.access_token, "acc-refreshed-secret");
+        // Advisory lock must be released on Drop so another caller can acquire immediately.
+        let _reacquired =
+            try_acquire_refresh_lock(&stale_lock).expect("lock must be free after refresh");
+        drop(_reacquired);
+
+        // Case 2: Waiting behind active cross-process OS advisory lock returns freshly written
+        // disk token without hitting the token endpoint.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "race-srv".to_string(),
+                issuer: format!("http://{addr}/auth"),
+                resource: format!("http://{addr}/mcp"),
+                token_endpoint: format!("http://{addr}/token"),
+                client_id: "cid".to_string(),
+                access_token: "stale-access".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("old-refresh".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .unwrap();
+
+        let race_lock = dir.path().join(".race-srv.refresh.lock");
+        let lock_guard = try_acquire_refresh_lock(&race_lock).expect("lock acquired");
+        assert!(race_lock.exists());
+        assert!(matches!(
+            try_acquire_refresh_lock(&race_lock),
+            Err(LockAcquireError::Contended)
+        ));
+
+        let broker_task = broker.clone();
+        let handle = tokio::spawn(async move { broker_task.refresh_token("race-srv").await });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Another process writes a fresh token while holding the lock, then unlocks.
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "race-srv".to_string(),
+                issuer: format!("http://{addr}/auth"),
+                resource: format!("http://{addr}/mcp"),
+                token_endpoint: format!("http://{addr}/token"),
+                client_id: "cid".to_string(),
+                access_token: "winner-fresh-access".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("winner-fresh-refresh".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+            })
+            .unwrap();
+        drop(lock_guard);
+
+        let waited_tok = handle
+            .await
+            .unwrap()
+            .expect("should return fresh token from disk");
+        assert_eq!(waited_tok.access_token, "winner-fresh-access");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let _reacquired_race =
+            try_acquire_refresh_lock(&race_lock).expect("lock must be free after waiter finishes");
+    }
+
+    #[tokio::test]
+    async fn refresh_lock_rejects_symlink_and_non_file_targets() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+
+        // Directory at lock path must be rejected fail-closed with PolicyDenied.
+        let dir_lock = dir.path().join(".bad-srv.refresh.lock");
+        fs::create_dir_all(&dir_lock).unwrap();
+        let err = broker
+            .acquire_refresh_lock("bad-srv")
+            .await
+            .err()
+            .expect("directory lock target must be rejected");
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+
+        // Symlink lock target must also be rejected fail-closed.
+        let target = dir.path().join("real.txt");
+        fs::write(&target, b"real").unwrap();
+        let sym_lock = dir.path().join(".sym-srv.refresh.lock");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &sym_lock).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &sym_lock).is_ok();
+        if linked {
+            let sym_err = broker
+                .acquire_refresh_lock("sym-srv")
+                .await
+                .err()
+                .expect("symlink lock target must be rejected");
+            assert_eq!(sym_err.code, ErrorCode::PolicyDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_preserves_freshly_rotated_disk_token() {
+        let dir = tempdir().unwrap();
+        let broker = Arc::new(
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker_for_srv = broker.clone();
+        let server_addr = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line).await;
+                let mut content_length = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+
+                // Simulate a concurrent winner process rotating the refresh_token on disk
+                // before this request receives invalid_grant.
+                broker_for_srv
+                    .save_token(&StoredToken {
+                        schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                        server_name: "ig-race".to_string(),
+                        issuer: format!("{server_addr}/auth"),
+                        resource: format!("{server_addr}/mcp"),
+                        token_endpoint: format!("{server_addr}/token"),
+                        client_id: "cid".to_string(),
+                        access_token: "winner-rotated-access".to_string(),
+                        token_type: "Bearer".to_string(),
+                        refresh_token: Some("winner-rotated-refresh".to_string()),
+                        scope: None,
+                        expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+                    })
+                    .unwrap();
+
+                let json_body = serde_json::json!({"error": "invalid_grant"}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                    json_body.len()
+                );
+                let _ = write_half.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "ig-race".to_string(),
+                issuer: format!("http://{addr}/auth"),
+                resource: format!("http://{addr}/mcp"),
+                token_endpoint: format!("http://{addr}/token"),
+                client_id: "cid".to_string(),
+                access_token: "old-access".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("rejected-old-refresh".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .unwrap();
+
+        let err = broker
+            .refresh_token("ig-race")
+            .await
+            .expect_err("server returned invalid_grant");
+        assert!(err.message.contains("invalid_grant"));
+
+        // Winner's rotated token MUST NOT be deleted!
+        let preserved = broker
+            .load_token("ig-race")
+            .unwrap()
+            .expect("winner rotated token must remain on disk");
+        assert_eq!(preserved.access_token, "winner-rotated-access");
+        assert_eq!(
+            preserved.refresh_token.as_deref(),
+            Some("winner-rotated-refresh")
+        );
     }
 }

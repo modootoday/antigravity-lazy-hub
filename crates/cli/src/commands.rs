@@ -9,8 +9,8 @@ use agy_lazy_contracts::{
     LazyFindKind, LazyFindOutput, LazyInspectInput, LazyInspectOutput, ManagedInventory,
     McpServerConfig, McpTransportKind, McpTransportPort, OptimizationAction, OptimizationPlan,
     PinTier, ProjectionPlan, ProjectionScope, PromptAuditReport, PromptBudgetBreakdown,
-    SnapshotManifest, SnapshotSummary, SyncDryRunReport, TelemetryReport, TelemetrySinkPort,
-    TokenHogCategory, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
+    ProtectionReason, SnapshotManifest, SnapshotSummary, SyncDryRunReport, TelemetryReport,
+    TelemetrySinkPort, TokenHogCategory, WorkspaceProfileConfig, INVENTORY_SCHEMA_VERSION,
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, detect_workspace_markers, discover_direct_skill_dirs,
@@ -212,6 +212,159 @@ pub fn run_sync_dry_run(
     adapter.dry_run_sync(&plan)
 }
 
+/// Computes the exact set of downstream MCP server names eligible for live `tools/list`
+/// probing during `sync --index` (reconciled with `evaluate_protection` and sub-plugin proxy policy).
+pub fn compute_sync_index_allowed_servers(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+    config_root_override: Option<PathBuf>,
+) -> Result<BTreeSet<String>, AgyLazyError> {
+    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
+    let config_root = app.resolve_config_root(scope, config_root_override)?;
+    let adapter = app.adapter(config_root.clone(), scope);
+    let prev_inventory = adapter.load_inventory()?;
+    let plan = build_projection_plan(
+        app,
+        scope,
+        &config_root,
+        prev_inventory.as_ref(),
+        use_external_meta,
+    )?;
+    let protection = agy_lazy_adapter::evaluate_protection(&plan);
+
+    let mut allowed: BTreeSet<String> = plan
+        .inventory
+        .servers
+        .iter()
+        .filter(|server| !protection.keep_server_names.contains(&server.name))
+        .map(|server| server.name.clone())
+        .collect();
+
+    if plan.protection.proxy_plugin_mcp_servers {
+        let scope_prefix = match scope {
+            ProjectionScope::Global => "global",
+            ProjectionScope::Workspace => "workspace",
+        };
+        let pre_disabled = read_disabled_plugins_from_config(&config_root);
+        let prev_disabled: BTreeSet<&str> = prev_inventory
+            .as_ref()
+            .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let disabled_by_sync: BTreeSet<&str> = protection
+            .disable_plugins
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let protected_plugin_blocklist = protected_plugin_blocklist_from_eval(&protection);
+        let active_candidates: Vec<String> = plan
+            .plugin_capabilities
+            .iter()
+            .map(|c| c.plugin_name.clone())
+            .filter(|name| {
+                !name.eq_ignore_ascii_case("agy-lazy")
+                    && !protected_plugin_blocklist.contains(name.as_str())
+                    && !(pre_disabled.contains(name.as_str())
+                        && !prev_disabled.contains(name.as_str()))
+            })
+            .collect();
+
+        let mut keep_servers: BTreeSet<String> = plan
+            .pinned_servers
+            .iter()
+            .map(|s| s.name.clone())
+            .chain(plan.protection.protected_servers.iter().cloned())
+            .chain(
+                plan.plugin_capabilities
+                    .iter()
+                    .flat_map(|cap| cap.oauth_managed_servers.iter().cloned()),
+            )
+            .collect();
+        keep_servers.insert("agy-lazy".to_string());
+
+        let plugins_with_auth = collect_plugins_with_auth(&config_root, &active_candidates);
+        let prev_inv_servers = prev_inventory
+            .as_ref()
+            .map(|inv| inv.servers.as_slice())
+            .unwrap_or(&[]);
+        let all_scoped_servers: BTreeSet<String> = plan
+            .inventory
+            .servers
+            .iter()
+            .chain(prev_inv_servers.iter())
+            .map(|s| s.name.clone())
+            .collect();
+
+        let targets = discover_plugin_mcp_proxy_targets(
+            &config_root,
+            scope_prefix,
+            &active_candidates,
+            &plan.protection.proxy_plugin_mcp_exclude,
+            &all_scoped_servers,
+            &keep_servers,
+            &plugins_with_auth,
+            prev_inv_servers,
+        );
+        for target in targets {
+            if disabled_by_sync.contains(target.plugin_name.as_str()) {
+                continue;
+            }
+            for srv in target.server_names {
+                allowed.insert(srv);
+            }
+        }
+    }
+
+    Ok(allowed)
+}
+
+fn protected_plugin_blocklist_from_eval(
+    protection: &agy_lazy_adapter::ProtectionEvaluation,
+) -> BTreeSet<String> {
+    protection
+        .protected_plugins
+        .iter()
+        .filter(|rec| {
+            rec.reasons.iter().any(|r| {
+                matches!(
+                    r,
+                    ProtectionReason::SelfPlugin
+                        | ProtectionReason::ExplicitPluginAllowlist
+                        | ProtectionReason::OfficialMarketplace
+                )
+            })
+        })
+        .map(|rec| rec.plugin_name.clone())
+        .collect()
+}
+
+fn collect_plugins_with_auth(config_root: &Path, active_candidates: &[String]) -> BTreeSet<String> {
+    active_candidates
+        .iter()
+        .filter(|name| {
+            let pdir = config_root.join("plugins").join(name);
+            pdir.join("auth.json").is_file()
+                || pdir.join(".antigravity-plugin/auth.json").is_file()
+                || pdir.join("remote_auth.json").is_file()
+                || pdir.join(".antigravity-plugin/remote_auth.json").is_file()
+        })
+        .cloned()
+        .collect()
+}
+
+fn source_matches_scope(source: &str, scope: ProjectionScope) -> bool {
+    let scope_prefix = match scope {
+        ProjectionScope::Global => "global",
+        ProjectionScope::Workspace => "workspace",
+    };
+    if source == scope_prefix || source.starts_with(&format!("{scope_prefix}:")) {
+        return true;
+    }
+    if scope == ProjectionScope::Workspace && (source == "extra" || source.starts_with("extra:")) {
+        return true;
+    }
+    false
+}
+
 fn build_projection_plan(
     app: &AppRuntime,
     scope: ProjectionScope,
@@ -226,7 +379,10 @@ fn build_projection_plan(
     };
     let plugin_capabilities = scan_plugin_capabilities(config_root, &external_meta)?;
     let vault_skill_dirs = if app.config.adapter.protection.vault_direct_skills {
-        discover_direct_skill_dirs(config_root)
+        discover_direct_skill_dirs(
+            config_root,
+            app.config.adapter.protection.protect_executable_skills,
+        )
     } else {
         Vec::new()
     };
@@ -253,28 +409,43 @@ fn build_projection_plan(
             config_root,
             &active_candidates,
             &app.config.adapter.protection.vault_plugin_skills_exclude,
+            app.config.adapter.protection.protect_executable_skills,
         )
     } else {
         Vec::new()
     };
 
-    let pinned_items = app.pinned_items();
+    let servers: Vec<McpServerConfig> = app
+        .servers
+        .iter()
+        .filter(|server| !is_self_server(server) && source_matches_scope(&server.source, scope))
+        .cloned()
+        .collect();
+    let skills: Vec<agy_lazy_contracts::SkillDescriptor> = app
+        .skills
+        .iter()
+        .filter(|skill| source_matches_scope(&skill.source, scope))
+        .cloned()
+        .collect();
+
+    let pinned_items: Vec<CatalogItem> = app
+        .pinned_items()
+        .into_iter()
+        .filter(|item| source_matches_scope(&item.source, scope))
+        .collect();
     let pinned_server_names: HashSet<&str> = pinned_items
         .iter()
         .filter(|item| item.kind == CatalogItemKind::McpTool)
         .filter_map(|item| item.server_name.as_deref())
         .collect();
-    let pinned_servers: Vec<McpServerConfig> = app
-        .servers
+    let pinned_servers: Vec<McpServerConfig> = servers
         .iter()
-        .filter(|server| {
-            !is_self_server(server) && pinned_server_names.contains(server.name.as_str())
-        })
+        .filter(|server| pinned_server_names.contains(server.name.as_str()))
         .cloned()
         .collect();
 
     let disable_plugins =
-        collect_disabled_plugins(config_root, &app.servers, &pinned_items, prev_inventory);
+        collect_disabled_plugins(config_root, &servers, &pinned_items, prev_inventory);
 
     // RC10: Discover always_on plugin rules for reversible `trigger: model_decision` demotion
     // and verified-indexable sub-plugin MCP servers for reversible proxying.
@@ -296,9 +467,7 @@ fn build_projection_plan(
         .catalog_items
         .iter()
         .filter(|item| item.kind == CatalogItemKind::McpTool)
-        .filter(|item| {
-            item.source == scope_prefix || item.source.starts_with(&format!("{scope_prefix}:"))
-        })
+        .filter(|item| source_matches_scope(&item.source, scope))
         .filter_map(|item| item.server_name.clone())
         .collect();
     let mut keep_servers: BTreeSet<String> = pinned_servers
@@ -319,38 +488,6 @@ fn build_projection_plan(
         )
         .collect();
     keep_servers.insert("agy-lazy".to_string());
-    // Only exclude plugins carrying an explicit `auth.json` or `remote_auth.json` bundle (e.g. `stitch`);
-    // ADC/public HTTP servers proven indexable via live `tools/list` (`>= 1` cached tool)
-    // can safely proxy through `agy-lazy_hub`.
-    let plugins_with_auth: BTreeSet<String> = active_candidates
-        .iter()
-        .filter(|name| {
-            let pdir = config_root.join("plugins").join(name);
-            pdir.join("auth.json").is_file()
-                || pdir.join(".antigravity-plugin/auth.json").is_file()
-                || pdir.join("remote_auth.json").is_file()
-                || pdir.join(".antigravity-plugin/remote_auth.json").is_file()
-        })
-        .cloned()
-        .collect();
-    let prev_inv_servers = prev_inventory
-        .map(|inv| inv.servers.as_slice())
-        .unwrap_or(&[]);
-    let proxy_plugin_mcp_targets = if app.config.adapter.protection.proxy_plugin_mcp_servers {
-        discover_plugin_mcp_proxy_targets(
-            config_root,
-            scope_prefix,
-            &active_candidates,
-            &app.config.adapter.protection.proxy_plugin_mcp_exclude,
-            &verified_cached_servers,
-            &keep_servers,
-            &plugins_with_auth,
-            prev_inv_servers,
-        )
-    } else {
-        Vec::new()
-    };
-
     let baseline_static_tokens = prev_inventory
         .map(|inv| inv.baseline_static_tokens)
         .filter(|&tokens| tokens > 0)
@@ -358,7 +495,9 @@ fn build_projection_plan(
             let per_turn: u64 = app
                 .catalog_items
                 .iter()
-                .filter(|item| item.tier != PinTier::Excluded)
+                .filter(|item| {
+                    item.tier != PinTier::Excluded && source_matches_scope(&item.source, scope)
+                })
                 .map(|item| item.estimated_tokens)
                 .fold(0u64, u64::saturating_add);
             app.config
@@ -368,15 +507,8 @@ fn build_projection_plan(
                 .saturating_mul(per_turn)
         });
 
-    let servers: Vec<McpServerConfig> = app
-        .servers
-        .iter()
-        .filter(|server| !is_self_server(server))
-        .cloned()
-        .collect();
-
     let meta_server = app.self_mcp_server_config();
-    Ok(ProjectionPlan {
+    let mut plan = ProjectionPlan {
         scope,
         pinned_items,
         pinned_servers,
@@ -388,7 +520,7 @@ fn build_projection_plan(
             scope,
             baseline_static_tokens,
             servers,
-            skills: app.skills.clone(),
+            skills,
             disabled_plugins: disable_plugins,
             vaulted_skills: prev_inventory
                 .map(|inv| inv.vaulted_skills.clone())
@@ -404,9 +536,34 @@ fn build_projection_plan(
         vault_skill_dirs,
         vault_plugin_skill_targets,
         demote_plugin_rule_targets,
-        proxy_plugin_mcp_targets,
+        proxy_plugin_mcp_targets: Vec::new(),
         vault_link_dirs,
-    })
+    };
+
+    if app.config.adapter.protection.proxy_plugin_mcp_servers {
+        let protection_eval = agy_lazy_adapter::evaluate_protection(&plan);
+        let protected_plugin_blocklist = protected_plugin_blocklist_from_eval(&protection_eval);
+        let proxy_active_candidates: Vec<String> = active_candidates
+            .into_iter()
+            .filter(|name| !protected_plugin_blocklist.contains(name.as_str()))
+            .collect();
+        let plugins_with_auth = collect_plugins_with_auth(config_root, &proxy_active_candidates);
+        let prev_inv_servers = prev_inventory
+            .map(|inv| inv.servers.as_slice())
+            .unwrap_or(&[]);
+        plan.proxy_plugin_mcp_targets = discover_plugin_mcp_proxy_targets(
+            config_root,
+            scope_prefix,
+            &proxy_active_candidates,
+            &app.config.adapter.protection.proxy_plugin_mcp_exclude,
+            &verified_cached_servers,
+            &keep_servers,
+            &plugins_with_auth,
+            prev_inv_servers,
+        );
+    }
+
+    Ok(plan)
 }
 
 pub fn run_restore(
@@ -524,11 +681,13 @@ pub fn run_inspect(
     id: String,
     include_examples: bool,
     max_chars: usize,
+    resource: Option<String>,
 ) -> Result<LazyInspectOutput, AgyLazyError> {
     app.router.inspect(LazyInspectInput {
         id,
         include_examples,
         max_chars,
+        resource,
     })
 }
 
@@ -1864,6 +2023,7 @@ mod tests {
                 link_type: VaultLinkKind::Junction,
                 relative_path: "skills/alias-folder".to_string(),
                 target_path: target_dir.to_string_lossy().into_owned(),
+                target_is_dir: Some(true),
                 backed_up_at: Some(Utc::now()),
             }],
         };
@@ -1933,5 +2093,118 @@ mod tests {
             .find(|c| c["name"] == "snapshot_integrity")
             .unwrap();
         assert_eq!(snap_check2["ok"], json!(false));
+    }
+
+    #[test]
+    fn build_projection_plan_never_proxies_precached_protected_plugin_servers() {
+        use agy_lazy_contracts::McpToolDescriptor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let excl_plugin = global_root.join("plugins").join("excl-plug");
+        let proxy_plugin = global_root.join("plugins").join("proxy-plug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&excl_plugin).unwrap();
+        fs::create_dir_all(&proxy_plugin).unwrap();
+        fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(
+            excl_plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"excl-srv":{"command":"mock-bin","args":[]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proxy_plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"proxy-srv":{"command":"mock-bin","args":[]}}}"#,
+        )
+        .unwrap();
+
+        let excl_srv = McpServerConfig {
+            name: "excl-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "mock-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:excl-plug".to_string(),
+        };
+        let proxy_srv = McpServerConfig {
+            name: "proxy-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "mock-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:proxy-plug".to_string(),
+        };
+
+        let cache = SchemaCache::new(global_root.join(DEFAULT_CACHE_REL), 3600);
+        let mk_tool = |srv: &str| McpToolDescriptor {
+            id: format!("mcp:{srv}:op"),
+            server_name: srv.to_string(),
+            name: "op".to_string(),
+            source: if srv == "excl-srv" {
+                "global:plugin:excl-plug".to_string()
+            } else {
+                "global:plugin:proxy-plug".to_string()
+            },
+            summary: "Op".to_string(),
+            description: "Op".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 15,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        cache
+            .store_scoped(
+                &excl_srv,
+                "global",
+                &[mk_tool("excl-srv")],
+                current_unix_ms(),
+                None,
+            )
+            .unwrap();
+        cache
+            .store_scoped(
+                &proxy_srv,
+                "global",
+                &[mk_tool("proxy-srv")],
+                current_unix_ms(),
+                None,
+            )
+            .unwrap();
+
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_workspace = false\ninclude_global = true\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nprotected_plugins = [\"excl-plug\"]\n",
+        )
+        .unwrap();
+
+        let app =
+            AppRuntime::load_with_overrides(ws, Some(cfg_path), None, Some(global_root.clone()))
+                .unwrap();
+        let allowed = compute_sync_index_allowed_servers(
+            &app,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+        )
+        .unwrap();
+        assert!(allowed.contains("proxy-srv"));
+        assert!(!allowed.contains("excl-srv"));
+
+        let plan = build_projection_plan(&app, ProjectionScope::Global, &global_root, None, false)
+            .unwrap();
+        let proxied_servers: BTreeSet<String> = plan
+            .proxy_plugin_mcp_targets
+            .iter()
+            .flat_map(|t| t.server_names.iter().cloned())
+            .collect();
+        assert!(proxied_servers.contains("proxy-srv"));
+        assert!(
+            !proxied_servers.contains("excl-srv"),
+            "pre-cached protected-plugin server must never be proxied: {proxied_servers:?}"
+        );
     }
 }

@@ -161,6 +161,8 @@ pub struct VaultLinkEntry {
     pub relative_path: String,
     pub target_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_is_dir: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_up_at: Option<DateTime<Utc>>,
 }
 

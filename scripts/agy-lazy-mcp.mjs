@@ -63,9 +63,12 @@ const PLUGIN_MANIFEST_CANDIDATES = [
   path.resolve(__dirname, "..", "plugin.json"),
 ];
 
-function readPluginVersion(previousVersion = null) {
+function readPluginVersion(
+  previousVersion = null,
+  manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
+) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    for (const candidate of PLUGIN_MANIFEST_CANDIDATES) {
+    for (const candidate of manifestCandidates) {
       try {
         const text = fs.readFileSync(candidate, "utf8");
         const manifest = JSON.parse(text);
@@ -288,13 +291,120 @@ export function binaryMatchesVersion(
   return (res.stdout ?? "").trim() === `agy-lazy ${expectedVersion}`;
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function parseSha256Sidecar(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  const trimmed = text.trim();
+  return SHA256_HEX_RE.test(trimmed) ? trimmed : null;
+}
+
+export function isTrustedRegularStat(stat, platform = process.platform) {
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+    return false;
+  }
+  if (platform !== "win32" && (stat.mode & 0o022) !== 0) {
+    return false;
+  }
+  return true;
+}
+
+async function writeSha256Sidecar(
+  binaryPath,
+  digest,
+  { platform = process.platform } = {},
+) {
+  const normalized = digest.toLowerCase();
+  if (!SHA256_HEX_RE.test(normalized)) {
+    throw new Error(`Invalid SHA-256 digest for sidecar: "${digest}".`);
+  }
+  const sidecarPath = `${binaryPath}.sha256`;
+  const sidecarTmp = `${sidecarPath}.tmp-${crypto.randomBytes(12).toString("hex")}`;
+  await fsp.writeFile(sidecarTmp, `${normalized}\n`, {
+    encoding: "utf8",
+    mode: 0o644,
+  });
+  try {
+    await fsp.rename(sidecarTmp, sidecarPath);
+  } catch (err) {
+    const code = err && typeof err === "object" ? err.code : undefined;
+    if (LOCK_ERROR_CODES.has(code)) {
+      const existingStat = await fsp.lstat(sidecarPath).catch(() => null);
+      if (isTrustedRegularStat(existingStat, platform)) {
+        const existingRaw = await fsp.readFile(sidecarPath, "utf8").catch(() => "");
+        const existingDigest = parseSha256Sidecar(existingRaw);
+        if (existingDigest && digestsEqual(existingDigest, normalized)) {
+          await fsp.rm(sidecarTmp, { force: true });
+          return;
+        }
+      }
+    }
+    await fsp.rm(sidecarTmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function verifyCachedBinary(binaryPath, platform = process.platform) {
+  let stat;
+  try {
+    stat = await fsp.lstat(binaryPath);
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ENOENT") {
+      return { valid: false, untrusted: false, reason: "missing" };
+    }
+    throw err;
+  }
+  if (!isTrustedRegularStat(stat, platform)) {
+    return {
+      valid: false,
+      untrusted: true,
+      reason: "symlink, non-file, or group/world-writable",
+    };
+  }
+
+  const sidecarPath = `${binaryPath}.sha256`;
+  const sidecarStat = await fsp.lstat(sidecarPath).catch(() => null);
+  if (!isTrustedRegularStat(sidecarStat, platform)) {
+    return {
+      valid: false,
+      untrusted: true,
+      reason: "missing or untrusted SHA-256 sidecar",
+    };
+  }
+
+  const sidecarRaw = await fsp.readFile(sidecarPath, "utf8").catch(() => "");
+  const expectedDigest = parseSha256Sidecar(sidecarRaw);
+  if (!expectedDigest) {
+    return {
+      valid: false,
+      untrusted: true,
+      reason: "invalid SHA-256 sidecar",
+    };
+  }
+
+  const actualDigest = await sha256File(binaryPath);
+  if (!digestsEqual(actualDigest, expectedDigest)) {
+    return {
+      valid: false,
+      untrusted: true,
+      reason: "SHA-256 sidecar mismatch",
+    };
+  }
+
+  return { valid: true, untrusted: false, reason: "ok" };
+}
+
 export async function installStagedBinary(
   stagedBinary,
   binaryPath,
-  { renameFn = fsp.rename } = {},
+  { renameFn = fsp.rename, platform = process.platform } = {},
 ) {
+  const stagedDigest = await sha256File(stagedBinary);
   try {
     await renameFn(stagedBinary, binaryPath);
+    await writeSha256Sidecar(binaryPath, stagedDigest, { platform });
     return binaryPath;
   } catch (err) {
     const code = err && typeof err === "object" ? err.code : undefined;
@@ -302,17 +412,29 @@ export async function installStagedBinary(
       throw err;
     }
 
-    const existingStat = await fsp.stat(binaryPath).catch(() => null);
-    if (!existingStat || !existingStat.isFile()) {
+    const existingStat = await fsp.lstat(binaryPath).catch(() => null);
+    if (!isTrustedRegularStat(existingStat, platform)) {
       throw err;
     }
 
-    const [stagedDigest, existingDigest] = await Promise.all([
-      sha256File(stagedBinary),
-      sha256File(binaryPath),
-    ]);
+    const existingDigest = await sha256File(binaryPath);
     if (!digestsEqual(stagedDigest, existingDigest)) {
       throw err;
+    }
+
+    const sidecarPath = `${binaryPath}.sha256`;
+    const sidecarStat = await fsp.lstat(sidecarPath).catch(() => null);
+    let sidecarMatches = false;
+    if (isTrustedRegularStat(sidecarStat, platform)) {
+      const existingSidecar = parseSha256Sidecar(
+        await fsp.readFile(sidecarPath, "utf8").catch(() => ""),
+      );
+      sidecarMatches = Boolean(
+        existingSidecar && digestsEqual(existingSidecar, stagedDigest),
+      );
+    }
+    if (!sidecarMatches) {
+      await writeSha256Sidecar(binaryPath, stagedDigest, { platform });
     }
 
     await fsp.rm(stagedBinary, { force: true });
@@ -344,11 +466,20 @@ export function findOnPath({
 
     const candidate = path.join(dir, binaryName);
     try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) {
+      const linkStat = fs.lstatSync(candidate);
+      if (!linkStat.isFile() && !linkStat.isSymbolicLink()) {
+        continue;
+      }
+      const targetStat = linkStat.isSymbolicLink()
+        ? fs.statSync(candidate)
+        : linkStat;
+      if (!targetStat.isFile()) {
         continue;
       }
       if (platform !== "win32") {
+        if (process.platform !== "win32" && (targetStat.mode & 0o022) !== 0) {
+          continue;
+        }
         fs.accessSync(candidate, fs.constants.X_OK);
       }
       return candidate;
@@ -527,33 +658,49 @@ export async function ensureBinary({
   platform = process.platform,
   arch = process.arch,
   version,
+  manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
+  fetchImpl = fetch,
 } = {}) {
   if (Object.hasOwn(env, "AGY_LAZY_BIN")) {
     const override = env.AGY_LAZY_BIN?.trim() ?? "";
     if (!override) {
       throw new Error("AGY_LAZY_BIN is set but empty.");
     }
-    const stat = await fsp.stat(override).catch(() => null);
-    if (!stat || !stat.isFile()) {
+    const linkStat = await fsp.lstat(override).catch(() => null);
+    if (!linkStat || (!linkStat.isFile() && !linkStat.isSymbolicLink())) {
       throw new Error(
         `AGY_LAZY_BIN does not exist or is not a file: ${override}`,
+      );
+    }
+    const targetStat = linkStat.isSymbolicLink()
+      ? await fsp.stat(override).catch(() => null)
+      : linkStat;
+    if (!targetStat || !targetStat.isFile()) {
+      throw new Error(
+        `AGY_LAZY_BIN does not exist or is not a file: ${override}`,
+      );
+    }
+    if (platform !== "win32" && (targetStat.mode & 0o022) !== 0) {
+      throw new Error(
+        `Refusing group/world-writable AGY_LAZY_BIN on POSIX: ${override}`,
       );
     }
     return override;
   }
 
   const resolvedVersion =
-    version !== undefined ? assertValidVersion(version) : readPluginVersion();
-  const fromPath = findOnPath({ env, platform });
-  if (fromPath) {
-    if (!resolvedVersion || binaryMatchesVersion(fromPath, resolvedVersion)) {
-      return fromPath;
-    }
-  }
+    version !== undefined
+      ? assertValidVersion(version)
+      : readPluginVersion(null, manifestCandidates);
   if (!resolvedVersion) {
     throw new Error(
-      `Missing or invalid plugin.json manifest (checked ${PLUGIN_MANIFEST_CANDIDATES.join(", ")}).`,
+      `Missing or invalid plugin.json manifest (checked ${manifestCandidates.join(", ")}).`,
     );
+  }
+
+  const fromPath = findOnPath({ env, platform });
+  if (fromPath && binaryMatchesVersion(fromPath, resolvedVersion)) {
+    return fromPath;
   }
 
   const targetInfo = resolveTarget({
@@ -566,9 +713,16 @@ export async function ensureBinary({
   const installDir = path.join(cacheRoot, asset.tag, targetInfo.target);
   const binaryPath = path.join(installDir, targetInfo.binaryName);
 
-  const cachedStat = await fsp.stat(binaryPath).catch(() => null);
-  if (cachedStat && cachedStat.isFile()) {
+  const cacheCheck = await verifyCachedBinary(binaryPath, platform);
+  if (cacheCheck.valid) {
     return binaryPath;
+  }
+  if (cacheCheck.untrusted) {
+    process.stderr.write(
+      `[agy-lazy] Removing untrusted cached binary (${cacheCheck.reason}): ${binaryPath}\n`,
+    );
+    await fsp.rm(binaryPath, { recursive: true, force: true });
+    await fsp.rm(`${binaryPath}.sha256`, { recursive: true, force: true });
   }
 
   await fsp.mkdir(cacheRoot, { recursive: true });
@@ -596,6 +750,7 @@ export async function ensureBinary({
       [checksumResult, archiveResult] = await Promise.allSettled([
         downloadText(asset.checksumsUrl, {
           signal: downloadController.signal,
+          fetchImpl,
         }).catch((err) => {
           downloadController.abort(err);
           throw err;
@@ -606,7 +761,7 @@ export async function ensureBinary({
           (stream) => {
             activeWriteStream = stream;
           },
-          { signal: downloadController.signal },
+          { signal: downloadController.signal, fetchImpl },
         ).catch((err) => {
           downloadController.abort(err);
           throw err;
@@ -648,14 +803,14 @@ export async function ensureBinary({
     await fsp.mkdir(installDir, { recursive: true });
     const stagedBinary = path.join(
       installDir,
-      `${targetInfo.binaryName}.tmp-${process.pid}`,
+      `${targetInfo.binaryName}.tmp-${crypto.randomBytes(12).toString("hex")}`,
     );
     await fsp.copyFile(extractedBinary, stagedBinary);
     if (!targetInfo.isWindows) {
       await fsp.chmod(stagedBinary, 0o755);
     }
     try {
-      await installStagedBinary(stagedBinary, binaryPath);
+      await installStagedBinary(stagedBinary, binaryPath, { platform });
     } catch (err) {
       await fsp.rm(stagedBinary, { force: true });
       throw err;
@@ -883,14 +1038,45 @@ function createPersistentLineBus(stdin, onOverflow = null) {
   };
 }
 
-async function loadHmrModule(hmrModulePath, seq) {
+export async function loadHmrModule(
+  hmrModulePath,
+  seq,
+  {
+    allowedDir = path.join(PLUGIN_ROOT, "scripts"),
+    platform = process.platform,
+  } = {},
+) {
   const resolved = path.resolve(hmrModulePath);
-  const stat = await fsp.stat(resolved);
+  const stat = await fsp.lstat(resolved);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink HMR module: ${resolved}`);
+  }
   if (!stat.isFile()) {
     throw new Error(`HMR module is not a file: ${resolved}`);
   }
+  if (platform !== "win32" && (stat.mode & 0o022) !== 0) {
+    throw new Error(`Refusing group/world-writable HMR module: ${resolved}`);
+  }
+
+  const [realModule, realScriptsDir] = await Promise.all([
+    fsp.realpath(resolved),
+    fsp.realpath(allowedDir),
+  ]);
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const normModule = platform === "win32" ? realModule.toLowerCase() : realModule;
+  const normDir =
+    platform === "win32" ? realScriptsDir.toLowerCase() : realScriptsDir;
+  const dirPrefix = normDir.endsWith(pathMod.sep)
+    ? normDir
+    : `${normDir}${pathMod.sep}`;
+  if (!normModule.startsWith(dirPrefix)) {
+    throw new Error(
+      `Refusing HMR module outside scripts directory (${realScriptsDir}): ${realModule}`,
+    );
+  }
+
   const versionTag = `${stat.mtimeMs}-${seq}`;
-  const moduleUrl = `${pathToFileURL(resolved).href}?v=${encodeURIComponent(versionTag)}`;
+  const moduleUrl = `${pathToFileURL(realModule).href}?v=${encodeURIComponent(versionTag)}`;
   const mod = await import(moduleUrl);
   if (!mod || typeof mod.runHmrSession !== "function") {
     throw new Error(
@@ -909,6 +1095,7 @@ async function loadHmrModule(hmrModulePath, seq) {
 export async function runFixedLoader({
   args = [],
   hmrModulePath = DEFAULT_HMR_MODULE_PATH,
+  hmrAllowedDir = path.join(PLUGIN_ROOT, "scripts"),
   resolveBinary = () => ensureBinary(),
   spawnChild = (bin, spawnArgs) =>
     spawn(bin, spawnArgs, {
@@ -937,7 +1124,10 @@ export async function runFixedLoader({
   };
 
   let seq = 1;
-  let loaded = await loadHmrModule(hmrModulePath, seq);
+  let loaded = await loadHmrModule(hmrModulePath, seq, {
+    allowedDir: hmrAllowedDir,
+    platform,
+  });
   let currentMod = loaded.mod;
   const lineBus = createPersistentLineBus(stdin, logStderr);
 
@@ -1064,7 +1254,10 @@ export async function runFixedLoader({
       const targetStamp = result.targetStamp ?? null;
       seq += 1;
       try {
-        loaded = await loadHmrModule(hmrModulePath, seq);
+        loaded = await loadHmrModule(hmrModulePath, seq, {
+          allowedDir: hmrAllowedDir,
+          platform,
+        });
         currentMod = loaded.mod;
         handoffState.loadedHmrStamp = loaded.stamp;
         handoffState.failedHmrStamp = null;

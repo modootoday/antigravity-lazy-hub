@@ -39,11 +39,20 @@ function findOnPathStandalone({
 
     const candidate = path.join(dir, binaryName);
     try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) {
+      const linkStat = fs.lstatSync(candidate);
+      if (!linkStat.isFile() && !linkStat.isSymbolicLink()) {
+        continue;
+      }
+      const targetStat = linkStat.isSymbolicLink()
+        ? fs.statSync(candidate)
+        : linkStat;
+      if (!targetStat.isFile()) {
         continue;
       }
       if (platform !== "win32") {
+        if (process.platform !== "win32" && (targetStat.mode & 0o022) !== 0) {
+          continue;
+        }
         fs.accessSync(candidate, fs.constants.X_OK);
       }
       return candidate;

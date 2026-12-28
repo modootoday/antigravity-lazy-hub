@@ -1,12 +1,12 @@
 # `agy-lazy` Tool & Skill Routing Rule
 
-Use the 3 unified `agy-lazy` meta-tools for non-pinned skills (`SKILL.md`) and MCP tools:
+Use the 3 `agy-lazy` meta-tools for non-pinned skills (`SKILL.md`) and MCP tools:
 
-1. **Discover First (`lazy_find`):** Before answering domain-specific tasks (cloud/Firebase/Cloudflare/GCP, UI/design/Stitch/frontend/React/Next.js, mobile/Android, media/video/image/Gemini API, browser automation/DevTools/Cua, Git/Arks stacked PRs, security/testing/code review) with generic advice or ad-hoc commands, ALWAYS call `lazy_find` first using concise English keywords (even if the user wrote in Korean or another language). Pass `include_schema: true` for one-shot search + stripped schema (skips `lazy_inspect`). Follow `next_cursor` when `truncated` is `true`.
-2. **Inspect (`lazy_inspect`):** Fetch the full MCP `input_schema` or `SKILL.md` runbook for an `id` when `include_schema` was omitted or truncated.
+1. **Discover (`lazy_find`):** Before domain tasks (cloud/DB, UI, mobile, media/Gemini, browser/Cua, Git/Arks, security/testing), call `lazy_find` with concise English keywords. Pass `include_schema: true` to skip `lazy_inspect`; follow `next_cursor` if `truncated: true`.
+2. **Inspect (`lazy_inspect`):** Fetch full `input_schema` or `SKILL.md` for `id` when omitted/truncated. Pass `resource` to `lazy_inspect` (or use MCP `resources/read`) for skill companion files (`references/*`, `flows/*`, etc.).
 3. **Execute (`lazy_call`):**
-   - Single call: pass `id` and validated `arguments`; pass the active workspace path in `cwd` when calling workspace-scoped stdio MCP tools (such as `arks` or repo-local tools). Use `select` (dot-paths, `[]`) and `max_result_chars` for compact OutputGuard responses. Respect `retryable` in error envelopes.
-   - Multi-tool batch: pass `pipeline` (sandboxed Lua 5.4 script calling `call(id, args)`) without `id`/`arguments` (mutually exclusive).
-4. **Plugin Management:** Install and absorb external plugins in one step via `agy-lazy plugin install <target>`. When `SessionStart` reports unabsorbed drift, never auto-mutate; run `agy-lazy sync --scope global --index` only when the user asks to absorb/sync.
+   - Single: pass `id` + `arguments`; set `cwd` for workspace stdio tools (`arks`). Use `select` (`[]`), `max_result_chars`, and respect `retryable`.
+   - Batch: pass `pipeline` (Lua 5.4 calling `call(id, args)`), mutually exclusive with `id`/`arguments`.
+4. **Plugin Sync:** Run `agy-lazy plugin install <target>` to install + absorb. On `SessionStart` drift, never auto-mutate; run `agy-lazy sync --scope global --index` only when asked.
 
-Pinned skills and tools remain directly available in context; call them natively without extra meta-tool hops.
+Pinned skills/tools remain direct in context; call natively.

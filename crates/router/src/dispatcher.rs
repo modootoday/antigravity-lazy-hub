@@ -5,9 +5,10 @@ use crate::output_guard::{truncate_chars, OutputGuard};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogIndexPort, CatalogItemKind, ErrorCode, ErrorEnvelope, LazyCallInput,
     LazyCallOutput, LazyFindInput, LazyFindOutput, LazyFindResultItem, LazyInspectInput,
-    LazyInspectOutput, McpServerConfig, McpTransportPort, PinTier, SkillCallContent,
-    TelemetryEvent, TelemetrySinkPort, MAX_CALL_TIMEOUT_MS, MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN,
-    MAX_INSPECT_MAX_CHARS, MAX_SUMMARY_CHARS, MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
+    LazyInspectOutput, McpServerConfig, McpTransportPort, NoopSkillResourcePort, PinTier,
+    SkillCallContent, SkillResourcePort, TelemetryEvent, TelemetrySinkPort, MAX_CALL_TIMEOUT_MS,
+    MAX_FIND_LIMIT, MAX_FIND_QUERY_LEN, MAX_INSPECT_MAX_CHARS, MAX_SUMMARY_CHARS,
+    MIN_CALL_TIMEOUT_MS, MIN_INSPECT_MAX_CHARS,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -41,6 +42,7 @@ pub struct MetaToolRouter {
     catalog: Arc<dyn CatalogIndexPort>,
     transport: Arc<dyn McpTransportPort>,
     telemetry: Arc<dyn TelemetrySinkPort>,
+    skill_resources: Arc<dyn SkillResourcePort>,
     servers: RwLock<BTreeMap<String, McpServerConfig>>,
     default_call_timeout_ms: u64,
     output_guard: OutputGuard,
@@ -63,11 +65,17 @@ impl MetaToolRouter {
             catalog,
             transport,
             telemetry,
+            skill_resources: Arc::new(NoopSkillResourcePort),
             servers: RwLock::new(server_map),
             default_call_timeout_ms,
             output_guard: OutputGuard::default(),
             pipeline_runner: None,
         }
+    }
+
+    pub fn with_skill_resources(mut self, store: Arc<dyn SkillResourcePort>) -> Self {
+        self.skill_resources = store;
+        self
     }
 
     pub fn with_output_guard(mut self, output_guard: OutputGuard) -> Self {
@@ -271,44 +279,83 @@ impl MetaToolRouter {
         }
 
         let source = non_empty_option(item.source);
-        let output = match item.kind {
-            CatalogItemKind::Skill => {
-                let raw_body = item.skill_body.unwrap_or_default();
-                let (body, truncated) = truncate_chars(&raw_body, input.max_chars);
-                let estimated_tokens = estimate_str_tokens(&body);
-                LazyInspectOutput {
-                    id: item.id,
-                    kind: CatalogItemKind::Skill,
-                    name: item.name,
-                    source,
-                    description: item.description,
-                    input_schema: None,
-                    skill_body: Some(body),
-                    references: Some(item.references),
-                    truncated,
-                    estimated_tokens: Some(estimated_tokens),
-                }
+        let output = if let Some(rel_path) = input.resource {
+            if item.kind != CatalogItemKind::Skill {
+                return Err(AgyLazyError::new(
+                    ErrorCode::SchemaInvalid,
+                    format!(
+                        "resource parameter is only valid for skill items, got '{}'",
+                        item.id
+                    ),
+                ));
             }
-            CatalogItemKind::McpTool => {
-                let mut schema_val = item
-                    .input_schema
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                if !input.include_examples {
-                    strip_schema_examples(&mut schema_val);
+            validate_skill_resource_rel_path(&rel_path)?;
+            let bytes = self
+                .skill_resources
+                .read_skill_resource(&item.id, &rel_path)?;
+            let raw_text = String::from_utf8(bytes).map_err(|_| {
+                AgyLazyError::new(
+                    ErrorCode::SchemaInvalid,
+                    format!(
+                        "skill resource '{rel_path}' for '{}' is binary/non-UTF-8; binary companion resources must be fetched via MCP resources/read or kept unvaulted",
+                        item.id
+                    ),
+                )
+            })?;
+            let (text, truncated) = truncate_chars(&raw_text, input.max_chars);
+            let estimated_tokens = estimate_str_tokens(&text);
+            LazyInspectOutput {
+                id: item.id,
+                kind: CatalogItemKind::Skill,
+                name: item.name,
+                source,
+                description: item.description,
+                input_schema: None,
+                skill_body: Some(text),
+                references: Some(vec![rel_path]),
+                truncated,
+                estimated_tokens: Some(estimated_tokens),
+            }
+        } else {
+            match item.kind {
+                CatalogItemKind::Skill => {
+                    let raw_body = item.skill_body.unwrap_or_default();
+                    let (body, truncated) = truncate_chars(&raw_body, input.max_chars);
+                    let estimated_tokens = estimate_str_tokens(&body);
+                    LazyInspectOutput {
+                        id: item.id,
+                        kind: CatalogItemKind::Skill,
+                        name: item.name,
+                        source,
+                        description: item.description,
+                        input_schema: None,
+                        skill_body: Some(body),
+                        references: Some(item.references),
+                        truncated,
+                        estimated_tokens: Some(estimated_tokens),
+                    }
                 }
-                let (schema_map, truncated, est_tokens) =
-                    bound_json_object(schema_val, input.max_chars);
-                LazyInspectOutput {
-                    id: item.id,
-                    kind: CatalogItemKind::McpTool,
-                    name: item.name,
-                    source,
-                    description: item.description,
-                    input_schema: Some(schema_map),
-                    skill_body: None,
-                    references: None,
-                    truncated,
-                    estimated_tokens: Some(est_tokens),
+                CatalogItemKind::McpTool => {
+                    let mut schema_val = item
+                        .input_schema
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if !input.include_examples {
+                        strip_schema_examples(&mut schema_val);
+                    }
+                    let (schema_map, truncated, est_tokens) =
+                        bound_json_object(schema_val, input.max_chars);
+                    LazyInspectOutput {
+                        id: item.id,
+                        kind: CatalogItemKind::McpTool,
+                        name: item.name,
+                        source,
+                        description: item.description,
+                        input_schema: Some(schema_map),
+                        skill_body: None,
+                        references: None,
+                        truncated,
+                        estimated_tokens: Some(est_tokens),
+                    }
                 }
             }
         };
@@ -596,30 +643,57 @@ impl MetaToolRouter {
                     .await
                 {
                     Ok(outcome) => {
-                        match self.output_guard.apply(
-                            &item.id,
-                            outcome.content,
+                        let tool_err_message = outcome
+                            .is_error
+                            .then(|| extract_mcp_tool_error_message(&outcome.content));
+                        match self.output_guard.apply_mcp_result(
+                            &outcome.content,
                             input.select.as_deref(),
                             input.max_result_chars,
+                            &item.id,
                         ) {
                             Ok(guarded) => {
-                                self.record_call_event(
-                                    &item.id,
-                                    outcome.latency_ms,
-                                    outcome.spawned_cold,
-                                    true,
-                                );
-                                LazyCallOutput {
-                                    ok: true,
-                                    id: item.id,
-                                    kind: CatalogItemKind::McpTool,
-                                    content: Some(guarded.content),
-                                    error: None,
-                                    latency_ms: outcome.latency_ms,
-                                    spawned_cold: Some(outcome.spawned_cold),
-                                    truncated: guarded.truncated,
-                                    offloaded_path: guarded.offloaded_path,
-                                    original_chars: guarded.original_chars,
+                                if let Some(err_msg) = tool_err_message {
+                                    self.record_call_event(
+                                        &item.id,
+                                        outcome.latency_ms,
+                                        outcome.spawned_cold,
+                                        false,
+                                    );
+                                    LazyCallOutput {
+                                        ok: false,
+                                        id: item.id,
+                                        kind: CatalogItemKind::McpTool,
+                                        content: Some(guarded.content),
+                                        error: Some(ErrorEnvelope::new(
+                                            ErrorCode::RouterToolError,
+                                            err_msg,
+                                        )),
+                                        latency_ms: outcome.latency_ms,
+                                        spawned_cold: Some(outcome.spawned_cold),
+                                        truncated: guarded.truncated,
+                                        offloaded_path: guarded.offloaded_path,
+                                        original_chars: guarded.original_chars,
+                                    }
+                                } else {
+                                    self.record_call_event(
+                                        &item.id,
+                                        outcome.latency_ms,
+                                        outcome.spawned_cold,
+                                        true,
+                                    );
+                                    LazyCallOutput {
+                                        ok: true,
+                                        id: item.id,
+                                        kind: CatalogItemKind::McpTool,
+                                        content: Some(guarded.content),
+                                        error: None,
+                                        latency_ms: outcome.latency_ms,
+                                        spawned_cold: Some(outcome.spawned_cold),
+                                        truncated: guarded.truncated,
+                                        offloaded_path: guarded.offloaded_path,
+                                        original_chars: guarded.original_chars,
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -741,6 +815,47 @@ fn validate_inspect_input(input: &LazyInspectInput) -> Result<(), AgyLazyError> 
         ));
     }
     Ok(())
+}
+
+fn validate_skill_resource_rel_path(rel_path: &str) -> Result<(), AgyLazyError> {
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains(':')
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::SchemaInvalid,
+            format!("invalid skill resource path '{rel_path}'"),
+        ));
+    }
+    for segment in rel_path.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(AgyLazyError::new(
+                ErrorCode::SchemaInvalid,
+                format!("invalid segment in skill resource path '{rel_path}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_mcp_tool_error_message(result: &Value) -> String {
+    const MAX_TOOL_ERR_CHARS: usize = 500;
+    if let Some(blocks) = result.get("content").and_then(Value::as_array) {
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            let joined = texts.join("\n");
+            return truncate_chars(&joined, MAX_TOOL_ERR_CHARS).0;
+        }
+    }
+    "downstream MCP tool returned isError: true".to_string()
 }
 
 fn parse_input<T: serde::de::DeserializeOwned>(
@@ -965,6 +1080,7 @@ mod tests {
                 }),
                 latency_ms: 4,
                 spawned_cold: !was_spawned,
+                is_error: false,
             })
         }
 
@@ -1096,6 +1212,7 @@ mod tests {
                 id: "mcp:demo-mcp/echo".to_string(),
                 include_examples: false,
                 max_chars: 1024,
+                resource: None,
             })
             .expect("inspect tool");
         let schema_str = serde_json::to_string(&inspected_tool.input_schema).unwrap();
@@ -1108,6 +1225,7 @@ mod tests {
                 id: "mcp:demo-mcp/echo".to_string(),
                 include_examples: true,
                 max_chars: 1024,
+                resource: None,
             })
             .expect("inspect with examples");
         let schema_with_ex =
@@ -1119,6 +1237,7 @@ mod tests {
                 id: "skill:demo/deploy".to_string(),
                 include_examples: false,
                 max_chars: 256,
+                resource: None,
             })
             .expect("inspect truncated skill");
         assert!(inspected_skill.truncated);
@@ -1670,6 +1789,224 @@ mod tests {
                 .await;
             assert!(!out.ok);
             assert_eq!(out.error.unwrap().code, ErrorCode::SchemaInvalid);
+        }
+    }
+
+    struct MockSkillResourceStore {
+        files: BTreeMap<(String, String), Vec<u8>>,
+    }
+
+    impl SkillResourcePort for MockSkillResourceStore {
+        fn read_skill_resource(
+            &self,
+            skill_id: &str,
+            rel_path: &str,
+        ) -> Result<Vec<u8>, AgyLazyError> {
+            self.files
+                .get(&(skill_id.to_string(), rel_path.to_string()))
+                .cloned()
+                .ok_or_else(|| {
+                    AgyLazyError::new(
+                        ErrorCode::RouterNotFound,
+                        format!("resource '{rel_path}' not found for '{skill_id}'"),
+                    )
+                })
+        }
+
+        fn list_skill_resources(&self, skill_id: &str) -> Vec<String> {
+            self.files
+                .keys()
+                .filter(|(id, _)| id == skill_id)
+                .map(|(_, path)| path.clone())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn inspect_skill_resource_reads_truncates_and_rejects_binary_traversal_and_mcp_tool() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            (
+                "skill:demo/deploy".to_string(),
+                "references/checklist.md".to_string(),
+            ),
+            "Step 1: Verify health\n".repeat(30).into_bytes(),
+        );
+        files.insert(
+            (
+                "skill:demo/deploy".to_string(),
+                "assets/logo.png".to_string(),
+            ),
+            vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00],
+        );
+
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(fixture_items())),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![fixture_server()],
+            30_000,
+        )
+        .with_skill_resources(Arc::new(MockSkillResourceStore { files }));
+
+        // Text read + truncation.
+        let ok = router
+            .inspect(LazyInspectInput {
+                id: "skill:demo/deploy".to_string(),
+                include_examples: false,
+                max_chars: 256,
+                resource: Some("references/checklist.md".to_string()),
+            })
+            .expect("resource read ok");
+        assert!(ok.truncated);
+        assert_eq!(ok.skill_body.as_deref().unwrap().chars().count(), 256);
+        assert_eq!(
+            ok.references.as_deref(),
+            Some(&["references/checklist.md".to_string()][..])
+        );
+        assert!(ok.estimated_tokens.is_some());
+
+        // Binary resource rejected with SchemaInvalid explaining MCP resources/read.
+        let bin_err = router
+            .inspect(LazyInspectInput {
+                id: "skill:demo/deploy".to_string(),
+                include_examples: false,
+                max_chars: 1024,
+                resource: Some("assets/logo.png".to_string()),
+            })
+            .expect_err("binary resource must fail");
+        assert_eq!(bin_err.code, ErrorCode::SchemaInvalid);
+        assert!(bin_err.message.contains("resources/read"));
+
+        // Path traversal / invalid relative paths rejected.
+        for bad in [
+            "",
+            "../secret.txt",
+            "references/../secret.txt",
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "C:drive.txt",
+            "references//checklist.md",
+            "references/./checklist.md",
+            "bad\0null.txt",
+        ] {
+            let err = router
+                .inspect(LazyInspectInput {
+                    id: "skill:demo/deploy".to_string(),
+                    include_examples: false,
+                    max_chars: 1024,
+                    resource: Some(bad.to_string()),
+                })
+                .expect_err("bad rel_path must fail");
+            assert_eq!(err.code, ErrorCode::SchemaInvalid, "failed for '{bad}'");
+        }
+
+        // MCP tool rejected when resource is passed.
+        let tool_err = router
+            .inspect(LazyInspectInput {
+                id: "mcp:demo-mcp/echo".to_string(),
+                include_examples: false,
+                max_chars: 1024,
+                resource: Some("references/checklist.md".to_string()),
+            })
+            .expect_err("mcp tool with resource must fail");
+        assert_eq!(tool_err.code, ErrorCode::SchemaInvalid);
+    }
+
+    struct ErrorOutcomeTransport {
+        outcome: McpCallOutcome,
+    }
+
+    #[async_trait]
+    impl McpTransportPort for ErrorOutcomeTransport {
+        async fn list_tools(
+            &self,
+            _server: &McpServerConfig,
+            _timeout_ms: u64,
+        ) -> Result<Vec<McpToolDescriptor>, AgyLazyError> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _server: &McpServerConfig,
+            _tool_name: &str,
+            _arguments: Value,
+            _timeout_ms: u64,
+            _cwd: Option<&std::path::Path>,
+        ) -> Result<McpCallOutcome, AgyLazyError> {
+            Ok(self.outcome.clone())
+        }
+
+        async fn shutdown_idle(&self) -> usize {
+            0
+        }
+
+        async fn shutdown_all(&self) {}
+    }
+
+    #[tokio::test]
+    async fn call_propagates_mcp_is_error_with_router_tool_error_and_telemetry_false() {
+        let telemetry = Arc::new(MockTelemetry::default());
+        let transport = Arc::new(ErrorOutcomeTransport {
+            outcome: McpCallOutcome {
+                content: json!({
+                    "isError": true,
+                    "content": [
+                        {"type": "text", "text": "rate limit exceeded on upstream API"}
+                    ]
+                }),
+                latency_ms: 17,
+                spawned_cold: true,
+                is_error: true,
+            },
+        });
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(fixture_items())),
+            transport,
+            telemetry.clone(),
+            vec![fixture_server()],
+            30_000,
+        );
+
+        let out = router
+            .call(LazyCallInput {
+                id: Some("mcp:demo-mcp/echo".to_string()),
+                arguments: Some(Map::new()),
+                cwd: None,
+                pipeline: None,
+                select: None,
+                max_result_chars: None,
+                timeout_ms: 5_000,
+            })
+            .await;
+
+        assert!(!out.ok);
+        assert_eq!(out.latency_ms, 17);
+        assert_eq!(out.spawned_cold, Some(true));
+        assert!(out.content.is_some());
+        assert_eq!(out.content.as_ref().unwrap()["isError"], true);
+        let err = out.error.expect("RouterToolError envelope");
+        assert_eq!(err.code, ErrorCode::RouterToolError);
+        assert!(!err.retryable);
+        assert!(err.message.contains("rate limit exceeded"));
+
+        let events = telemetry.load_events().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TelemetryEvent::Call {
+                id,
+                latency_ms,
+                spawned_cold,
+                ok,
+                ..
+            } => {
+                assert_eq!(id, "mcp:demo-mcp/echo");
+                assert_eq!(*latency_ms, 17);
+                assert!(*spawned_cold);
+                assert!(!ok);
+            }
+            other => panic!("unexpected telemetry event: {other:?}"),
         }
     }
 }

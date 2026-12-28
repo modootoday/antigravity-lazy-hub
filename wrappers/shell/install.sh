@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.1.2"
+DEFAULT_VERSION="0.2.0"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
@@ -53,7 +53,7 @@ download() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 120 "$url" -o "$out"
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
     if wget --help 2>&1 | grep -q -- '--https-only'; then
       wget -qO "$out" --https-only --timeout=120 "$url"
@@ -144,7 +144,7 @@ bin_src="${tmp_dir}/${dir_name}/agy-lazy"
 [ -f "$bin_src" ] || fail "archive missing '${dir_name}/agy-lazy'"
 
 mkdir -p "$INSTALL_DIR"
-staged_path="${INSTALL_DIR}/.agy-lazy.new.$$"
+staged_path="$(mktemp "${INSTALL_DIR}/.agy-lazy.new.XXXXXXXXXX")"
 if command -v install >/dev/null 2>&1; then
   install -m 0755 "$bin_src" "$staged_path"
 else
@@ -173,7 +173,7 @@ if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plu
       dst_file="${PLUGIN_DIR}/${rel_file}"
       dst_parent="$(dirname "$dst_file")"
       mkdir -p "$dst_parent"
-      tmp_plugin="${dst_parent}/.agy-lazy-upd.$$"
+      tmp_plugin="$(mktemp "${dst_parent}/.agy-lazy-upd.XXXXXXXXXX")"
       cp "$src_file" "$tmp_plugin"
       case "$rel_file" in
         scripts/*.mjs) chmod 0755 "$tmp_plugin" ;;

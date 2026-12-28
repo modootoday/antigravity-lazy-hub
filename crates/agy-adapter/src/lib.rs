@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod integrity;
+pub mod lock;
 pub mod projection;
 pub mod protection;
 pub mod vault;

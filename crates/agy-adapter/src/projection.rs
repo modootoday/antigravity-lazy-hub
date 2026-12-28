@@ -656,41 +656,68 @@ fn merge_global_config(
 }
 
 const CATALOG_INDEX_MAX_CHARS: usize = 2200;
+const CATALOG_INDEX_MCP_BUDGET_WITH_SKILLS: usize = 480;
 
 /// Renders a compact, deterministic `always_on` catalog hint rule (`<= 2,200 chars`)
 /// so the LLM knows which lazy-loaded plugin domains and proxied MCP servers are
 /// available behind `lazy_find` without restoring full static prompt bloat.
 pub(crate) fn render_catalog_index_markdown(
     plan: &ProjectionPlan,
-    effective_keep_servers: &BTreeSet<String>,
+    keep_server_names: &BTreeSet<String>,
+    effective_disable_plugins: &[String],
 ) -> Vec<u8> {
+    let mut omit_skill_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut omit_skill_keys: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    for item in &plan.pinned_items {
+        if item.kind == CatalogItemKind::Skill
+            && matches!(item.tier, PinTier::Pinned | PinTier::Excluded)
+        {
+            omit_skill_ids.insert(item.id.as_str());
+            let owner = extract_source_plugin(&item.source).map(str::to_string);
+            omit_skill_keys.insert((owner, item.name.trim().to_string()));
+        }
+    }
+
     let mut skills_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in &plan.inventory.skills {
-        if item.name.trim().is_empty() {
+        let name = item.name.trim();
+        if name.is_empty() || omit_skill_ids.contains(item.id.as_str()) {
             continue;
         }
-        let owner = extract_source_plugin(&item.source)
-            .unwrap_or("direct")
-            .to_string();
+        let owner_opt = extract_source_plugin(&item.source);
+        if omit_skill_keys.contains(&(owner_opt.map(str::to_string), name.to_string())) {
+            continue;
+        }
+        let owner = owner_opt.unwrap_or("direct").to_string();
         skills_by_owner
             .entry(owner)
             .or_default()
-            .insert(item.name.clone());
+            .insert(name.to_string());
     }
     for vaulted in &plan.inventory.vaulted_skills {
+        let name = vaulted.name.trim();
+        if name.is_empty() {
+            continue;
+        }
         let norm = vaulted.source_rel_path.replace('\\', "/");
-        let owner = norm
+        let owner_opt = norm
             .strip_prefix("plugins/")
             .and_then(|rest| rest.split('/').next())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("direct")
-            .to_string();
-        if !vaulted.name.trim().is_empty() {
-            skills_by_owner
-                .entry(owner)
-                .or_default()
-                .insert(vaulted.name.clone());
+            .filter(|s| !s.trim().is_empty());
+        let expected_id = match owner_opt {
+            Some(p) => format!("skill:{p}:{name}"),
+            None => format!("skill:{name}"),
+        };
+        if omit_skill_ids.contains(expected_id.as_str())
+            || omit_skill_keys.contains(&(owner_opt.map(str::to_string), name.to_string()))
+        {
+            continue;
         }
+        let owner = owner_opt.unwrap_or("direct").to_string();
+        skills_by_owner
+            .entry(owner)
+            .or_default()
+            .insert(name.to_string());
     }
     for link in &plan.inventory.vaulted_links {
         let leaf = link
@@ -701,25 +728,60 @@ pub(crate) fn render_catalog_index_markdown(
             .unwrap_or("")
             .trim()
             .to_string();
-        if !leaf.is_empty() {
-            skills_by_owner
-                .entry("direct".to_string())
-                .or_default()
-                .insert(leaf);
+        if leaf.is_empty() {
+            continue;
         }
+        let expected_id = format!("skill:{leaf}");
+        if omit_skill_ids.contains(expected_id.as_str())
+            || omit_skill_keys.contains(&(None, leaf.clone()))
+        {
+            continue;
+        }
+        skills_by_owner
+            .entry("direct".to_string())
+            .or_default()
+            .insert(leaf);
     }
+
+    let whitelisted_names: BTreeSet<&str> = plan
+        .whitelisted_servers
+        .iter()
+        .map(|w| w.server_name.as_str())
+        .collect();
+    let is_kept_or_self = |name: &str| -> bool {
+        name.is_empty()
+            || name.eq_ignore_ascii_case("agy-lazy")
+            || name.eq_ignore_ascii_case("agy-lazy_hub")
+            || name == plan.meta_server.name
+            || keep_server_names.contains(name)
+            || whitelisted_names.contains(name)
+    };
 
     let mut proxied_servers: BTreeSet<String> = BTreeSet::new();
     for srv in &plan.inventory.servers {
         let name = srv.name.trim();
-        if name.is_empty()
-            || name.eq_ignore_ascii_case("agy-lazy")
-            || name.eq_ignore_ascii_case("agy-lazy_hub")
-            || effective_keep_servers.contains(name)
-        {
-            continue;
+        if !is_kept_or_self(name) {
+            proxied_servers.insert(name.to_string());
         }
-        proxied_servers.insert(name.to_string());
+    }
+    if plan.protection.proxy_plugin_mcp_servers {
+        let disabled: BTreeSet<&str> = effective_disable_plugins
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for target in &plan.proxy_plugin_mcp_targets {
+            if target.plugin_name.eq_ignore_ascii_case("agy-lazy")
+                || disabled.contains(target.plugin_name.as_str())
+            {
+                continue;
+            }
+            for srv_name in &target.server_names {
+                let name = srv_name.trim();
+                if !is_kept_or_self(name) {
+                    proxied_servers.insert(name.to_string());
+                }
+            }
+        }
     }
 
     let mut out = String::from(
@@ -727,40 +789,105 @@ pub(crate) fn render_catalog_index_markdown(
     );
 
     if !proxied_servers.is_empty() {
+        let remaining_total = CATALOG_INDEX_MAX_CHARS.saturating_sub(out.chars().count());
+        let mcp_budget = if skills_by_owner.is_empty() {
+            remaining_total
+        } else {
+            remaining_total.min(CATALOG_INDEX_MCP_BUDGET_WITH_SKILLS)
+        };
         let list: Vec<&str> = proxied_servers.iter().map(String::as_str).collect();
-        out.push_str(&format!("- **Proxied MCPs:** {}\n", list.join(", ")));
+        out.push_str(&format_proxied_mcp_line(&list, mcp_budget));
     }
 
     if !skills_by_owner.is_empty() {
-        out.push_str("- **Skills by source:**\n");
         let owners: Vec<(String, BTreeSet<String>)> = skills_by_owner.into_iter().collect();
-        let total_owners = owners.len();
-        for (idx, (owner, names)) in owners.into_iter().enumerate() {
-            let names_vec: Vec<&str> = names.iter().map(String::as_str).collect();
-            let preview_limit = 6usize;
-            let line = if names_vec.len() > preview_limit {
-                format!(
-                    "  - `{owner}`: {}, +{} more\n",
-                    names_vec[..preview_limit].join(", "),
-                    names_vec.len() - preview_limit
-                )
-            } else {
-                format!("  - `{owner}`: {}\n", names_vec.join(", "))
-            };
-            let reserve = 48usize;
-            if out.chars().count() + line.chars().count() + reserve > CATALOG_INDEX_MAX_CHARS {
-                let remaining = total_owners - idx;
-                out.push_str(&format!("  - ... (+{remaining} more sources)\n"));
+        let remaining = CATALOG_INDEX_MAX_CHARS.saturating_sub(out.chars().count());
+        let mut chosen_section: Option<String> = None;
+
+        for preview_limit in [6usize, 4, 3, 2, 1] {
+            let candidate = format_skills_by_source_expanded(&owners, preview_limit);
+            if candidate.chars().count() <= remaining {
+                chosen_section = Some(candidate);
                 break;
             }
-            out.push_str(&line);
         }
+
+        let section =
+            chosen_section.unwrap_or_else(|| format_skills_by_source_compact(&owners, remaining));
+        out.push_str(&section);
     }
 
-    if out.chars().count() > CATALOG_INDEX_MAX_CHARS {
-        let mut clipped: String = out.chars().take(CATALOG_INDEX_MAX_CHARS - 1).collect();
-        clipped.push('\n');
-        out = clipped;
-    }
     out.into_bytes()
+}
+
+fn format_proxied_mcp_line(servers: &[&str], max_chars: usize) -> String {
+    let prefix = "- **Proxied MCPs:** ";
+    let full = format!("{prefix}{}\n", servers.join(", "));
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    for count in (1..servers.len()).rev() {
+        let omitted = servers.len() - count;
+        let candidate = format!("{prefix}{}, +{omitted} more\n", servers[..count].join(", "));
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    let summary = format!("{prefix}{} server(s)\n", servers.len());
+    if summary.chars().count() <= max_chars {
+        summary
+    } else {
+        String::new()
+    }
+}
+
+fn format_skills_by_source_expanded(
+    owners: &[(String, BTreeSet<String>)],
+    preview_limit: usize,
+) -> String {
+    let mut section = String::from("- **Skills by source:**\n");
+    for (owner, names) in owners {
+        let names_vec: Vec<&str> = names.iter().map(String::as_str).collect();
+        if names_vec.len() > preview_limit {
+            section.push_str(&format!(
+                "  - `{owner}`: {}, +{} more\n",
+                names_vec[..preview_limit].join(", "),
+                names_vec.len() - preview_limit
+            ));
+        } else {
+            section.push_str(&format!("  - `{owner}`: {}\n", names_vec.join(", ")));
+        }
+    }
+    section
+}
+
+fn format_skills_by_source_compact(
+    owners: &[(String, BTreeSet<String>)],
+    max_chars: usize,
+) -> String {
+    let prefix = "- **Skills by source:** ";
+    let tokens: Vec<String> = owners
+        .iter()
+        .map(|(owner, names)| format!("`{owner}`({})", names.len()))
+        .collect();
+    let full = format!("{prefix}{}\n", tokens.join(", "));
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    for count in (1..tokens.len()).rev() {
+        let omitted = tokens.len() - count;
+        let candidate = format!(
+            "{prefix}{}, +{omitted} more sources\n",
+            tokens[..count].join(", ")
+        );
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    let summary = format!("{prefix}{} source(s)\n", tokens.len());
+    if summary.chars().count() <= max_chars {
+        summary
+    } else {
+        String::new()
+    }
 }

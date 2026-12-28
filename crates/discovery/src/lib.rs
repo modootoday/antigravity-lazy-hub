@@ -28,8 +28,9 @@ pub use frontmatter::{parse_skill_markdown, SkillFrontmatter};
 pub use health::{ServerHealthStore, SERVER_HEALTH_FILENAME};
 pub use manifest::{
     parse_mcp_config, parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest,
-    ManifestFilter, ParsedMcpServer,
+    ManifestFilter, ManifestScopedRule, ParsedMcpServer,
 };
 pub use scanner::{
-    estimate_tokens, is_self_server, merge_inventory, AntigravityDiscovery, DiscoveryOptions,
+    dir_has_executable_scripts, estimate_tokens, is_self_server, merge_inventory,
+    AntigravityDiscovery, DiscoveryOptions,
 };

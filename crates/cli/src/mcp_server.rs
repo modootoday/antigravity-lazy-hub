@@ -1,7 +1,9 @@
 use crate::runtime::AppRuntime;
-use agy_lazy_contracts::{AgyLazyError, ErrorCode, McpTransportPort};
+use agy_lazy_contracts::{AgyLazyError, ErrorCode, McpTransportPort, PinTier};
 use agy_lazy_router::{canonicalize_json, ListChangedCallback};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -423,6 +425,7 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
                 json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
+                        "resources": {},
                         "tools": {
                             "listChanged": true
                         }
@@ -435,6 +438,101 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
             ))
         }
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "resources/list" => {
+            let excluded_ids: BTreeSet<&str> = app
+                .catalog_items
+                .iter()
+                .filter(|item| item.tier == PinTier::Excluded)
+                .map(|item| item.id.as_str())
+                .collect();
+            let mut sorted_skills: Vec<_> = app.skills.iter().collect();
+            sorted_skills.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut seen_ids = BTreeSet::new();
+            let mut resources = Vec::new();
+            for skill in sorted_skills {
+                if !seen_ids.insert(skill.id.as_str()) {
+                    continue;
+                }
+                if excluded_ids.contains(skill.id.as_str()) {
+                    continue;
+                }
+                let enc_id = percent_encode_component(&skill.id);
+                for rel_path in app.skill_resources.list_skill_resources(&skill.id) {
+                    let uri = format!("agy-lazy://skill/{}/{}", enc_id, encode_rel_path(&rel_path));
+                    let mime_type = guess_mime(&rel_path);
+                    resources.push(json!({
+                        "uri": uri,
+                        "name": rel_path,
+                        "mimeType": mime_type
+                    }));
+                }
+            }
+            Some(jsonrpc_ok(req_id, json!({ "resources": resources })))
+        }
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    "resources/read requires string params.uri",
+                ));
+            };
+            let (skill_id, rel_path) = match parse_skill_resource_uri(uri) {
+                Ok(parsed) => parsed,
+                Err(msg) => return Some(jsonrpc_error(req_id, -32602, msg)),
+            };
+            if !app.skills.iter().any(|s| s.id == skill_id) {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32002,
+                    format!("skill resource not found: {uri}"),
+                ));
+            }
+            if app
+                .catalog_items
+                .iter()
+                .any(|item| item.id == skill_id && item.tier == PinTier::Excluded)
+            {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32002,
+                    format!("skill resource '{skill_id}' is excluded by policy"),
+                ));
+            }
+            match app
+                .skill_resources
+                .read_skill_resource(&skill_id, &rel_path)
+            {
+                Ok(bytes) => {
+                    let mime_type = guess_mime(&rel_path);
+                    let content_entry = match String::from_utf8(bytes) {
+                        Ok(text) => json!({
+                            "uri": uri,
+                            "mimeType": mime_type,
+                            "text": text
+                        }),
+                        Err(err) => json!({
+                            "uri": uri,
+                            "mimeType": mime_type,
+                            "blob": BASE64_STANDARD.encode(err.into_bytes())
+                        }),
+                    };
+                    Some(jsonrpc_ok(req_id, json!({ "contents": [content_entry] })))
+                }
+                Err(err) => {
+                    let code = match err.code {
+                        ErrorCode::RouterNotFound => -32002,
+                        ErrorCode::SchemaInvalid => -32602,
+                        _ => -32603,
+                    };
+                    Some(jsonrpc_error(
+                        req_id,
+                        code,
+                        format!("{}: {}", err.code.as_str(), err.message),
+                    ))
+                }
+            }
+        }
         "tools/list" => {
             let tools = app.router.list_tools();
             let result = canonicalize_json(&json!({ "tools": tools }));
@@ -453,20 +551,7 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let tool_result = match app.router.dispatch_json(tool_name, arguments).await {
-                Ok(payload) => {
-                    let is_error = payload
-                        .get("ok")
-                        .and_then(Value::as_bool)
-                        .is_some_and(|ok| !ok);
-                    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                    json!({
-                        "content": [
-                            { "type": "text", "text": text }
-                        ],
-                        "structuredContent": payload,
-                        "isError": is_error
-                    })
-                }
+                Ok(payload) => build_tool_call_result(tool_name, payload),
                 Err(err) => {
                     let env = err.into_envelope();
                     let payload = serde_json::to_value(&env).unwrap_or_else(|_| json!({}));
@@ -487,6 +572,196 @@ async fn handle_message(app: &AppRuntime, msg: Value) -> Option<Value> {
             -32601,
             format!("method not found: {method}"),
         )),
+    }
+}
+
+fn build_tool_call_result(tool_name: &str, mut payload: Value) -> Value {
+    let is_error = payload
+        .get("ok")
+        .and_then(Value::as_bool)
+        .is_some_and(|ok| !ok);
+    let mut lifted_blocks: Vec<Value> = Vec::new();
+    let mut lifted_meta: Option<Value> = None;
+
+    if tool_name == "lazy_call" {
+        if let Some(inner_obj) = payload.get_mut("content").and_then(Value::as_object_mut) {
+            let has_non_text = inner_obj
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str).is_some_and(|t| {
+                            matches!(t, "image" | "audio" | "resource" | "resource_link")
+                        })
+                    })
+                });
+            let has_meta = inner_obj.get("_meta").is_some_and(|m| m.is_object());
+            if has_non_text || has_meta {
+                if has_meta {
+                    lifted_meta = inner_obj.remove("_meta").filter(|m| m.is_object());
+                }
+                if let Some(blocks) = inner_obj.get_mut("content").and_then(Value::as_array_mut) {
+                    for block in blocks.iter_mut() {
+                        let lifted_type = block
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .filter(|t| {
+                                matches!(*t, "image" | "audio" | "resource" | "resource_link")
+                            })
+                            .map(str::to_string);
+                        if let Some(t) = lifted_type {
+                            let orig =
+                                std::mem::replace(block, json!({ "type": t, "_lifted": true }));
+                            lifted_blocks.push(orig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let mut outer_content = Vec::with_capacity(1 + lifted_blocks.len());
+    outer_content.push(json!({ "type": "text", "text": text }));
+    outer_content.extend(lifted_blocks);
+
+    let mut out = json!({
+        "content": outer_content,
+        "structuredContent": payload,
+        "isError": is_error
+    });
+    if let Some(meta) = lifted_meta {
+        if let Some(map) = out.as_object_mut() {
+            map.insert("_meta".to_string(), meta);
+        }
+    }
+    out
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn encode_rel_path(rel_path: &str) -> String {
+    rel_path
+        .split('/')
+        .map(percent_encode_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn percent_decode_strict(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-encoding in URI".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-encoding hex in URI".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "invalid percent-encoding hex in URI".to_string())?;
+            if val < 0x20 || val == 0x7f {
+                return Err("control character not allowed in URI".to_string());
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if bytes[i] < 0x20 || bytes[i] == 0x7f {
+                return Err("control character not allowed in URI".to_string());
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in URI".to_string())
+}
+
+fn parse_skill_resource_uri(uri: &str) -> Result<(String, String), String> {
+    let rest = uri.strip_prefix("agy-lazy://skill/").ok_or_else(|| {
+        "invalid skill resource URI: must start with agy-lazy://skill/".to_string()
+    })?;
+    if rest.contains(['?', '#']) {
+        return Err("invalid skill resource URI: query and fragment are not allowed".to_string());
+    }
+    let Some((enc_id, enc_rel)) = rest.split_once('/') else {
+        return Err("invalid skill resource URI: missing resource relative path".to_string());
+    };
+    if enc_id.is_empty() || enc_rel.is_empty() {
+        return Err("invalid skill resource URI: empty skill id or relative path".to_string());
+    }
+    let skill_id = percent_decode_strict(enc_id)?;
+    if skill_id.trim().is_empty() {
+        return Err("invalid skill resource URI: empty skill id".to_string());
+    }
+
+    let mut decoded_segments = Vec::new();
+    for seg in enc_rel.split('/') {
+        let decoded = percent_decode_strict(seg)?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains(':')
+        {
+            return Err(
+                "invalid skill resource URI: path traversal or invalid segment".to_string(),
+            );
+        }
+        decoded_segments.push(decoded);
+    }
+    if decoded_segments
+        .last()
+        .is_some_and(|s| s.eq_ignore_ascii_case("SKILL.md"))
+    {
+        return Err(
+            "invalid skill resource URI: SKILL.md cannot be read via resources/read".to_string(),
+        );
+    }
+
+    Ok((skill_id, decoded_segments.join("/")))
+}
+
+fn guess_mime(rel_path: &str) -> &'static str {
+    let ext = rel_path
+        .rsplit('.')
+        .next()
+        .filter(|_| rel_path.contains('.'))
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log" | "rs" | "py" | "sh" | "ps1" | "lua") => "text/plain",
+        Some("json") => "application/json",
+        Some("toml") => "application/toml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js" | "mjs") => "text/javascript",
+        Some("ts") => "text/typescript",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
     }
 }
 
@@ -878,7 +1153,24 @@ mod tests {
             .store_scoped(&srv, "workspace", &[tool], current_unix_ms(), None)
             .unwrap();
 
-        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let cfg_path = tmp.path().join("explicit-config.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_global = false\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trusted.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+        let app = Arc::new(
+            AppRuntime::load_with_trust_file(
+                tmp.path().to_path_buf(),
+                Some(cfg_path),
+                None,
+                None,
+                Some(trust_file),
+            )
+            .unwrap(),
+        );
         let (_tx, rx) = mpsc::unbounded_channel();
         let (mut client_write, server_read) = tokio::io::duplex(8192);
         let (server_write, client_read) = tokio::io::duplex(8192);
@@ -969,6 +1261,135 @@ mod tests {
         assert_eq!(
             std::fs::canonicalize(got).unwrap(),
             std::fs::canonicalize(&spaced).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resources_list_and_read_exclude_and_deny_excluded_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_root = tmp.path().join(".agents").join("skills");
+        let allowed_dir = skills_root.join("allowed-skill");
+        let excluded_dir = skills_root.join("blocked-skill");
+        fs::create_dir_all(allowed_dir.join("references")).unwrap();
+        fs::create_dir_all(excluded_dir.join("references")).unwrap();
+        fs::write(
+            allowed_dir.join("SKILL.md"),
+            "---\nname: allowed-skill\ndescription: Allowed.\n---\n# Allowed\n",
+        )
+        .unwrap();
+        fs::write(
+            allowed_dir.join("references").join("guide.md"),
+            b"allowed guide",
+        )
+        .unwrap();
+        fs::write(
+            excluded_dir.join("SKILL.md"),
+            "---\nname: blocked-skill\ndescription: Blocked.\n---\n# Blocked\n",
+        )
+        .unwrap();
+        fs::write(
+            excluded_dir.join("references").join("secret.md"),
+            b"blocked secret",
+        )
+        .unwrap();
+
+        let cfg_dir = tmp.path().join(".agy-lazy");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = [\"skill:blocked-skill\"]\nmax_pinned_tokens = 2000\nmax_meta_tool_tokens = 400\n",
+        )
+        .unwrap();
+
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        let list_resp = handle_message(
+            &app,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {} }),
+        )
+        .await
+        .unwrap();
+        let resources = list_resp["result"]["resources"].as_array().unwrap();
+        assert!(resources
+            .iter()
+            .any(|r| r["uri"] == "agy-lazy://skill/skill%3Aallowed-skill/references/guide.md"));
+        assert!(!resources
+            .iter()
+            .any(|r| r["uri"].as_str().unwrap_or("").contains("blocked-skill")));
+
+        let read_blocked = handle_message(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": "agy-lazy://skill/skill%3Ablocked-skill/references/secret.md" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_blocked["error"]["code"], json!(-32002));
+        assert!(read_blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("excluded"));
+    }
+
+    #[test]
+    fn parse_skill_resource_uri_rejects_encoded_slash_and_backslash() {
+        for bad in [
+            "agy-lazy://skill/skill%3Ademo/..%2Fsecret.md",
+            "agy-lazy://skill/skill%3Ademo/sub%2F..%2Fsecret.md",
+            "agy-lazy://skill/skill%3Ademo/sub%5Csecret.md",
+        ] {
+            assert!(
+                parse_skill_resource_uri(bad).is_err(),
+                "expected URI with encoded separator to be rejected: {bad}"
+            );
+        }
+        let ok = parse_skill_resource_uri("agy-lazy://skill/skill%3Ademo/references/guide.md")
+            .expect("valid URI");
+        assert_eq!(
+            ok,
+            ("skill:demo".to_string(), "references/guide.md".to_string())
+        );
+    }
+
+    #[test]
+    fn build_tool_call_result_ignores_non_object_meta() {
+        for non_obj in [
+            json!("bad"),
+            json!(123),
+            json!(["a"]),
+            json!(true),
+            json!(null),
+        ] {
+            let payload = json!({
+                "ok": true,
+                "id": "mcp:srv:op",
+                "content": {
+                    "content": [{ "type": "text", "text": "hi" }],
+                    "_meta": non_obj
+                }
+            });
+            let out = build_tool_call_result("lazy_call", payload);
+            assert!(
+                out.get("_meta").is_none(),
+                "non-object _meta must not be lifted: {out}"
+            );
+        }
+
+        let valid_payload = json!({
+            "ok": true,
+            "id": "mcp:srv:op",
+            "content": {
+                "content": [{ "type": "text", "text": "hi" }],
+                "_meta": { "ui": { "resourceUri": "ui://widget" } }
+            }
+        });
+        let valid_out = build_tool_call_result("lazy_call", valid_payload);
+        assert_eq!(
+            valid_out["_meta"],
+            json!({ "ui": { "resourceUri": "ui://widget" } })
         );
     }
 }

@@ -19,10 +19,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "e2e_cli/rc5.rs"]
 mod rc5;
+#[path = "e2e_cli/wave1.rs"]
+mod wave1;
 
 const AGY_LAZY_BIN: &str = env!("CARGO_BIN_EXE_agy-lazy");
 const MOCK_ENV_FLAG: &str = "AGY_LAZY_RUN_MOCK_MCP";
 const MOCK_SPAWN_LOG_ENV: &str = "AGY_LAZY_MOCK_SPAWN_LOG";
+const MOCK_LABEL_ENV: &str = "AGY_LAZY_MOCK_LABEL";
+const MOCK_RICH_TOOLS_ENV: &str = "AGY_LAZY_MOCK_RICH_TOOLS";
 
 fn main() {
     if std::env::var_os(MOCK_ENV_FLAG).is_some() {
@@ -43,8 +47,9 @@ fn main() {
     test_sync_config_root_index_reloads_cache_and_proxies_plugin_mcp();
     test_plugin_cli_symmetric_lifecycle_and_drift_status();
     rc5::run_all();
+    wave1::run_all();
 
-    eprintln!("PASS: all 21 E2E integration suites succeeded");
+    eprintln!("PASS: all 26 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -54,9 +59,11 @@ fn main() {
 fn run_mock_mcp_server() {
     if let Ok(log_path) = std::env::var(MOCK_SPAWN_LOG_ENV) {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-            let _ = writeln!(file, "spawn pid={}", std::process::id());
+            let label = std::env::var(MOCK_LABEL_ENV).unwrap_or_else(|_| "mock".to_string());
+            let _ = writeln!(file, "spawn label={label} pid={}", std::process::id());
         }
     }
+    let rich_tools = std::env::var_os(MOCK_RICH_TOOLS_ENV).is_some();
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -97,42 +104,72 @@ fn run_mock_mcp_server() {
                     .get("params")
                     .and_then(|p| p.get("cursor"))
                     .and_then(Value::as_str);
-                let result = match cursor {
-                    None => json!({
-                        "tools": [{
-                            "name": "live_ping",
-                            "description": "Ping the live mock MCP server.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "label": { "type": "string" }
+                let result = if rich_tools {
+                    match cursor {
+                        None => json!({
+                            "tools": [
+                                {
+                                    "name": "rich_media",
+                                    "description": "Return rich media image + _meta.ui payload.",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                },
+                                {
+                                    "name": "error_tool",
+                                    "description": "Always returns downstream isError: true.",
+                                    "inputSchema": { "type": "object", "properties": {} }
                                 }
-                            }
-                        }],
-                        "nextCursor": "page-2"
-                    }),
-                    Some("page-2") => json!({
-                        "tools": [{
-                            "name": "live_echo",
-                            "description": "Echo payloads from the live mock MCP server.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "msg": { "type": "string" }
+                            ]
+                        }),
+                        Some(other) => {
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": format!("unknown cursor: {other}") }
+                            });
+                            let line = format!("{}\n", serde_json::to_string(&err_resp).unwrap());
+                            let _ = stdout.write_all(line.as_bytes());
+                            let _ = stdout.flush();
+                            continue;
+                        }
+                    }
+                } else {
+                    match cursor {
+                        None => json!({
+                            "tools": [{
+                                "name": "live_ping",
+                                "description": "Ping the live mock MCP server.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string" }
+                                    }
                                 }
-                            }
-                        }]
-                    }),
-                    Some(other) => {
-                        let err_resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32602, "message": format!("unknown cursor: {other}") }
-                        });
-                        let line = format!("{}\n", serde_json::to_string(&err_resp).unwrap());
-                        let _ = stdout.write_all(line.as_bytes());
-                        let _ = stdout.flush();
-                        continue;
+                            }],
+                            "nextCursor": "page-2"
+                        }),
+                        Some("page-2") => json!({
+                            "tools": [{
+                                "name": "live_echo",
+                                "description": "Echo payloads from the live mock MCP server.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "msg": { "type": "string" }
+                                    }
+                                }
+                            }]
+                        }),
+                        Some(other) => {
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": format!("unknown cursor: {other}") }
+                            });
+                            let line = format!("{}\n", serde_json::to_string(&err_resp).unwrap());
+                            let _ = stdout.write_all(line.as_bytes());
+                            let _ = stdout.flush();
+                            continue;
+                        }
                     }
                 };
                 json!({
@@ -149,47 +186,78 @@ fn run_mock_mcp_server() {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let payload = match name {
-                    "rc5_items" => json!({
-                        "tag": arguments.get("tag").cloned().unwrap_or(json!("default")),
-                        "items": [
-                            { "id": "a", "val": 10 },
-                            { "id": "b", "val": 20 },
-                            { "id": "c", "val": 30 }
-                        ],
-                        "call_seq": call_seq
-                    }),
-                    "rc5_large" => {
-                        let records: Vec<Value> = (0..60)
-                            .map(|i| {
-                                json!({
-                                    "id": format!("rec-{i:03}"),
-                                    "payload": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                                })
-                            })
-                            .collect();
-                        json!({ "records": records, "call_seq": call_seq })
-                    }
-                    _ => json!({
-                        "tool": name,
-                        "arguments": arguments,
-                        "server_pid": std::process::id(),
-                        "call_seq": call_seq
-                    }),
-                };
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": serde_json::to_string(&payload).unwrap()
+                if name == "rich_media" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                { "type": "text", "text": "Here is the chart" },
+                                {
+                                    "type": "image",
+                                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                                    "mimeType": "image/png"
+                                }
+                            ],
+                            "_meta": {
+                                "ui": { "resourceUri": "ui://widget/chart" }
                             }
-                        ],
-                        "structuredContent": payload
-                    }
-                })
+                        }
+                    })
+                } else if name == "error_tool" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                { "type": "text", "text": "downstream tool failed" }
+                            ],
+                            "isError": true
+                        }
+                    })
+                } else {
+                    let payload = match name {
+                        "rc5_items" => json!({
+                            "tag": arguments.get("tag").cloned().unwrap_or(json!("default")),
+                            "items": [
+                                { "id": "a", "val": 10 },
+                                { "id": "b", "val": 20 },
+                                { "id": "c", "val": 30 }
+                            ],
+                            "call_seq": call_seq
+                        }),
+                        "rc5_large" => {
+                            let records: Vec<Value> = (0..60)
+                                .map(|i| {
+                                    json!({
+                                        "id": format!("rec-{i:03}"),
+                                        "payload": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                                    })
+                                })
+                                .collect();
+                            json!({ "records": records, "call_seq": call_seq })
+                        }
+                        _ => json!({
+                            "tool": name,
+                            "arguments": arguments,
+                            "server_pid": std::process::id(),
+                            "call_seq": call_seq
+                        }),
+                    };
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": serde_json::to_string(&payload).unwrap()
+                                }
+                            ],
+                            "structuredContent": payload
+                        }
+                    })
+                }
             }
             _ => json!({
                 "jsonrpc": "2.0",
@@ -210,6 +278,8 @@ fn run_mock_mcp_server() {
 
 struct Fixture {
     _tmp: tempfile::TempDir,
+    _trust_tmp: tempfile::TempDir,
+    trust_file: PathBuf,
     workspace: PathBuf,
     agents_dir: PathBuf,
     config_path: PathBuf,
@@ -541,8 +611,25 @@ promote_after_searches = 3
 "#;
         fs::write(&config_path, config_toml).unwrap();
 
+        let trust_tmp = tempfile::tempdir().expect("create trust tempdir");
+        let trust_file = trust_tmp.path().join("trusted-workspaces.json");
+        let trust_out = Command::new(AGY_LAZY_BIN)
+            .env("AGY_LAZY_TRUST_FILE", &trust_file)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("trust")
+            .output()
+            .expect("trust fixture workspace");
+        assert!(
+            trust_out.status.success(),
+            "trust fixture workspace failed: {}",
+            String::from_utf8_lossy(&trust_out.stderr)
+        );
+
         Self {
             _tmp: tmp,
+            _trust_tmp: trust_tmp,
+            trust_file,
             workspace,
             agents_dir,
             config_path,
@@ -555,7 +642,8 @@ promote_after_searches = 3
 
     fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(AGY_LAZY_BIN);
-        cmd.arg("--workspace")
+        cmd.env("AGY_LAZY_TRUST_FILE", &self.trust_file)
+            .arg("--workspace")
             .arg(&self.workspace)
             .arg("--config")
             .arg(&self.config_path);
@@ -1143,9 +1231,17 @@ fn test_sync_restore_and_tamper_fail_closed(fixture: &Fixture) {
 
 fn create_live_fixture(
     idle_timeout_sec: u64,
-) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
     let tmp = tempfile::tempdir().expect("create live tempdir");
-    let workspace = tmp.path().to_path_buf();
+    let workspace = tmp.path().join("ws");
+    let trust_file = tmp.path().join("trusted-workspaces.json");
     let agents_dir = workspace.join(".agents");
     let config_dir = workspace.join(".agy-lazy");
     let spawn_log = workspace.join("live_spawns.log");
@@ -1220,7 +1316,26 @@ promote_after_searches = 3
 "#
     );
     fs::write(&config_path, config_toml).unwrap();
-    (tmp, workspace, agents_dir, config_path, spawn_log)
+    let trust_out = Command::new(AGY_LAZY_BIN)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("trust")
+        .output()
+        .expect("trust live fixture workspace");
+    assert!(
+        trust_out.status.success(),
+        "trust live fixture failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+    (
+        tmp,
+        workspace,
+        agents_dir,
+        config_path,
+        spawn_log,
+        trust_file,
+    )
 }
 
 fn count_spawns(log_path: &Path) -> usize {
@@ -1235,7 +1350,8 @@ fn count_spawns(log_path: &Path) -> usize {
 // ---------------------------------------------------------------------------
 
 fn test_live_index_find_call_cache_skip_and_sync_index() {
-    let (_tmp, workspace, _agents_dir, config_path, spawn_log) = create_live_fixture(300);
+    let (_tmp, workspace, _agents_dir, config_path, spawn_log, trust_file) =
+        create_live_fixture(300);
     let cache_dir = workspace.join(".agy-lazy").join("cache");
     assert!(
         !cache_dir.exists(),
@@ -1244,6 +1360,7 @@ fn test_live_index_find_call_cache_skip_and_sync_index() {
 
     let run = |args: &[&str]| {
         Command::new(AGY_LAZY_BIN)
+            .env("AGY_LAZY_TRUST_FILE", &trust_file)
             .arg("--workspace")
             .arg(&workspace)
             .arg("--config")
@@ -1336,8 +1453,9 @@ fn test_live_index_find_call_cache_skip_and_sync_index() {
     assert_eq!(count_spawns(&spawn_log), spawns_after_call + 1);
 
     // 6. `sync --scope workspace --index` on a brand-new no-cache workspace probes live before projecting.
-    let (_tmp2, ws2, _agents2, cfg2, _log2) = create_live_fixture(300);
+    let (_tmp2, ws2, _agents2, cfg2, _log2, trust2) = create_live_fixture(300);
     let sync_idx = Command::new(AGY_LAZY_BIN)
+        .env("AGY_LAZY_TRUST_FILE", &trust2)
         .arg("--workspace")
         .arg(&ws2)
         .arg("--config")
@@ -1364,6 +1482,7 @@ fn test_live_index_find_call_cache_skip_and_sync_index() {
 
     // Post-sync `find` and `call` discover the hidden live-mock tools via ManagedInventory.
     let post_find = Command::new(AGY_LAZY_BIN)
+        .env("AGY_LAZY_TRUST_FILE", &trust2)
         .arg("--workspace")
         .arg(&ws2)
         .arg("--config")
@@ -1385,10 +1504,11 @@ fn test_live_index_find_call_cache_skip_and_sync_index() {
 // ---------------------------------------------------------------------------
 
 fn test_idle_reaper_reaps_without_stalling_serve() {
-    let (_tmp, workspace, _agents_dir, config_path, spawn_log) = create_live_fixture(1);
+    let (_tmp, workspace, _agents_dir, config_path, spawn_log, trust_file) = create_live_fixture(1);
 
     // Populate cache via live index first (zero hand-written cache JSON).
     let idx = Command::new(AGY_LAZY_BIN)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
         .arg("--workspace")
         .arg(&workspace)
         .arg("--config")
@@ -1400,6 +1520,7 @@ fn test_idle_reaper_reaps_without_stalling_serve() {
     let base_spawns = count_spawns(&spawn_log);
 
     let mut child = Command::new(AGY_LAZY_BIN)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
         .arg("--workspace")
         .arg(&workspace)
         .arg("--config")
@@ -2195,13 +2316,13 @@ promote_after_searches = 3
         );
     }
 
-    // RC9: `sync --index` indexes all discovered active non-self servers consistently with
-    // standalone `agy-lazy index` (`global-mock`, `pinned-keep-srv`, `hooked-srv` == 3 spawns;
-    // pre-disabled servers are still excluded) so `agy-lazy audit` measures them accurately.
+    // Wave 1: `sync --index` probes ONLY proxy-eligible servers (`global-mock` and proxyable
+    // sub-plugin `hooked-srv` == 2 spawns), skipping whitelisted `pinned-keep-srv`,
+    // `oauth_managed_mcp` (`oauth-remote`, `https-oauth-remote`), and pre-disabled servers.
     assert_eq!(
         count_spawns(&spawn_log),
-        3,
-        "sync --index must probe all active non-self servers (not pre-disabled)"
+        2,
+        "sync --index must probe only proxy-eligible servers (skipping whitelisted/oauth/pre-disabled)"
     );
 
     let proj_mcp: Value =

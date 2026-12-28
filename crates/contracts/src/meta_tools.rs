@@ -100,6 +100,8 @@ pub struct LazyInspectInput {
     pub include_examples: bool,
     #[serde(default = "default_inspect_max_chars")]
     pub max_chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 /// Output payload matching `schemas/meta-tools.schema.json#/$defs/lazyInspectOutput`.

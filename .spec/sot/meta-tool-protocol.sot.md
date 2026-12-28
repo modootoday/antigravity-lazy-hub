@@ -19,12 +19,12 @@ Governing decisions: [[adr:agy-lazy/20261226190930]], [[adr:agy-lazy/20261227015
 
 ### 1. Minimal Unified Surface (3 Tools)
 
-All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools serialized in byte-canonical ASCII key order (`description`, `inputSchema`, `name`) for Prompt Caching prefix stability. Combined definition overhead is `1,030` bytes (`295` conservative tokens at `ceil(bytes/3.5)`), remaining strictly **`< 400 tokens`** (`[[adr:agy-lazy/20261227015809]]`):
+All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static system prompt and exposed exclusively through 3 meta-tools serialized in byte-canonical ASCII key order (`description`, `inputSchema`, `name`) for Prompt Caching prefix stability. Combined definition overhead is `1,059` bytes (`303` conservative tokens at `ceil(bytes/3.5)`), remaining strictly **`< 400 tokens`** (`[[adr:agy-lazy/20261227015809]]`):
 
 | Tool | Purpose | Input Key Fields | Output Key Fields |
 | --- | --- | --- | --- |
 | `lazy_find` | Hybrid search (`BM25F` + TDWA 256-dim dense vectors + `RRF k=60`) across skills and MCP tools | `query`, `kind` (`all`/`skill`/`mcp_tool`), `source`, `limit` (default `5`, max `20`), `cursor`, `include_schema` (default `false`) | `items[]` (`id`, `kind`, `name`, `summary <= 200 chars`, `tier`, `score`, `estimated_tokens`, optional `input_schema`), `total`, `truncated`, `next_cursor` |
-| `lazy_inspect` | Load full `input_schema` (MCP) or `SKILL.md` body (skill) on demand | `id`, `include_examples` (default `false`), `max_chars` (default `8192`) | `id`, `kind`, `name`, `description`, `input_schema` or `skill_body`, `references[]`, `truncated`, `estimated_tokens` |
+| `lazy_inspect` | Load full `input_schema` (MCP), `SKILL.md` body (skill), or companion skill resource file on demand | `id`, `include_examples` (default `false`), `max_chars` (default `8192`), optional `resource` (relative companion path) | `id`, `kind`, `name`, `description`, `input_schema` or `skill_body`, `references[]`, `truncated`, `estimated_tokens` |
 | `lazy_call` | Execute a skill runbook lookup, forward an MCP tool call, or run a sandboxed Lua 5.4 pipeline | XOR (`id` + `arguments`) vs `pipeline`; optional `cwd` (`string`), `timeout_ms` (default `30000`), `max_result_chars` (`256..=65536`, default `16384`), `select` (`string[]`) | `ok`, `id`, `kind`, `content` or `error`, `latency_ms`, `spawned_cold`, optional `truncated`, `offloaded_path`, `original_chars` |
 
 ### 2. Deterministic Pagination & Truncation
@@ -40,7 +40,9 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
   - `references` (`string[]`): associated reference paths declared or discovered alongside the skill.
   - `arguments` (`object`): echoed caller arguments for agent execution context.
   - `source` (`string`, optional): plugin or workspace namespace owning the skill.
-- **`kind: "mcp_tool"`:** Validates that the item is not `excluded`, lazily spawns the downstream MCP server if not already running (recording `spawned_cold: true` on cold start, `false` when reusing a warm server), forwards `arguments` with `timeout_ms`, and returns the downstream JSON result in `content`.
+- **`kind: "mcp_tool"`:** Validates that the item is not `excluded`, lazily spawns the downstream MCP server if not already running (recording `spawned_cold: true` on cold start, `false` when reusing a warm server), forwards `arguments` with `timeout_ms`, and returns the downstream JSON result in `content`. When downstream returns `isError: true`, `lazy_call` propagates `ok: false`, emits `AGY_LAZY_ROUTER_TOOL_ERROR` (`retryable: false`), preserves the downstream `content`, and records telemetry `ok: false`.
+- **Rich MCP Content & Apps Preservation:** `OutputGuard` guards only `text` blocks and `structuredContent`, preserving non-text blocks (`image`, `audio`, `resource`, `resource_link`) and top-level `_meta` (including `_meta.ui`) verbatim without truncating or stringifying base64 media. `tools/call` lifts non-text blocks and `_meta` directly onto the outer MCP `CallToolResult` without duplicating base64 payloads inside `content[0].text` or `structuredContent`.
+- **Skill Companion Resources (`lazy_inspect.resource` & MCP `resources/*`):** All non-`SKILL.md` companion files (`references/*`, `flows/*`, `assets/*`, etc.) are indexed and exposed both via `lazy_inspect` with optional `resource` (text files, bounded by `max_chars`) and via MCP `resources/list` + `resources/read` (`agy-lazy://skill/<percent-encoded-skill-id>/<rel_path>`) backed by SHA-256-verified `vault/blobs/<sha256>` (or confined canonical disk reads for unvaulted/link skills).
 - **`pipeline` mode (`LuaPipelineExecutor`):** Wire schema omits `required: ["id", "arguments"]`; XOR between (`id` + `arguments`) and `pipeline` is enforced in `schemas/meta-tools.schema.json` and the dispatcher. Scripts run inside a fresh ephemeral Lua 5.4 VM (`spawn_blocking`, `max_calls = 16`, `instruction_limit`, `memory_limit_bytes`, `max_value_depth = 16`, no `io`/`os`/`debug`/`package`/`require`/`load`/`coroutine`). The injected `call(id, args)` host callback enforces `excluded` blocking and forbids recursive pipelines (`[[adr:agy-lazy/20261227015809]]`).
 - **`OutputGuard`:** Applies dot-path `select` projection (keys, numeric indices, `[]` wildcards; max `32` selectors, depth `16`), UTF-8-safe `max_result_chars` bounding, and oversized JSON offloading with structural summary metadata (`truncated`, `offloaded_path`, `original_chars`) before returning `lazyCallOutput` (`[[adr:agy-lazy/20261227015809]]`).
 - On failure (`ok: false`), `error` is required and conforms to `$defs/errorEnvelope`.
@@ -53,7 +55,8 @@ All non-pinned skills (`SKILL.md`) and MCP tools are hidden from the static syst
   - `AGY_LAZY_ROUTER_SPAWN_FAILED` (downstream MCP startup failure)
   - `AGY_LAZY_ROUTER_CONCURRENCY_LIMIT` (`retryable: true`, active server cap reached)
   - `AGY_LAZY_ROUTER_TRANSPORT_ERROR` (`retryable: true`, Stdio or Streamable HTTP failure)
-  - `AGY_LAZY_POLICY_DENIED` (excluded tier or Lua policy block)
+  - `AGY_LAZY_ROUTER_TOOL_ERROR` (`retryable: false`, downstream MCP tool returned `isError: true`)
+  - `AGY_LAZY_POLICY_DENIED` (excluded tier, Lua policy block, or untrusted workspace restriction)
   - `AGY_LAZY_POLICY_SANDBOX_ERROR` (Lua sandbox error/quota failure surfaced when explicitly requested)
   - `AGY_LAZY_SCHEMA_INVALID` (argument or payload validation failure)
   - `AGY_LAZY_DISCOVERY_PARSE_ERROR` (malformed `SKILL.md` or MCP config fixture)

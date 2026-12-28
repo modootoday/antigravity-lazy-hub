@@ -2,7 +2,7 @@ use crate::catalog::{
     CatalogItem, McpServerConfig, McpToolDescriptor, PinTier, PolicyContext, PolicyItemView,
     SkillDescriptor,
 };
-use crate::error::AgyLazyError;
+use crate::error::{AgyLazyError, ErrorCode};
 use crate::meta_tools::{LazyFindInput, LazyFindOutput};
 use crate::snapshot::{
     ManagedInventory, ProjectionPlan, SnapshotManifest, SnapshotSummary, SyncDryRunReport,
@@ -39,6 +39,8 @@ pub struct McpCallOutcome {
     pub content: Value,
     pub latency_ms: u64,
     pub spawned_cold: bool,
+    #[serde(default)]
+    pub is_error: bool,
 }
 
 /// Recorded usage event fed to the telemetry calculator.
@@ -120,4 +122,27 @@ pub trait AdapterProjectionPort: Send + Sync {
 pub trait TelemetrySinkPort: Send + Sync {
     fn record_event(&self, event: &TelemetryEvent) -> Result<(), AgyLazyError>;
     fn load_events(&self) -> Result<Vec<TelemetryEvent>, AgyLazyError>;
+}
+
+/// Port for listing and reading companion files belonging to a skill (vaulted or on disk).
+pub trait SkillResourcePort: Send + Sync {
+    fn read_skill_resource(&self, skill_id: &str, rel_path: &str) -> Result<Vec<u8>, AgyLazyError>;
+    fn list_skill_resources(&self, skill_id: &str) -> Vec<String>;
+}
+
+/// Default no-op implementation when no skill companion resources are mounted.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSkillResourcePort;
+
+impl SkillResourcePort for NoopSkillResourcePort {
+    fn read_skill_resource(&self, skill_id: &str, rel_path: &str) -> Result<Vec<u8>, AgyLazyError> {
+        Err(AgyLazyError::new(
+            ErrorCode::RouterNotFound,
+            format!("resource '{rel_path}' not found for skill '{skill_id}'"),
+        ))
+    }
+
+    fn list_skill_resources(&self, _skill_id: &str) -> Vec<String> {
+        Vec::new()
+    }
 }

@@ -143,6 +143,207 @@ impl OutputGuard {
             original_chars: Some(original_chars as u64),
         })
     }
+
+    /// Applies `OutputGuard` to a downstream MCP `tools/call` result while
+    /// preserving non-text content blocks (`image`, `audio`, `resource`,
+    /// `resource_link`) and top-level `_meta` (including `_meta.ui`) verbatim.
+    pub fn apply_mcp_result(
+        &self,
+        value: &Value,
+        select: Option<&[String]>,
+        max_result_chars: Option<usize>,
+        item_id: &str,
+    ) -> Result<GuardedOutput, AgyLazyError> {
+        let Some(obj) = value.as_object() else {
+            return self.apply(item_id, value.clone(), select, max_result_chars);
+        };
+        let Some(blocks) = obj.get("content").and_then(Value::as_array) else {
+            return self.apply(item_id, value.clone(), select, max_result_chars);
+        };
+        let has_non_text = blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) != Some("text"));
+        let has_meta = obj.contains_key("_meta");
+        if !has_non_text && !has_meta {
+            return self.apply(item_id, value.clone(), select, max_result_chars);
+        }
+
+        let parsed_selectors = match select {
+            Some(paths) if !paths.is_empty() => Some(parse_selectors(paths)?),
+            _ => None,
+        };
+
+        let mut out_map = obj.clone();
+        let mut new_blocks = blocks.clone();
+        let mut text_indices = Vec::new();
+        let mut text_char_counts = Vec::new();
+
+        for (idx, block) in new_blocks.iter_mut().enumerate() {
+            let is_text = block.get("type").and_then(Value::as_str) == Some("text");
+            if !is_text {
+                continue;
+            }
+            if let Some(text_str) = block.get("text").and_then(Value::as_str) {
+                let updated_text = if let Some(ref selectors) = parsed_selectors {
+                    if let Ok(parsed_json) = serde_json::from_str::<Value>(text_str) {
+                        if matches!(parsed_json, Value::Object(_) | Value::Array(_)) {
+                            let projected = apply_parsed_selectors(&parsed_json, selectors);
+                            serde_json::to_string(&projected).map_err(|err| {
+                                AgyLazyError::new(
+                                    ErrorCode::SchemaInvalid,
+                                    format!("failed to serialize projected text block: {err}"),
+                                )
+                            })?
+                        } else {
+                            text_str.to_string()
+                        }
+                    } else {
+                        text_str.to_string()
+                    }
+                } else {
+                    text_str.to_string()
+                };
+                text_char_counts.push(updated_text.chars().count());
+                text_indices.push(idx);
+                if let Some(block_obj) = block.as_object_mut() {
+                    block_obj.insert("text".to_string(), Value::String(updated_text));
+                }
+            }
+        }
+
+        let mut new_structured = if let Some(sc) = obj.get("structuredContent") {
+            let projected = if let Some(ref selectors) = parsed_selectors {
+                project_structured_content(sc, selectors)
+            } else {
+                sc.clone()
+            };
+            out_map.insert("structuredContent".to_string(), projected.clone());
+            Some(projected)
+        } else {
+            None
+        };
+
+        let total_text_chars: usize = text_char_counts.iter().sum();
+        let sc_serialized = new_structured
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::SchemaInvalid,
+                    format!("failed to serialize structuredContent for OutputGuard: {err}"),
+                )
+            })?;
+        let sc_chars = sc_serialized.as_ref().map_or(0, |s| s.chars().count());
+        let original_chars = total_text_chars.saturating_add(sc_chars);
+        let effective_max =
+            clamp_max_result_chars(max_result_chars.unwrap_or(self.default_max_result_chars));
+
+        if original_chars <= effective_max {
+            out_map.insert("content".to_string(), Value::Array(new_blocks));
+            return Ok(GuardedOutput {
+                content: Value::Object(out_map),
+                truncated: false,
+                offloaded_path: None,
+                original_chars: None,
+            });
+        }
+
+        let mut offload_obj = Map::new();
+        if !text_indices.is_empty() {
+            let text_only: Vec<Value> = text_indices
+                .iter()
+                .map(|&idx| new_blocks[idx].clone())
+                .collect();
+            offload_obj.insert("content".to_string(), Value::Array(text_only));
+        }
+        if let Some(ref sc) = new_structured {
+            offload_obj.insert("structuredContent".to_string(), sc.clone());
+        }
+        let offload_serialized =
+            serde_json::to_string(&Value::Object(offload_obj)).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::SchemaInvalid,
+                    format!("failed to serialize guarded MCP output: {err}"),
+                )
+            })?;
+
+        let mut offloaded_path = None;
+        if let Some(ref offload_dir) = self.offload_dir {
+            match write_offload_file(offload_dir, item_id, &offload_serialized) {
+                Ok(path) => {
+                    offloaded_path = Some(path.to_string_lossy().to_string());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        offload_dir = %offload_dir.display(),
+                        "OutputGuard offload failed; falling back to bounded MCP payload"
+                    );
+                }
+            }
+        }
+
+        let actual_sc_chars = if let Some(sc_val) = new_structured.take() {
+            let sc_budget = if total_text_chars == 0 {
+                effective_max
+            } else if sc_chars <= effective_max / 2 {
+                sc_chars
+            } else {
+                ((effective_max as u128 * sc_chars as u128) / original_chars.max(1) as u128)
+                    as usize
+            }
+            .max(64.min(effective_max));
+
+            if sc_chars > sc_budget {
+                let sc_raw = sc_serialized.as_deref().unwrap_or("");
+                let bounded_sc = if let Some(ref path_str) = offloaded_path {
+                    build_offloaded_envelope(
+                        path_str,
+                        offload_serialized.len(),
+                        sc_chars,
+                        build_structural_summary(&sc_val),
+                        sc_raw,
+                        sc_budget,
+                    )
+                } else {
+                    build_truncated_envelope(sc_chars, sc_raw, sc_budget)
+                };
+                let len = serde_json::to_string(&bounded_sc)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(sc_budget);
+                out_map.insert("structuredContent".to_string(), bounded_sc);
+                len
+            } else {
+                sc_chars
+            }
+        } else {
+            0
+        };
+
+        let remaining_text_budget = effective_max.saturating_sub(actual_sc_chars);
+        if total_text_chars > remaining_text_budget && total_text_chars > 0 {
+            for (pos, &idx) in text_indices.iter().enumerate() {
+                let len = text_char_counts[pos];
+                let alloc = ((remaining_text_budget as u128 * len as u128)
+                    / total_text_chars as u128) as usize;
+                if let Some(block_obj) = new_blocks[idx].as_object_mut() {
+                    if let Some(s) = block_obj.get("text").and_then(Value::as_str) {
+                        let (bounded, _) = truncate_chars(s, alloc);
+                        block_obj.insert("text".to_string(), Value::String(bounded));
+                    }
+                }
+            }
+        }
+
+        out_map.insert("content".to_string(), Value::Array(new_blocks));
+        Ok(GuardedOutput {
+            content: Value::Object(out_map),
+            truncated: true,
+            offloaded_path,
+            original_chars: Some(original_chars as u64),
+        })
+    }
 }
 
 pub(crate) fn clamp_max_result_chars(value: usize) -> usize {
@@ -216,7 +417,7 @@ fn parse_selector(raw: &str) -> Result<Vec<PathSegment>, AgyLazyError> {
     Ok(segments)
 }
 
-fn project_select(root: &Value, selectors: &[String]) -> Result<Value, AgyLazyError> {
+fn parse_selectors(selectors: &[String]) -> Result<Vec<Vec<PathSegment>>, AgyLazyError> {
     if selectors.len() > MAX_SELECT_PATHS {
         return Err(AgyLazyError::new(
             ErrorCode::SchemaInvalid,
@@ -231,9 +432,12 @@ fn project_select(root: &Value, selectors: &[String]) -> Result<Value, AgyLazyEr
     for sel in selectors {
         parsed.push(parse_selector(sel)?);
     }
+    Ok(parsed)
+}
 
+fn apply_parsed_selectors(root: &Value, parsed: &[Vec<PathSegment>]) -> Value {
     let mut acc: Option<Value> = None;
-    for segments in &parsed {
+    for segments in parsed {
         if let Some(fragment) = extract_path(root, segments) {
             acc = Some(match acc {
                 Some(existing) => merge_values(existing, fragment),
@@ -241,8 +445,32 @@ fn project_select(root: &Value, selectors: &[String]) -> Result<Value, AgyLazyEr
             });
         }
     }
+    acc.unwrap_or_else(|| Value::Object(Map::new()))
+}
 
-    Ok(acc.unwrap_or_else(|| Value::Object(Map::new())))
+fn project_structured_content(sc: &Value, parsed: &[Vec<PathSegment>]) -> Value {
+    let has_sc_key = sc
+        .as_object()
+        .is_some_and(|m| m.contains_key("structuredContent"));
+    let normalized: Vec<Vec<PathSegment>> = parsed
+        .iter()
+        .map(|segments| {
+            if !has_sc_key
+                && segments.first() == Some(&PathSegment::Key("structuredContent".to_string()))
+                && segments.len() > 1
+            {
+                segments[1..].to_vec()
+            } else {
+                segments.clone()
+            }
+        })
+        .collect();
+    apply_parsed_selectors(sc, &normalized)
+}
+
+fn project_select(root: &Value, selectors: &[String]) -> Result<Value, AgyLazyError> {
+    let parsed = parse_selectors(selectors)?;
+    Ok(apply_parsed_selectors(root, &parsed))
 }
 
 fn extract_path(value: &Value, segments: &[PathSegment]) -> Option<Value> {
@@ -778,5 +1006,65 @@ mod tests {
         assert!(out.truncated);
         let s = serde_json::to_string(&out.content).unwrap();
         assert!(s.chars().count() <= MIN_MAX_RESULT_CHARS);
+    }
+
+    #[test]
+    fn apply_mcp_result_preserves_large_base64_image_and_meta_ui_while_bounding_text() {
+        let dir = tempdir().unwrap();
+        let guard = OutputGuard::default()
+            .with_offload_dir(dir.path())
+            .with_default_max_result_chars(512);
+
+        let large_base64 = "A".repeat(40_000);
+        let huge_text = "안녕하세요-".repeat(400);
+        let orig_text_chars = huge_text.chars().count();
+        let payload = json!({
+            "content": [
+                {"type": "text", "text": huge_text},
+                {"type": "image", "data": large_base64, "mimeType": "image/png"},
+                {"type": "resource_link", "uri": "file:///tmp/x.txt", "name": "x.txt"}
+            ],
+            "structuredContent": {"items": [{"id": "k1", "noise": "drop"}, {"id": "k2", "noise": "drop"}]},
+            "_meta": {"ui": {"resourceUri": "ui://demo/widget", "csp": "strict"}},
+            "isError": false
+        });
+
+        let out = guard
+            .apply_mcp_result(
+                &payload,
+                Some(&["items[].id".to_string()]),
+                Some(300),
+                "mcp:demo:ui",
+            )
+            .expect("apply_mcp_result ok");
+
+        assert!(out.truncated);
+        assert!(out.offloaded_path.is_some());
+        assert!(out.original_chars.unwrap() >= orig_text_chars as u64);
+
+        let content_arr = out.content["content"].as_array().unwrap();
+        assert_eq!(content_arr.len(), 3);
+
+        // Text block bounded to <= 300 chars and valid UTF-8.
+        let bounded_text = content_arr[0]["text"].as_str().unwrap();
+        assert!(bounded_text.chars().count() <= 300);
+
+        // Image base64 and resource_link preserved verbatim.
+        assert_eq!(content_arr[1]["type"], "image");
+        assert_eq!(content_arr[1]["data"].as_str().unwrap().len(), 40_000);
+        assert_eq!(content_arr[2]["uri"], "file:///tmp/x.txt");
+
+        // _meta.ui and isError preserved verbatim.
+        assert_eq!(
+            out.content["_meta"]["ui"]["resourceUri"],
+            "ui://demo/widget"
+        );
+        assert_eq!(out.content["isError"], false);
+
+        // structuredContent projected by select.
+        assert_eq!(
+            out.content["structuredContent"],
+            json!({"items": [{"id": "k1"}, {"id": "k2"}]})
+        );
     }
 }

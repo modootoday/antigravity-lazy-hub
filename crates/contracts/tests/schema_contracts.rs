@@ -68,6 +68,7 @@ fn config_default_matches_draft_2020_12_schema() {
             official_marketplace_policy: OfficialMarketplacePolicy::CapabilitiesOnly,
             vault_direct_skills: true,
             vault_links: true,
+            protect_executable_skills: true,
             vault_plugin_skills: true,
             vault_plugin_skills_exclude: vec![],
             demote_plugin_rules: true,
@@ -273,6 +274,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
         id: "skill:spec-gate".to_string(),
         include_examples: false,
         max_chars: DEFAULT_INSPECT_MAX_CHARS,
+        resource: None,
     };
     let inspect_in_val = serde_json::to_value(&inspect_in).unwrap();
     assert_valid(
@@ -506,6 +508,7 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling-link".to_string(),
             target_path: r"C:\Users\alice\.gemini\config\plugins\missing\skills\foo".to_string(),
+            target_is_dir: None,
             backed_up_at: Some(ts),
         }],
     };
@@ -713,6 +716,7 @@ fn managed_inventory_schema_and_validation() {
             link_type: VaultLinkKind::Symlink,
             relative_path: "skills/cua-driver".to_string(),
             target_path: "/opt/skills/cua-driver".to_string(),
+            target_is_dir: None,
             backed_up_at: Some(Utc.with_ymd_and_hms(2026, 12, 26, 21, 30, 0).unwrap()),
         }],
     };
@@ -854,6 +858,7 @@ fn protection_and_dry_run_report_dtos_roundtrip() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling".to_string(),
             target_path: r"C:\does\not\exist\skill".to_string(),
+            target_is_dir: None,
             backed_up_at: None,
         }],
         estimated_tokens_before: 5_000,
@@ -873,12 +878,14 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/dangling-win".to_string(),
             target_path: r"C:\nonexistent\plugins\arks\skills\arks-merge-order".to_string(),
+            target_is_dir: None,
             backed_up_at: None,
         },
         VaultLinkEntry {
             link_type: VaultLinkKind::Symlink,
             relative_path: "skills/dangling-posix".to_string(),
             target_path: "/nonexistent/plugins/cua-driver".to_string(),
+            target_is_dir: None,
             backed_up_at: None,
         },
     ];
@@ -910,6 +917,7 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: rel.to_string(),
             target_path: r"C:\safe\target".to_string(),
+            target_is_dir: None,
             backed_up_at: None,
         };
         assert_eq!(
@@ -946,6 +954,7 @@ fn vault_link_entry_allows_dangling_targets_and_rejects_unsafe_paths() {
             link_type: VaultLinkKind::Junction,
             relative_path: "skills/ok".to_string(),
             target_path: target.to_string(),
+            target_is_dir: None,
             backed_up_at: None,
         };
         assert_eq!(

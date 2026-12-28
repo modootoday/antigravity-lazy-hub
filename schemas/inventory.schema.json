@@ -237,6 +237,9 @@
           "type": "string",
           "minLength": 1
         },
+        "target_is_dir": {
+          "type": ["boolean", "null"]
+        },
         "backed_up_at": {
           "type": ["string", "null"],
           "format": "date-time"

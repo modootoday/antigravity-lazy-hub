@@ -1,14 +1,15 @@
 use crate::integrity::{
     atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
-    verify_no_symlink_ancestors,
+    verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::protection::extract_source_plugin;
 use agy_lazy_contracts::{
     AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, PinTier, PluginSkillVaultTarget,
-    ProjectionPlan, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry, VaultedSkillEntry,
+    ProjectionPlan, SnapshotManifest, VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry,
+    VaultedSkillEntry,
 };
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,7 @@ use std::process::Command;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-#[cfg(windows)]
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-#[cfg(windows)]
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 /// Validated, pre-read plan for vaulting a single direct `skills/<dir_name>/` directory.
@@ -74,19 +73,17 @@ fn is_windows_dir_link(meta: &fs::Metadata) -> bool {
     (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
 }
 
-/// Parses the hexadecimal reparse tag value from `fsutil reparsepoint query` stdout.
+/// Parses the locale-independent hexadecimal reparse tag (`0xa0000003` Junction or
+/// `0xa000000c` Symlink) from `fsutil reparsepoint query` stdout case-insensitively.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn parse_windows_reparse_tag(stdout: &str) -> Option<u32> {
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some((label, value)) = trimmed.split_once(':') {
-            if label.trim().eq_ignore_ascii_case("Reparse Tag Value") {
-                let hex = value.split_whitespace().next().unwrap_or("");
-                let digits = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?;
-                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return None;
-                }
-                return u32::from_str_radix(digits, 16).ok();
+        for token in line.split(|c: char| c.is_whitespace() || c == ':') {
+            if token.eq_ignore_ascii_case("0xa0000003") {
+                return Some(IO_REPARSE_TAG_MOUNT_POINT);
+            }
+            if token.eq_ignore_ascii_case("0xa000000c") {
+                return Some(IO_REPARSE_TAG_SYMLINK);
             }
         }
     }
@@ -814,6 +811,14 @@ pub(crate) fn remove_vaulted_originals(
     Ok(())
 }
 
+pub(crate) fn restore_vault_plans_best_effort(
+    config_root: &Path,
+    plans: &[PreparedVaultSkill],
+) -> Vec<String> {
+    let refs: Vec<&PreparedVaultSkill> = plans.iter().collect();
+    rollback_removed_originals(config_root, &refs)
+}
+
 fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill]) -> Vec<String> {
     let mut errors = Vec::new();
     for plan in removed {
@@ -918,10 +923,10 @@ pub(crate) fn verify_vault_for_restore(
     Ok(plan)
 }
 
-/// Phase 2 of restore: restores all verified vaulted files, checks restored SHA-256, and
-/// removes `<snapshot_dir>/vault/` once cleanly restored.
+/// Phase 2 of restore: restores all verified vaulted files and checks restored SHA-256.
+/// Never deletes `vault/` unconditionally; caller runs refcounted blob GC after active
+/// manifests are removed.
 pub(crate) fn apply_vault_restore(
-    snapshot_dir: &Path,
     restore_plan: &[(PathBuf, Vec<u8>, String)],
     verify_checksums: bool,
 ) -> Result<(), AgyLazyError> {
@@ -952,20 +957,148 @@ pub(crate) fn apply_vault_restore(
             }
         }
     }
+    Ok(())
+}
 
-    let vault_root = snapshot_dir.join("vault");
-    if vault_root.exists() {
-        fs::remove_dir_all(&vault_root).map_err(|err| {
+/// Refcounted blob GC: scans `history/*.snapshot.json` (and active `snapshot.json` if present)
+/// for referenced `vault_entries[].sha256` digests and deletes only unreferenced files inside
+/// `vault/blobs/`. Returns the number of deleted blob files.
+pub(crate) fn gc_unreferenced_blobs(snapshot_dir: &Path) -> Result<usize, AgyLazyError> {
+    let blobs_dir = snapshot_dir.join("vault").join("blobs");
+    if !blobs_dir.exists() {
+        return Ok(0);
+    }
+    verify_no_symlink_ancestors(snapshot_dir, "vault/blobs")?;
+    let blobs_meta = fs::symlink_metadata(&blobs_dir).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("failed to stat '{}': {err}", blobs_dir.display()),
+        )
+    })?;
+    if is_reparse_or_symlink(&blobs_meta) || !blobs_meta.file_type().is_dir() {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!(
+                "refusing to GC non-directory or symlink '{}'",
+                blobs_dir.display()
+            ),
+        ));
+    }
+
+    let mut referenced_shas: HashSet<String> = HashSet::new();
+    let collect_manifest_refs =
+        |manifest_path: &Path, refs: &mut HashSet<String>| -> Result<(), AgyLazyError> {
+            let bytes = fs::read(manifest_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "failed to read snapshot manifest '{}' during blob GC: {err}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            let manifest: SnapshotManifest = serde_json::from_slice(&bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "malformed snapshot manifest '{}' during blob GC: {err}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            for entry in &manifest.vault_entries {
+                refs.insert(entry.sha256.to_ascii_lowercase());
+                if let Some(blob_name) = entry
+                    .vault_rel_path
+                    .replace('\\', "/")
+                    .strip_prefix("vault/blobs/")
+                {
+                    if !blob_name.is_empty() && !blob_name.contains('/') {
+                        refs.insert(blob_name.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    let active_manifest = snapshot_dir.join("snapshot.json");
+    if active_manifest.exists() {
+        verify_no_symlink_ancestors(snapshot_dir, "snapshot.json")?;
+        collect_manifest_refs(&active_manifest, &mut referenced_shas)?;
+    }
+
+    let history_dir = snapshot_dir.join(SNAPSHOT_HISTORY_DIR);
+    if history_dir.is_dir() {
+        verify_no_symlink_ancestors(snapshot_dir, SNAPSHOT_HISTORY_DIR)?;
+        let entries = fs::read_dir(&history_dir).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::AdapterIoError,
                 format!(
-                    "failed to remove vault directory '{}': {err}",
-                    vault_root.display()
+                    "failed to read snapshot history directory '{}': {err}",
+                    history_dir.display()
                 ),
             )
         })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to iterate snapshot history: {err}"),
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".snapshot.json") {
+                continue;
+            }
+            let rel = format!("{SNAPSHOT_HISTORY_DIR}/{name}");
+            verify_no_symlink_ancestors(snapshot_dir, &rel)?;
+            collect_manifest_refs(&entry.path(), &mut referenced_shas)?;
+        }
     }
-    Ok(())
+
+    let mut deleted = 0usize;
+    let blob_entries = fs::read_dir(&blobs_dir).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to read vault blobs directory '{}': {err}",
+                blobs_dir.display()
+            ),
+        )
+    })?;
+    for entry_res in blob_entries {
+        let entry = entry_res.map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to iterate vault blobs: {err}"),
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to stat blob '{}': {err}", path.display()),
+            )
+        })?;
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !referenced_shas.contains(&name) {
+            fs::remove_file(&path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to delete unreferenced blob '{}': {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+            deleted += 1;
+        }
+    }
+
+    Ok(deleted)
 }
 
 fn collect_regular_files_no_symlinks(
@@ -1159,10 +1292,12 @@ pub(crate) fn prepare_vault_link_plans(
         let target_path = read_normalized_link_target(&link_path)?;
         reject_normalized_device_prefix(&target_path, "vault_links.target_path")?;
         let link_type = detect_link_kind(&link_path, &meta);
+        let target_is_dir = fs::metadata(&link_path).map(|m| m.is_dir()).ok();
         let entry = VaultLinkEntry {
             link_type,
             relative_path: rel_path,
             target_path,
+            target_is_dir,
             backed_up_at,
         };
         entry.validate()?;
@@ -1175,30 +1310,36 @@ pub(crate) fn prepare_vault_link_plans(
 
 /// Phase 3 of link vaulting: unlinks recorded junctions/symlinks ONLY after `snapshot.json`
 /// and `inventory.json` are committed. Re-verifies `is_reparse_or_symlink` immediately before
-/// unlinking (TOCTOU guard) and NEVER calls `remove_dir_all`.
+/// unlinking (TOCTOU guard), NEVER calls `remove_dir_all`, and rolls back already-unlinked
+/// links on failure.
 pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), AgyLazyError> {
+    let mut unlinked: Vec<&PreparedVaultLink> = Vec::new();
     for plan in plans {
         let meta = match fs::symlink_metadata(&plan.link_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
-                return Err(AgyLazyError::new(
-                    ErrorCode::AdapterIoError,
+                let rb_errors = restore_unlinked_links_refs(&unlinked);
+                let msg = format_rollback_failure(
                     format!(
                         "failed to re-stat link '{}' before unlinking: {err}",
                         plan.entry.relative_path
                     ),
-                ));
+                    &rb_errors,
+                );
+                return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
             }
         };
         if !is_reparse_or_symlink(&meta) {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
+            let rb_errors = restore_unlinked_links_refs(&unlinked);
+            let msg = format_rollback_failure(
                 format!(
                     "refusing to unlink '{}': path is no longer a symlink or reparse point",
                     plan.entry.relative_path
                 ),
-            ));
+                &rb_errors,
+            );
+            return Err(AgyLazyError::new(ErrorCode::AdapterSnapshotInvalid, msg));
         }
 
         #[cfg(windows)]
@@ -1210,14 +1351,46 @@ pub(crate) fn unlink_vaulted_links(plans: &[PreparedVaultLink]) -> Result<(), Ag
         #[cfg(not(windows))]
         let unlink_res = fs::remove_file(&plan.link_path);
 
-        unlink_res.map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
+        if let Err(err) = unlink_res {
+            let rb_errors = restore_unlinked_links_refs(&unlinked);
+            let msg = format_rollback_failure(
                 format!("failed to unlink '{}': {err}", plan.entry.relative_path),
-            )
-        })?;
+                &rb_errors,
+            );
+            return Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg));
+        }
+        unlinked.push(plan);
     }
     Ok(())
+}
+
+pub(crate) fn restore_unlinked_links_best_effort(plans: &[PreparedVaultLink]) -> Vec<String> {
+    let refs: Vec<&PreparedVaultLink> = plans.iter().collect();
+    restore_unlinked_links_refs(&refs)
+}
+
+fn restore_unlinked_links_refs(unlinked: &[&PreparedVaultLink]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for plan in unlinked {
+        if fs::symlink_metadata(&plan.link_path).is_ok() {
+            continue;
+        }
+        if let Some(parent) = plan.link_path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                errors.push(format!("{}: {err}", plan.entry.relative_path));
+                continue;
+            }
+        }
+        if let Err(err) = create_restored_link(&plan.link_path, &plan.entry) {
+            tracing::error!(
+                path = %plan.entry.relative_path,
+                error = %err,
+                "failed to roll back unlinked vault link"
+            );
+            errors.push(format!("{}: {}", plan.entry.relative_path, err.message));
+        }
+    }
+    errors
 }
 
 /// Phase 1 of link restore (fail-closed): validates every `VaultLinkEntry`, checks target
@@ -1274,6 +1447,7 @@ pub(crate) fn verify_vault_links_for_restore(
         #[cfg(windows)]
         if !skip_existing && entry.link_type == VaultLinkKind::Junction {
             validate_cmd_safe_path(&link_path, "vault_links.link_path")?;
+            validate_cmd_safe_path(Path::new(&entry.target_path), "vault_links.target_path")?;
         }
 
         plans.push(PreparedVaultLinkRestore {
@@ -1294,6 +1468,7 @@ pub(crate) fn apply_vault_links_restore(
         if plan.skip_existing {
             continue;
         }
+        plan.entry.validate()?;
         if let Some(parent) = plan.link_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 AgyLazyError::new(
@@ -1348,10 +1523,12 @@ fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), 
             reject_normalized_device_prefix(&entry.relative_path, "vault_links.relative_path")?;
             reject_normalized_device_prefix(&entry.target_path, "vault_links.target_path")?;
             validate_cmd_safe_path(link_path, "vault_links.link_path")?;
+            validate_cmd_safe_path(Path::new(&entry.target_path), "vault_links.target_path")?;
             // Normalize `/` to `\` because `cmd.exe`'s `mklink /J` treats `/` as a switch delimiter.
             let win_link = link_path.to_string_lossy().replace('/', "\\");
             let win_target = entry.target_path.replace('/', "\\");
             reject_normalized_device_prefix(&win_target, "vault_links.target_path")?;
+            validate_cmd_safe_path(Path::new(&win_target), "vault_links.target_path")?;
             let output = Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&win_link)
@@ -1384,10 +1561,14 @@ fn create_restored_link(link_path: &Path, entry: &VaultLinkEntry) -> Result<(), 
         }
         VaultLinkKind::Symlink => {
             let target = Path::new(&entry.target_path);
-            let res = if target.is_file() {
-                std::os::windows::fs::symlink_file(target, link_path)
-            } else {
+            let is_dir = match fs::metadata(target) {
+                Ok(meta) => meta.is_dir(),
+                Err(_) => entry.target_is_dir.unwrap_or(true),
+            };
+            let res = if is_dir {
                 std::os::windows::fs::symlink_dir(target, link_path)
+            } else {
+                std::os::windows::fs::symlink_file(target, link_path)
             };
             res.map_err(|err| {
                 AgyLazyError::new(
@@ -1587,8 +1768,12 @@ Tag value: Mount Point
             None
         );
         assert_eq!(
-            parse_windows_reparse_tag("Other Label : 0xa0000003\n"),
-            None
+            parse_windows_reparse_tag("재분석 태그 값 : 0xa0000003\n태그 값: Microsoft\n"),
+            Some(0xA000_0003)
+        );
+        assert_eq!(
+            parse_windows_reparse_tag("Analysepunkttypwert : 0xA000000C\n"),
+            Some(0xA000_000C)
         );
         assert_eq!(
             parse_windows_reparse_tag("Reparse Tag Value : 0x100000000\n"),
