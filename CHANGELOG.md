@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+First General Availability (GA) release of `antigravity-lazy-hub` (`agy-lazy`). Immutable promotion of verified `v1.0.0-rc.1` (`5c1f5f4`, 8/8 targets + SPDX 2.3 `SBOM.spdx.json` + SLSA provenance + live workstation smoke check) with **zero production code changes**.
+
+### Stability Guarantee
+- Activates **strict SemVer 2.0.0 post-1.0 compatibility guarantees** per [[sot:agy-lazy/versioning-and-release]]: `PATCH` for bug/security fixes, `MINOR` for backwards-compatible features, and `MAJOR` for breaking changes.
+- Records immutable GA promotion in [[change:agy-lazy/20261228070746]] (backed by [[evidence:agy-lazy/20261228065109]] and [[change:agy-lazy/20261228065109]]).
+
 ## [1.0.0-rc.1] - 2026-12-28
 
 Gate 3 GA surface freeze release candidate. Public contracts are frozen for final verification prior to immutable promotion to `v1.0.0`.

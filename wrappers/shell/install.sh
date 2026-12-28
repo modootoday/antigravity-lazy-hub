@@ -2,7 +2,7 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="1.0.0-rc.1"
+DEFAULT_VERSION="1.0.0"
 DEFAULT_BASE_URL="https://github.com/${REPO}/releases/download"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
