@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+Security and polish patch closing all 6 findings from the independent `v0.1.1` delta audit.
+
+### Security & Fixed
+- **Strict `file://` URI Parsing (`crates/cli/src/mcp_server.rs`):** Rejected non-local authorities, query/fragment components, percent-encoded or raw control characters, UNC/double-slash prefixes (blocking outbound Windows SMB/NTLM probes), non-disk Windows prefixes, and `..` traversal before touching the filesystem in `decode_file_uri_to_dir`.
+- **Workspace Exclusion Parity (`crates/cli/src/runtime.rs`):** Applied `is_usable_default_workspace` in both `AppRuntime::load_with_overrides` and `set_client_workspace_cwd`, normalizing `\\?\` / case / trailing separators and matching exact `plugins/agy-lazy` path components (allowing sibling repos like `plugins/agy-lazy-fork`).
+- **Control-Char Validation, Reparse Guard & Pool Key (`crates/router/src/dispatcher.rs`, `crates/agy-adapter/src/adapter.rs`, `crates/router/src/transport.rs`):** Validated raw `cwd` bytes before trimming; checked Windows `FILE_ATTRIBUTE_REPARSE_POINT` before writing `catalog-index.md` and used `entries.len()` for backup naming; switched `pool_key_for` separator from `@` to `\0`.
+
 ## [0.1.1] - 2026-12-28
 
 Patch release closing the three real-world natural-language recall and MCP execution gaps uncovered during live `v0.1.0` testing.

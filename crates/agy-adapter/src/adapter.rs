@@ -1087,7 +1087,14 @@ impl AdapterProjectionPort for AntigravityAdapter {
         if plan.scope == ProjectionScope::Global {
             let self_plugin_dir = self.config_root.join("plugins").join("agy-lazy");
             if let Ok(meta) = fs::symlink_metadata(&self_plugin_dir) {
-                if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                #[cfg(windows)]
+                let is_link = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+                };
+                #[cfg(not(windows))]
+                let is_link = meta.file_type().is_symlink();
+                if !is_link && meta.file_type().is_dir() {
                     let rel_path = "plugins/agy-lazy/rules/catalog-index.md".to_string();
                     let key = path_map_key(&rel_path);
                     if !covered_keys.contains(&key) {
@@ -1117,7 +1124,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                             })?;
                             let digest = sha256_hex(&original_bytes);
                             let backup_file =
-                                make_backup_filename(&checkpoint_id, next_backup_idx, &rel_path);
+                                make_backup_filename(&checkpoint_id, entries.len(), &rel_path);
                             let backup_path =
                                 resolve_contained_path(&self.snapshot_dir, &backup_file)?;
                             pending_backups.push((backup_path, original_bytes));

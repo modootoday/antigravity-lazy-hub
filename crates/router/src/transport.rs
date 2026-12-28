@@ -800,7 +800,7 @@ impl LazyMcpTransport {
         match (&server.transport, effective_cwd) {
             (McpTransportKind::Stdio { .. }, Some(dir)) => {
                 let norm = normalize_cwd_key(dir);
-                format!("{}@{norm}", server.name)
+                format!("{}\0{norm}", server.name)
             }
             _ => server.name.clone(),
         }

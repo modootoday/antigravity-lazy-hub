@@ -349,8 +349,20 @@ impl MetaToolRouter {
 
         let validated_cwd = match input.cwd.as_deref() {
             Some(raw) => {
+                if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return LazyCallOutput::failure(
+                        input.id.unwrap_or_default(),
+                        CatalogItemKind::McpTool,
+                        ErrorEnvelope::new(
+                            ErrorCode::SchemaInvalid,
+                            "cwd must not contain control characters",
+                        ),
+                        elapsed_ms(start),
+                        Some(false),
+                    );
+                }
                 let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                if trimmed.is_empty() {
                     return LazyCallOutput::failure(
                         input.id.unwrap_or_default(),
                         CatalogItemKind::McpTool,
@@ -1633,5 +1645,31 @@ mod tests {
             .map(|i| format!("item_{i:02}"))
             .collect();
         assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn call_rejects_leading_and_trailing_control_chars_in_cwd() {
+        let router = MetaToolRouter::new(
+            Arc::new(MockCatalog::new(vec![])),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![],
+            5_000,
+        );
+        for bad in ["\n/tmp\r", "\t/tmp", "/tmp\x0b", "/tmp\x7f"] {
+            let out = router
+                .call(LazyCallInput {
+                    id: Some("skill:s1".to_string()),
+                    arguments: Some(Map::new()),
+                    cwd: Some(bad.to_string()),
+                    pipeline: None,
+                    select: None,
+                    max_result_chars: None,
+                    timeout_ms: 5_000,
+                })
+                .await;
+            assert!(!out.ok);
+            assert_eq!(out.error.unwrap().code, ErrorCode::SchemaInvalid);
+        }
     }
 }
