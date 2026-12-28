@@ -239,7 +239,11 @@ impl AntigravityDiscovery {
             if !plugins_filter.allows(plugin_name, None) {
                 continue;
             }
-            if config_disabled.contains(plugin_name) || is_plugin_manifest_disabled(&plugin_dir) {
+            if config_disabled
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(plugin_name))
+                || is_plugin_manifest_disabled(&plugin_dir)
+            {
                 continue;
             }
             let plugin_source = format!("{scope_label}:plugin:{plugin_name}");

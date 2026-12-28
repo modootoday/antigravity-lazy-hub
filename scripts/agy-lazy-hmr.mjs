@@ -1192,9 +1192,15 @@ export async function runHmrSession({
         writeLineSafe(stdout, TOOLS_LIST_CHANGED_NOTIFICATION);
       }
 
-      logStderr(
-        `[agy-lazy] hot-swapped MCP worker (${reason}) -> ${newBinaryPath}`,
-      );
+      if (!newState.retired && !newState.exitHandled) {
+        logStderr(
+          `[agy-lazy] hot-swapped MCP worker (${reason}) -> ${newBinaryPath}`,
+        );
+      } else {
+        logStderr(
+          `[agy-lazy] MCP worker exited during hot-swap handoff; scheduling respawn`,
+        );
+      }
     } finally {
       candidateChild = null;
       draining = false;
@@ -1294,7 +1300,14 @@ export async function runHmrSession({
       draining = false;
       swapping = false;
       if (!shuttingDown && !sessionEnded && !reloadingHmr) {
-        flushPendingQueue(activeState);
+        if (
+          activeState &&
+          (activeState.retired || activeState.exitHandled)
+        ) {
+          void handleUnexpectedExit(activeState, null, null);
+        } else {
+          flushPendingQueue(activeState);
+        }
       }
     }
   }

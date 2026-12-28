@@ -2,7 +2,7 @@
 
 Hybrid lazy-loading hub for **Google Antigravity (`agy`)** skills (`SKILL.md`) and MCP tools. Exposes high-frequency essentials natively (`pinned`) and routes the remaining catalog through **3 unified meta-tools** (`lazy_find`, `lazy_inspect`, `lazy_call`) to reduce system prompt bloat without causing token inversion.
 
-> **Current Version: `v0.1.0-rc.14`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, 3-layer HMR MCP launcher, symmetric `agy-lazy plugin` CLI, read-only `SessionStart` drift hook, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
+> **Current Version: `v0.1.0-rc.15`.** Bounded-context Rust core, Lua 5.4 sandbox, non-destructive Antigravity adapter, CLI Composition Root, root Antigravity plugin bundle, 3-layer HMR MCP launcher, symmetric `agy-lazy plugin` CLI, read-only `SessionStart` drift hook, and thin wrappers are active per [[sot:agy-lazy/conventions]] and [[plan:agy-lazy/20261226190935]].
 
 ## Install Directly in Google Antigravity (`agy`)
 
@@ -29,7 +29,7 @@ agy-lazy plugin status --scope global # zero-mutation, zero-spawn drift check
 
 A read-only `SessionStart` hook (`hooks.json` → `scripts/agy-lazy-session-hook.mjs`) runs `agy-lazy plugin status --scope global` once per new session and emits a single inline notice **only** when unabsorbed external plugins/skills/MCP servers are detected (fail-open `{}` otherwise). Nothing is modified automatically until the user asks to absorb/sync.
 
-## Architecture & Highlights (`v0.1.0-rc.14`)
+## Architecture & Highlights (`v0.1.0-rc.15`)
 
 Per [[sot:agy-lazy/agy-adapter-contract]], [[adr:agy-lazy/20261227062117]], [[adr:agy-lazy/20261227074000]], and [[plan:agy-lazy/20261227015812]]:
 
@@ -44,7 +44,7 @@ Per [[sot:agy-lazy/agy-adapter-contract]], [[adr:agy-lazy/20261227062117]], [[ad
 - **Architecture Decisions (`adr`):** <!-- spec:count find type=adr -->9<!-- /spec:count --> records (see [SOT_INDEX.md](SOT_INDEX.md))
 - **Roadmaps (`plan`):** <!-- spec:count find type=plan -->2<!-- /spec:count --> active plans ([[plan:agy-lazy/20261226190935]], [[plan:agy-lazy/20261227015812]])
 - **Evidence (`evidence`):** <!-- spec:count find type=evidence -->5<!-- /spec:count --> benchmark records ([[evidence:agy-lazy/20261226200415]], [[evidence:agy-lazy/20261226233950]], [[evidence:agy-lazy/20261227004734]], [[evidence:agy-lazy/20261227013315]], [[evidence:agy-lazy/20261227032357]])
-- **Changes (`change`):** <!-- spec:count find type=change -->10<!-- /spec:count --> release records ([[change:agy-lazy/20261226200416]], [[change:agy-lazy/20261226233950]], [[change:agy-lazy/20261227004735]], [[change:agy-lazy/20261227013316]], [[change:agy-lazy/20261227032358]])
+- **Changes (`change`):** <!-- spec:count find type=change -->10<!-- /spec:count --> release records (see [SOT_INDEX.md](SOT_INDEX.md): [[change:agy-lazy/20261226200416]], [[change:agy-lazy/20261226233950]], [[change:agy-lazy/20261227004735]], [[change:agy-lazy/20261227013316]], [[change:agy-lazy/20261227032358]], [[change:agy-lazy/20261227043001]], [[change:agy-lazy/20261227054301]], [[change:agy-lazy/20261227062517]], [[change:agy-lazy/20261227071000]], [[change:agy-lazy/20261227074100]])
 
 | Entry Document | Canonical Source | Purpose |
 | --- | --- | --- |

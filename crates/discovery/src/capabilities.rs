@@ -85,7 +85,8 @@ pub fn is_official_marketplace(marketplace: Option<&str>) -> bool {
 ///
 /// Returns an empty map if `agy` is unavailable, exits non-zero, or returns unexpected JSON.
 pub fn load_agy_plugin_metadata() -> BTreeMap<String, PluginExternalMeta> {
-    let output = match Command::new("agy")
+    let bin = std::env::var_os("AGY_BIN").unwrap_or_else(|| std::ffi::OsString::from("agy"));
+    let output = match Command::new(&bin)
         .args(["plugin", "list", "--json"])
         .output()
     {
@@ -159,36 +160,50 @@ pub fn scan_plugin_capabilities(
         return Ok(Vec::new());
     }
 
-    let config_disabled = read_disabled_plugins_from_config(config_root);
+    let config_disabled: BTreeSet<String> = read_disabled_plugins_from_config(config_root)
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     let mut subdirs = sorted_child_dirs(&plugins_dir)?;
     subdirs.sort();
+
+    let lookup_external_meta = |name: &str| -> Option<&PluginExternalMeta> {
+        if let Some(meta) = external_meta.get(name) {
+            return Some(meta);
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            return external_meta
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v);
+        }
+        None
+    };
 
     let mut summaries = Vec::with_capacity(subdirs.len());
     for plugin_dir in subdirs {
         let Some(plugin_name) = plugin_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if config_disabled.contains(plugin_name)
-            || external_meta.get(plugin_name).and_then(|m| m.enabled) == Some(false)
+        let ext_meta = lookup_external_meta(plugin_name);
+        if config_disabled.contains(&plugin_name.to_ascii_lowercase())
+            || ext_meta.and_then(|m| m.enabled) == Some(false)
             || is_plugin_manifest_disabled(&plugin_dir)
         {
             continue;
         }
 
         let plugin_json = read_plugin_manifest(&plugin_dir);
-        let marketplace = external_meta
-            .get(plugin_name)
-            .and_then(|m| m.marketplace.clone())
-            .or_else(|| {
-                plugin_json.as_ref().and_then(|obj| {
-                    obj.get("marketplace")
-                        .or_else(|| obj.get("source"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-            });
+        let marketplace = ext_meta.and_then(|m| m.marketplace.clone()).or_else(|| {
+            plugin_json.as_ref().and_then(|obj| {
+                obj.get("marketplace")
+                    .or_else(|| obj.get("source"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        });
 
         let has_hooks =
             plugin_dir.join("hooks.json").is_file() || dir_is_non_empty(&plugin_dir.join("hooks"));
@@ -207,7 +222,12 @@ pub fn scan_plugin_capabilities(
         let skill_count = count_plugin_skills(&plugin_dir.join("skills"));
 
         let mut auth_provider_set = BTreeSet::new();
-        for rel in ["auth.json", "remote_auth.json"] {
+        for rel in [
+            "auth.json",
+            ".antigravity-plugin/auth.json",
+            "remote_auth.json",
+            ".antigravity-plugin/remote_auth.json",
+        ] {
             collect_provider_keys(&plugin_dir.join(rel), &mut auth_provider_set);
         }
 
@@ -253,6 +273,39 @@ pub fn scan_plugin_capabilities(
                         "agy-lazy: warning: failed to read '{}': {err}",
                         mcp_path.display()
                     );
+                }
+            }
+        }
+        // Scan inline `mcpServers` inside `plugin.json` / `.antigravity-plugin/plugin.json`.
+        for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
+            let manifest_path = plugin_dir.join(manifest_rel);
+            let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(inline_servers) = root.get("mcpServers") else {
+                continue;
+            };
+            if inline_servers.is_null() {
+                continue;
+            }
+            let wrapped = serde_json::json!({ "mcpServers": inline_servers }).to_string();
+            collect_mcp_auth_provider_types_from_str(&wrapped, &mut auth_provider_set);
+            let source = format!("global:plugin:{plugin_name}");
+            if let Ok(parsed) = parse_mcp_config_detailed(&wrapped, &source, Some(&plugin_dir)) {
+                for p in parsed {
+                    seen_server_names.insert(p.config.name.clone());
+                    if p.oauth_managed {
+                        oauth_managed_set.insert(p.config.name);
+                    }
                 }
             }
         }
@@ -594,16 +647,20 @@ pub fn discover_plugin_skill_vault_targets(
     candidate_plugins: &[String],
     exclude_plugins: &[String],
 ) -> Vec<PluginSkillVaultTarget> {
-    let excluded: BTreeSet<&str> = exclude_plugins.iter().map(|s| s.trim()).collect();
+    let excluded: BTreeSet<String> = exclude_plugins
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
+        let plugin_lower = plugin_name.to_ascii_lowercase();
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(plugin_name)
-            || !seen_plugins.insert(plugin_name.to_string())
+            || excluded.contains(&plugin_lower)
+            || !seen_plugins.insert(plugin_lower)
         {
             continue;
         }
@@ -946,16 +1003,20 @@ pub fn discover_plugin_rule_demote_targets(
     candidate_plugins: &[String],
     exclude_plugins: &[String],
 ) -> Vec<PluginRuleDemoteTarget> {
-    let excluded: BTreeSet<&str> = exclude_plugins.iter().map(|s| s.trim()).collect();
+    let excluded: BTreeSet<String> = exclude_plugins
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
+        let plugin_lower = plugin_name.to_ascii_lowercase();
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(plugin_name)
-            || !seen_plugins.insert(plugin_name.to_string())
+            || excluded.contains(&plugin_lower)
+            || !seen_plugins.insert(plugin_lower)
         {
             continue;
         }
@@ -1196,7 +1257,7 @@ pub fn discover_plugin_mcp_proxy_targets(
 /// Strips partial overlay server entries (carrying `authProviderType` without any
 /// endpoint field such as `command`, `url`, or `serverUrl`) from
 /// `com.google.antigravity/mcp_config.json` so sibling full server definitions parse cleanly.
-pub(crate) fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
+pub fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
     let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
         return raw.to_string();
     };

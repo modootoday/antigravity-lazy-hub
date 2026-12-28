@@ -37,6 +37,7 @@ export function findOnPath(
   binaryName,
   env = process.env,
   platform = process.platform,
+  { nativeOnly = false } = {},
 ) {
   const pathValue = env.PATH || env.Path || "";
   if (!pathValue) {
@@ -45,7 +46,9 @@ export function findOnPath(
   const sep = platform === "win32" ? ";" : ":";
   const candidates =
     platform === "win32" && !path.extname(binaryName)
-      ? [`${binaryName}.exe`, `${binaryName}.cmd`, `${binaryName}.bat`, binaryName]
+      ? nativeOnly
+        ? [`${binaryName}.exe`, binaryName]
+        : [`${binaryName}.exe`, `${binaryName}.cmd`, `${binaryName}.bat`, binaryName]
       : [binaryName];
 
   for (const rawEntry of pathValue.split(sep)) {
@@ -63,30 +66,75 @@ export function findOnPath(
   return null;
 }
 
-function findCachedLauncherBinary(env, platform, homeDir) {
-  const cacheRoot =
-    platform === "win32"
-      ? path.join(
-          env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
-          "agy-lazy",
-          "cache",
-        )
-      : path.join(env.XDG_CACHE_HOME || path.join(homeDir, ".cache"), "agy-lazy");
+const SEMVER_TAG_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/;
+
+export function compareVersionTagsDesc(a, b) {
+  const ma = SEMVER_TAG_RE.exec(String(a ?? ""));
+  const mb = SEMVER_TAG_RE.exec(String(b ?? ""));
+  if (!ma && !mb) {
+    return String(b ?? "").localeCompare(String(a ?? ""));
+  }
+  if (!ma) return 1;
+  if (!mb) return -1;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(mb[i]) - Number(ma[i]);
+    if (diff !== 0) return diff;
+  }
+  const aIsStable = ma[4] === undefined;
+  const bIsStable = mb[4] === undefined;
+  if (aIsStable !== bIsStable) {
+    return aIsStable ? -1 : 1;
+  }
+  if (aIsStable && bIsStable) {
+    return 0;
+  }
+  return Number(mb[4]) - Number(ma[4]);
+}
+
+export function findCachedLauncherBinary(env, platform, homeDir) {
+  let cacheRoot;
+  if (platform === "win32") {
+    cacheRoot = path.join(
+      env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+      "agy-lazy",
+      "cache",
+    );
+  } else if (platform === "darwin") {
+    cacheRoot = path.join(homeDir, "Library", "Caches", "agy-lazy");
+  } else {
+    cacheRoot = path.join(
+      env.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
+      "agy-lazy",
+    );
+  }
   const exeName = platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
-  let entries;
+  let versionEntries;
   try {
-    entries = fs.readdirSync(cacheRoot, { withFileTypes: true });
+    versionEntries = fs.readdirSync(cacheRoot, { withFileTypes: true });
   } catch {
     return null;
   }
-  entries.sort((a, b) => b.name.localeCompare(a.name));
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
+  versionEntries.sort((a, b) => compareVersionTagsDesc(a.name, b.name));
+  for (const versionEntry of versionEntries) {
+    if (!versionEntry.isDirectory()) {
       continue;
     }
-    const candidate = path.join(cacheRoot, entry.name, exeName);
-    if (isExecutableFile(candidate, platform)) {
-      return candidate;
+    const versionDir = path.join(cacheRoot, versionEntry.name);
+    let targetEntries;
+    try {
+      targetEntries = fs.readdirSync(versionDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    targetEntries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const targetEntry of targetEntries) {
+      if (!targetEntry.isDirectory()) {
+        continue;
+      }
+      const candidate = path.join(versionDir, targetEntry.name, exeName);
+      if (isExecutableFile(candidate, platform)) {
+        return candidate;
+      }
     }
   }
   return null;
@@ -102,9 +150,11 @@ export function resolveBinaryPath(
     return isExecutableFile(explicit, platform) ? explicit : null;
   }
 
-  const onPath = findOnPath("agy-lazy", env, platform);
-  if (onPath) {
-    return onPath;
+  const nativeOnPath = findOnPath("agy-lazy", env, platform, {
+    nativeOnly: true,
+  });
+  if (nativeOnPath) {
+    return nativeOnPath;
   }
 
   const fallback =
@@ -121,13 +171,24 @@ export function resolveBinaryPath(
     return fallback;
   }
 
-  return findCachedLauncherBinary(env, platform, homeDir);
+  const cached = findCachedLauncherBinary(env, platform, homeDir);
+  if (cached) {
+    return cached;
+  }
+
+  if (platform === "win32") {
+    return findOnPath("agy-lazy", env, platform, { nativeOnly: false });
+  }
+
+  return null;
 }
 
 export function sanitizeDetail(raw) {
   const cleaned = String(raw ?? "")
     .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
     .replaceAll("`", "'")
+    .replace(/[\[\]]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   if (cleaned.length <= MAX_DETAIL_CHARS) {
@@ -142,7 +203,12 @@ function summarizeDrift(status) {
   }
   const parts = [];
   if (Array.isArray(status.unabsorbed_plugins) && status.unabsorbed_plugins.length > 0) {
-    parts.push(`plugins: ${status.unabsorbed_plugins.join(", ")}`);
+    const safePlugins = status.unabsorbed_plugins
+      .map((p) => sanitizeDetail(String(p ?? "").replace(/[()]/g, "")))
+      .filter(Boolean);
+    if (safePlugins.length > 0) {
+      parts.push(`plugins: ${safePlugins.join(", ")}`);
+    }
   }
   if (Array.isArray(status.new_disable_plugins) && status.new_disable_plugins.length > 0) {
     parts.push(`${status.new_disable_plugins.length} plugin(s) to disable`);
@@ -210,12 +276,30 @@ export function runSessionHook({
 
   let res;
   try {
-    res = spawnFn(binPath, ["plugin", "status", "--scope", "global"], {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
+      if (/["&|<>^%!\r\n\0]/.test(binPath)) {
+        return {};
+      }
+      const comspec = env.ComSpec || "cmd.exe";
+      res = spawnFn(
+        comspec,
+        ["/d", "/s", "/c", `""${binPath}" plugin status --scope global"`],
+        {
+          encoding: "utf8",
+          timeout: timeoutMs,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+    } else {
+      res = spawnFn(binPath, ["plugin", "status", "--scope", "global"], {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    }
   } catch {
     return {};
   }

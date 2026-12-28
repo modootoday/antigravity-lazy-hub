@@ -6,16 +6,16 @@ use crate::runtime::{
 use agy_lazy_adapter::{evaluate_protection, AntigravityAdapter};
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyError, ErrorCode, ManagedInventory, McpServerConfig,
-    McpTransportKind, ProjectionPlan, ProjectionScope, ProtectionReason, SnapshotManifest,
-    INVENTORY_SCHEMA_VERSION,
+    McpTransportKind, OfficialMarketplacePolicy, ProjectionPlan, ProjectionScope, ProtectionReason,
+    SnapshotManifest, INVENTORY_SCHEMA_VERSION,
 };
 use agy_lazy_discovery::{
     cache_scope_for_source, current_unix_ms, discover_direct_skill_dirs,
     discover_direct_skill_links, discover_plugin_rule_demote_targets,
     discover_plugin_skill_vault_targets, is_plugin_manifest_disabled, is_self_server,
     load_agy_plugin_metadata, parse_mcp_config_detailed, read_disabled_plugins_from_config,
-    scan_plugin_capabilities, CacheLookup, SchemaCache, ServerHealthStore,
-    PLUGIN_MCP_CONFIG_CANDIDATES,
+    scan_plugin_capabilities, strip_partial_auth_overlay_entries_json, CacheLookup,
+    PluginExternalMeta, SchemaCache, ServerHealthStore, PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,53 @@ pub(crate) fn extract_plugin_name(target: &str) -> &str {
     }
 }
 
+/// Validates a positional plugin target argument before forwarding to `agy plugin`.
+/// Rejects empty strings, control characters, and leading `-` flags to prevent argument injection.
+fn validate_plugin_target_arg<'a>(raw: &'a str, label: &str) -> Result<&'a str, AgyLazyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label} must not be empty"),
+        ));
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label} must not contain control characters"),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AgyLazyError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label} must not start with '-' (got '{trimmed}')"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_plain_plugin_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.contains('\0')
+}
+
+/// Extracts a safe plain directory name suitable for `adapter.prune_plugin` from either
+/// a bare `plugin[@marketplace]` target or a filesystem path / repository URL.
+fn extract_prune_plugin_name(target: &str) -> Option<String> {
+    let name = extract_plugin_name(target);
+    if is_plain_plugin_dir_name(name) {
+        return Some(name.to_string());
+    }
+    let trimmed = name.trim_end_matches(['/', '\\']).trim_end_matches(".git");
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    is_plain_plugin_dir_name(leaf).then(|| leaf.to_string())
+}
+
 pub(crate) fn is_self_plugin_target(target: &str) -> bool {
     let name = extract_plugin_name(target);
     if name.eq_ignore_ascii_case("agy-lazy") {
@@ -135,15 +182,31 @@ fn resolve_config_root_fast(
     }
 }
 
-fn extract_pinned_sets(pinned: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut pinned_skills = BTreeSet::new();
+struct PinnedMatchers {
+    plugin_skills: BTreeSet<(String, String)>,
+    plugin_wildcards: BTreeSet<String>,
+    pinned_servers: BTreeSet<String>,
+}
+
+fn extract_pinned_matchers(pinned: &[String]) -> PinnedMatchers {
+    let mut plugin_skills = BTreeSet::new();
+    let mut plugin_wildcards = BTreeSet::new();
     let mut pinned_servers = BTreeSet::new();
     for raw in pinned {
         let entry = raw.trim();
         if let Some(rest) = entry.strip_prefix("skill:") {
-            let leaf = rest.rsplit(':').next().unwrap_or(rest).trim();
-            if !leaf.is_empty() && leaf != "*" {
-                pinned_skills.insert(leaf.to_ascii_lowercase());
+            let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+            if parts.len() >= 2 {
+                let plugin = parts[0];
+                let skill = parts[1..].join(":");
+                if !plugin.is_empty() && !skill.is_empty() {
+                    if skill == "*" {
+                        plugin_wildcards.insert(plugin.to_ascii_lowercase());
+                    } else {
+                        plugin_skills
+                            .insert((plugin.to_ascii_lowercase(), skill.to_ascii_lowercase()));
+                    }
+                }
             }
         } else if let Some(rest) = entry.strip_prefix("mcp:") {
             let srv = rest.split(':').next().unwrap_or("").trim();
@@ -152,7 +215,31 @@ fn extract_pinned_sets(pinned: &[String]) -> (BTreeSet<String>, BTreeSet<String>
             }
         }
     }
-    (pinned_skills, pinned_servers)
+    PinnedMatchers {
+        plugin_skills,
+        plugin_wildcards,
+        pinned_servers,
+    }
+}
+
+fn strip_yaml_value(raw: &str) -> &str {
+    let v = raw.trim();
+    if let Some(quote) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some(end_idx) = v[1..].find(quote) {
+            return v[1..1 + end_idx].trim();
+        }
+    }
+    let without_comment = match (v.find(" #"), v.find("\t#")) {
+        (Some(a), Some(b)) => &v[..a.min(b)],
+        (Some(a), None) => &v[..a],
+        (None, Some(b)) => &v[..b],
+        (None, None) => v,
+    };
+    without_comment
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
 }
 
 fn read_skill_frontmatter_name_fast(skill_dir: &Path) -> Option<String> {
@@ -166,9 +253,13 @@ fn read_skill_frontmatter_name_fast(skill_dir: &Path) -> Option<String> {
         if t == "---" || t == "..." {
             break;
         }
+        // Require top-level key so indented `name:` fields (e.g. under `metadata:`) never match.
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim() == "name" {
-                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                let val = strip_yaml_value(v);
                 if !val.is_empty() {
                     return Some(val.to_string());
                 }
@@ -176,6 +267,78 @@ fn read_skill_frontmatter_name_fast(skill_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Zero-spawn local reader for marketplace/source metadata in `plugins.json` and `config.json`.
+/// Never reads or logs credentials/secret fields.
+fn read_local_plugin_external_meta(config_root: &Path) -> BTreeMap<String, PluginExternalMeta> {
+    let mut out = BTreeMap::new();
+    let mut record = |name: &str, obj: &serde_json::Map<String, Value>| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let marketplace = obj
+            .get("marketplace")
+            .or_else(|| obj.get("source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let enabled = obj.get("enabled").and_then(Value::as_bool);
+        if marketplace.is_some() || enabled.is_some() {
+            let entry = out
+                .entry(trimmed.to_string())
+                .or_insert(PluginExternalMeta {
+                    marketplace: None,
+                    enabled: None,
+                });
+            if entry.marketplace.is_none() {
+                entry.marketplace = marketplace;
+            }
+            if entry.enabled.is_none() {
+                entry.enabled = enabled;
+            }
+        }
+    };
+
+    let plugins_json = config_root.join("plugins.json");
+    if let Ok(raw) = fs::read_to_string(&plugins_json) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = val
+                .as_array()
+                .or_else(|| val.get("plugins").and_then(Value::as_array))
+            {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                            record(name, obj);
+                        }
+                    }
+                }
+            } else if let Some(map) = val.get("plugins").and_then(Value::as_object) {
+                for (name, v) in map {
+                    if let Some(obj) = v.as_object() {
+                        record(name, obj);
+                    }
+                }
+            }
+        }
+    }
+
+    let config_json = config_root.join("config.json");
+    if let Ok(raw) = fs::read_to_string(&config_json) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(map) = val.get("plugins").and_then(Value::as_object) {
+                for (name, v) in map {
+                    if let Some(obj) = v.as_object() {
+                        record(name, obj);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn plugin_has_auth_bundle(plugin_dir: &Path) -> bool {
@@ -203,21 +366,7 @@ fn read_active_mcp_servers_from_file(
     };
     let effective =
         if mcp_path.ends_with(Path::new("com.google.antigravity").join("mcp_config.json")) {
-            // Avoid parse errors on auth-provider-only overlay files.
-            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
-                return Vec::new();
-            };
-            if let Some(servers) = val.get_mut("mcpServers").and_then(Value::as_object_mut) {
-                servers.retain(|_, spec| {
-                    spec.as_object().is_none_or(|obj| {
-                        obj.contains_key("command")
-                            || obj.contains_key("url")
-                            || obj.contains_key("serverUrl")
-                            || obj.get("authProviderType").is_none()
-                    })
-                });
-            }
-            serde_json::to_string(&val).unwrap_or(raw)
+            strip_partial_auth_overlay_entries_json(&raw)
         } else {
             raw
         };
@@ -259,15 +408,13 @@ fn read_plugin_active_servers_with_auth(
             let Some(spec) = spec_val.as_object() else {
                 continue;
             };
-            if spec.get("disabled").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
+            let is_disabled = spec.get("disabled").and_then(Value::as_bool) == Some(true);
             let has_auth_provider = spec.get("authProviderType").is_some_and(|v| match v {
                 Value::Null => false,
                 Value::String(s) => !s.trim().is_empty(),
                 _ => true,
             });
-            if has_auth_provider {
+            if is_disabled || has_auth_provider {
                 auth_protected.insert(srv_name.clone());
             }
         }
@@ -323,6 +470,7 @@ pub(crate) fn run_plugin_status_fast(
 ) -> Result<PluginDriftReport, AgyLazyError> {
     let loaded = load_raw_and_validate_config(workspace, explicit_config)?;
     let config = loaded.config;
+    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
     let config_root = resolve_config_root_fast(workspace, scope, config_root_override)?;
     let adapter = AntigravityAdapter::new_with_scope(config_root.clone(), &config.adapter, scope);
     let snapshot_dir = adapter.snapshot_dir().to_path_buf();
@@ -335,8 +483,18 @@ pub(crate) fn run_plugin_status_fast(
         ProjectionScope::Workspace => "workspace",
     };
 
-    // Local disk capability scan only (zero external CLI spawns).
-    let plugin_capabilities = scan_plugin_capabilities(&config_root, &BTreeMap::new())?;
+    // Local disk capability scan first (zero external CLI spawns for default `CapabilitiesOnly`).
+    let mut external_meta = read_local_plugin_external_meta(&config_root);
+    let mut plugin_capabilities = scan_plugin_capabilities(&config_root, &external_meta)?;
+    if config.adapter.protection.official_marketplace_policy == OfficialMarketplacePolicy::All
+        && use_external_meta
+        && plugin_capabilities.iter().any(|c| c.marketplace.is_none())
+    {
+        for (name, meta) in load_agy_plugin_metadata() {
+            external_meta.insert(name, meta);
+        }
+        plugin_capabilities = scan_plugin_capabilities(&config_root, &external_meta)?;
+    }
     let config_disabled_lower: BTreeSet<String> = read_disabled_plugins_from_config(&config_root)
         .into_iter()
         .map(|s| s.to_ascii_lowercase())
@@ -361,7 +519,8 @@ pub(crate) fn run_plugin_status_fast(
         })
         .collect();
 
-    let (pinned_skills, pinned_servers) = extract_pinned_sets(&config.pinning.pinned);
+    let pinned = extract_pinned_matchers(&config.pinning.pinned);
+    let pinned_servers = &pinned.pinned_servers;
     let protected_server_names: BTreeSet<&str> = config
         .adapter
         .protection
@@ -435,6 +594,40 @@ pub(crate) fn run_plugin_status_fast(
                         .or_insert_with(|| (plugin_name.to_string(), srv_cfg));
                 }
             }
+            // Read-only scan of inline `mcpServers` in `plugin.json` / `.antigravity-plugin/plugin.json`
+            // for protection evaluation (not added to `live_server_to_plugin` since inline manifests
+            // are never surgically rewritten).
+            for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
+                let manifest_path = plugin_dir.join(manifest_rel);
+                let Ok(m_meta) = fs::symlink_metadata(&manifest_path) else {
+                    continue;
+                };
+                if is_reparse_or_symlink(&m_meta) || !m_meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                    continue;
+                };
+                let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(inline_servers) = root.get("mcpServers") else {
+                    continue;
+                };
+                if inline_servers.is_null() {
+                    continue;
+                }
+                let wrapped = json!({ "mcpServers": inline_servers }).to_string();
+                if let Ok(entries) =
+                    parse_mcp_config_detailed(&wrapped, &plugin_source, Some(&plugin_dir))
+                {
+                    for entry in entries {
+                        if !is_self_server(&entry.config) {
+                            all_eval_servers.push(entry.config);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -486,48 +679,21 @@ pub(crate) fn run_plugin_status_fast(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    // Direct skills not explicitly pinned.
+    // Direct skills (matches `sync` / `dry_run_sync`: vaults all discovered direct skills).
     let new_vault_skills: Vec<String> = if config.adapter.protection.vault_direct_skills {
         discover_direct_skill_dirs(&config_root)
-            .into_iter()
-            .filter(|dir| {
-                let dir_name = dir.to_ascii_lowercase();
-                if pinned_skills.contains(&dir_name) {
-                    return false;
-                }
-                if let Some(fm_name) =
-                    read_skill_frontmatter_name_fast(&config_root.join("skills").join(dir))
-                {
-                    if pinned_skills.contains(&fm_name.to_ascii_lowercase()) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect()
     } else {
         Vec::new()
     };
 
-    // Direct skill links not explicitly pinned.
+    // Direct skill links (matches `sync` / `dry_run_sync`: vaults all discovered direct links).
     let new_vault_links: Vec<String> = if config.adapter.protection.vault_links {
         discover_direct_skill_links(&config_root)
-            .into_iter()
-            .filter(|rel| {
-                let leaf = rel
-                    .replace('\\', "/")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(rel)
-                    .to_ascii_lowercase();
-                !pinned_skills.contains(&leaf)
-            })
-            .collect()
     } else {
         Vec::new()
     };
 
-    // Sub-plugin skills on active non-disabled plugins (skipping pinned skills).
+    // Sub-plugin skills on active non-disabled plugins (skipping pinned plugin skills to match `vault.rs`).
     let new_vault_plugin_skills: Vec<String> = if config.adapter.protection.vault_plugin_skills {
         discover_plugin_skill_vault_targets(
             &config_root,
@@ -536,24 +702,53 @@ pub(crate) fn run_plugin_status_fast(
         )
         .into_iter()
         .filter(|t| !disabling_lower.contains(&t.plugin_name.to_ascii_lowercase()))
-        .filter(|t| match t.skill_dir.as_deref() {
-            Some(dir) => {
-                if pinned_skills.contains(&dir.to_ascii_lowercase()) {
-                    return false;
-                }
-                let sdir = config_root
-                    .join("plugins")
-                    .join(&t.plugin_name)
-                    .join("skills")
-                    .join(dir);
-                if let Some(fm_name) = read_skill_frontmatter_name_fast(&sdir) {
-                    if pinned_skills.contains(&fm_name.to_ascii_lowercase()) {
+        .filter(|t| {
+            let p_lower = t.plugin_name.to_ascii_lowercase();
+            if pinned.plugin_wildcards.contains(&p_lower) {
+                return false;
+            }
+            match t.skill_dir.as_deref() {
+                Some(dir) => {
+                    if pinned
+                        .plugin_skills
+                        .contains(&(p_lower.clone(), dir.to_ascii_lowercase()))
+                    {
                         return false;
                     }
+                    let sdir = config_root
+                        .join("plugins")
+                        .join(&t.plugin_name)
+                        .join("skills")
+                        .join(dir);
+                    if let Some(fm_name) = read_skill_frontmatter_name_fast(&sdir) {
+                        if pinned
+                            .plugin_skills
+                            .contains(&(p_lower, fm_name.to_ascii_lowercase()))
+                        {
+                            return false;
+                        }
+                    }
+                    true
                 }
-                true
+                None => {
+                    if pinned.plugin_skills.iter().any(|(p, _)| p == &p_lower) {
+                        return false;
+                    }
+                    let sdir = config_root
+                        .join("plugins")
+                        .join(&t.plugin_name)
+                        .join("skills");
+                    if let Some(fm_name) = read_skill_frontmatter_name_fast(&sdir) {
+                        if pinned
+                            .plugin_skills
+                            .contains(&(p_lower, fm_name.to_ascii_lowercase()))
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                }
             }
-            None => true,
         })
         .map(|t| match t.skill_dir {
             Some(dir) => format!("{}/{dir}", t.plugin_name),
@@ -579,7 +774,7 @@ pub(crate) fn run_plugin_status_fast(
         Vec::new()
     };
 
-    // Live root mcp_config.json servers not kept natively.
+    // Live root mcp_config.json servers not kept natively (matches `sync`: does not apply `ignore_servers`).
     let new_proxy_servers: Vec<String> = live_global_servers
         .iter()
         .map(|s| &s.name)
@@ -587,7 +782,6 @@ pub(crate) fn run_plugin_status_fast(
             !evaluation.keep_server_names.contains(name.as_str())
                 && !pinned_servers.contains(name.as_str())
                 && !protected_server_names.contains(name.as_str())
-                && !ignore_servers.contains(name.as_str())
         })
         .cloned()
         .collect();
@@ -627,14 +821,9 @@ pub(crate) fn run_plugin_status_fast(
     };
     let schema_cache = SchemaCache::new(cache_dir.clone(), ttl_sec);
     let mut open_circuits = BTreeSet::new();
-    for dir in [
-        workspace.join(DEFAULT_CACHE_REL),
-        config_root.join(DEFAULT_CACHE_REL),
-    ] {
-        for entry in ServerHealthStore::new(dir).list_unhealthy(now_ms) {
-            if entry.circuit_open {
-                open_circuits.insert(entry.server_name);
-            }
+    for entry in ServerHealthStore::new(cache_dir).list_unhealthy(now_ms) {
+        if entry.circuit_open {
+            open_circuits.insert(entry.server_name);
         }
     }
 
@@ -649,7 +838,6 @@ pub(crate) fn run_plugin_status_fast(
                 || hard_blocked_servers.contains(srv_name.as_str())
                 || pinned_servers.contains(srv_name.as_str())
                 || protected_server_names.contains(srv_name.as_str())
-                || ignore_servers.contains(srv_name.as_str())
             {
                 continue;
             }
@@ -661,7 +849,8 @@ pub(crate) fn run_plugin_status_fast(
             if is_cached {
                 new_proxy_plugin_mcp_servers.push(srv_name);
                 unabsorbed_plugins.insert(plugin_name);
-            } else if !inv_server_names.contains(srv_name.as_str())
+            } else if !ignore_servers.contains(srv_name.as_str())
+                && !inv_server_names.contains(srv_name.as_str())
                 && !open_circuits.contains(&srv_name)
             {
                 new_unindexed_plugin_mcp_servers.push(srv_name);
@@ -782,7 +971,8 @@ pub(crate) async fn run_plugin_install(
     no_sync: bool,
     no_index: bool,
 ) -> Result<Value, AgyLazyError> {
-    let out = run_agy_plugin(&["install", target.trim()])?;
+    let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
+    let out = run_agy_plugin(&["install", target.as_str()])?;
     if !out.success {
         let mut msg = format!(
             "agy plugin install '{}' failed (exit {:?}): {}",
@@ -846,6 +1036,7 @@ pub(crate) fn run_plugin_uninstall(
     no_sync: bool,
     force: bool,
 ) -> Result<Value, AgyLazyError> {
+    let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
     let loaded = load_raw_and_validate_config(&workspace, explicit_config)?;
     let resolved_root = resolve_config_root_fast(&workspace, scope, config_root)?;
     let adapter = AntigravityAdapter::new_with_scope(resolved_root, &loaded.config.adapter, scope);
@@ -864,7 +1055,7 @@ pub(crate) fn run_plugin_uninstall(
         ));
     }
 
-    let out = run_agy_plugin(&["uninstall", target.trim()])?;
+    let out = run_agy_plugin(&["uninstall", target.as_str()])?;
     if !out.success {
         return Err(AgyLazyError::new(
             ErrorCode::RouterTransportError,
@@ -883,8 +1074,9 @@ pub(crate) fn run_plugin_uninstall(
 
     let mut pruned = false;
     if !no_sync && !is_self_plugin_target(&target) {
-        let plugin_name = extract_plugin_name(&target);
-        pruned = adapter.prune_plugin(plugin_name)?;
+        if let Some(plugin_name) = extract_prune_plugin_name(&target) {
+            pruned = adapter.prune_plugin(&plugin_name)?;
+        }
     }
 
     Ok(json!({
@@ -942,6 +1134,7 @@ pub(crate) fn run_plugin_list(
             inv.vaulted_skills
                 .iter()
                 .filter_map(|v| extract_plugin_from_rel_path(&v.source_rel_path))
+                .map(|s| s.to_ascii_lowercase())
                 .collect()
         })
         .unwrap_or_default();
@@ -951,13 +1144,14 @@ pub(crate) fn run_plugin_list(
             s.entries
                 .iter()
                 .filter_map(|e| extract_plugin_from_rel_path(&e.relative_path))
+                .map(|p| p.to_ascii_lowercase())
                 .collect()
         })
         .unwrap_or_default();
-    let unabsorbed_set: BTreeSet<&str> = drift
+    let unabsorbed_set: BTreeSet<String> = drift
         .unabsorbed_plugins
         .iter()
-        .map(String::as_str)
+        .map(|s| s.to_ascii_lowercase())
         .collect();
 
     let mut plugin_names = BTreeSet::new();
@@ -987,9 +1181,9 @@ pub(crate) fn run_plugin_list(
             "absorbed_disabled"
         } else if disabled_in_cfg || manifest_disabled {
             "user_disabled"
-        } else if unabsorbed_set.contains(name.as_str()) {
+        } else if unabsorbed_set.contains(&lower) {
             "unabsorbed"
-        } else if vaulted_plugins.contains(&name) || entry_plugins.contains(&name) {
+        } else if vaulted_plugins.contains(&lower) || entry_plugins.contains(&lower) {
             "absorbed_surgical"
         } else {
             "protected"
@@ -1026,7 +1220,8 @@ pub(crate) fn run_plugin_enable(
     config_root: Option<PathBuf>,
     no_sync: bool,
 ) -> Result<Value, AgyLazyError> {
-    let out = run_agy_plugin(&["enable", target.trim()])?;
+    let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
+    let out = run_agy_plugin(&["enable", target.as_str()])?;
     if !out.success {
         return Err(AgyLazyError::new(
             ErrorCode::RouterTransportError,
@@ -1074,13 +1269,14 @@ pub(crate) fn run_plugin_enable(
 }
 
 pub(crate) fn run_plugin_disable(target: String) -> Result<Value, AgyLazyError> {
+    let target = validate_plugin_target_arg(&target, "plugin target")?.to_string();
     if is_self_plugin_target(&target) {
         return Err(AgyLazyError::new(
             ErrorCode::PolicyDenied,
             "self-plugin 'agy-lazy' must never be disabled",
         ));
     }
-    let out = run_agy_plugin(&["disable", target.trim()])?;
+    let out = run_agy_plugin(&["disable", target.as_str()])?;
     if !out.success {
         return Err(AgyLazyError::new(
             ErrorCode::RouterTransportError,
@@ -1114,8 +1310,12 @@ pub(crate) async fn run_plugin_import(
     no_index: bool,
 ) -> Result<Value, AgyLazyError> {
     let mut args = vec!["import"];
-    if let Some(ref src) = source {
-        args.push(src.trim());
+    let validated_source = match source.as_deref() {
+        Some(src) => Some(validate_plugin_target_arg(src, "import source")?.to_string()),
+        None => None,
+    };
+    if let Some(ref src) = validated_source {
+        args.push(src.as_str());
     }
     let out = run_agy_plugin(&args)?;
     if !out.success {
@@ -1171,8 +1371,12 @@ pub(crate) fn run_plugin_validate(
     json_flag: bool,
 ) -> Result<String, AgyLazyError> {
     let mut args = vec!["validate"];
-    if let Some(ref t) = target {
-        args.push(t.trim());
+    let validated_target = match target.as_deref() {
+        Some(t) => Some(validate_plugin_target_arg(t, "validate target")?.to_string()),
+        None => None,
+    };
+    if let Some(ref t) = validated_target {
+        args.push(t.as_str());
     }
     if strict {
         args.push("--strict");
@@ -1366,5 +1570,247 @@ mod tests {
         assert!(with_unindexed
             .unabsorbed_plugins
             .contains(&"new-mcp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn plugin_subcommands_reject_empty_and_flag_prefixed_targets() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().to_path_buf();
+        for bad in ["", "   ", "--all", "-f", "bad\nname"] {
+            assert_eq!(
+                run_plugin_disable(bad.to_string()).unwrap_err().code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                run_plugin_uninstall(
+                    ws.clone(),
+                    None,
+                    bad.to_string(),
+                    ProjectionScope::Global,
+                    Some(tmp.path().join("g")),
+                    true,
+                    false
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                run_plugin_enable(
+                    ws.clone(),
+                    None,
+                    bad.to_string(),
+                    ProjectionScope::Global,
+                    Some(tmp.path().join("g")),
+                    true
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                run_plugin_validate(Some(bad.to_string()), false, false)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                run_plugin_install(
+                    ws.clone(),
+                    None,
+                    bad.to_string(),
+                    ProjectionScope::Global,
+                    Some(tmp.path().join("g")),
+                    true,
+                    true
+                )
+                .await
+                .unwrap_err()
+                .code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                run_plugin_import(
+                    ws.clone(),
+                    None,
+                    Some(bad.to_string()),
+                    ProjectionScope::Global,
+                    Some(tmp.path().join("g")),
+                    true,
+                    true
+                )
+                .await
+                .unwrap_err()
+                .code,
+                ErrorCode::ConfigInvalid
+            );
+        }
+        assert_eq!(
+            extract_prune_plugin_name("./plugins/my-plug").as_deref(),
+            Some("my-plug")
+        );
+        assert_eq!(
+            extract_prune_plugin_name("https://github.com/org/my-plug.git").as_deref(),
+            Some("my-plug")
+        );
+        assert_eq!(
+            extract_prune_plugin_name("plug@market").as_deref(),
+            Some("plug")
+        );
+    }
+
+    #[test]
+    fn fast_status_pinning_disabled_overlay_and_auth_bundle_match_sync() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(".agy-lazy")).unwrap();
+        fs::write(
+            workspace.join(".agy-lazy").join("config.toml"),
+            "schema_version = 1\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:pluginA:deploy\", \"skill:flat-plug:flat-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n",
+        )
+        .unwrap();
+
+        // Direct skill named `deploy` must STILL be reported (sync vaults all direct skills).
+        fs::create_dir_all(global_root.join("skills").join("deploy")).unwrap();
+        fs::write(
+            global_root.join("skills").join("deploy").join("SKILL.md"),
+            "---\nname: deploy\ndescription: Direct deploy.\n---\nBody\n",
+        )
+        .unwrap();
+
+        // pluginA/deploy is pinned; pluginB/deploy is NOT pinned.
+        let pa = global_root.join("plugins").join("pluginA");
+        fs::create_dir_all(pa.join("skills").join("deploy")).unwrap();
+        fs::write(pa.join("plugin.json"), r#"{"name":"pluginA"}"#).unwrap();
+        fs::write(pa.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            pa.join("skills").join("deploy").join("SKILL.md"),
+            "---\nname: deploy\nmetadata:\n  name: ignored\ndescription: A.\n---\nBody\n",
+        )
+        .unwrap();
+
+        let pb = global_root.join("plugins").join("pluginB");
+        fs::create_dir_all(pb.join("skills").join("deploy")).unwrap();
+        fs::write(pb.join("plugin.json"), r#"{"name":"pluginB"}"#).unwrap();
+        fs::write(pb.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            pb.join("skills").join("deploy").join("SKILL.md"),
+            "---\nname: deploy # trailing comment\ndescription: B.\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Flat-root plugin with pinned skill must be skipped just like `vault.rs`.
+        let pf = global_root.join("plugins").join("flat-plug");
+        fs::create_dir_all(pf.join("skills")).unwrap();
+        fs::write(pf.join("plugin.json"), r#"{"name":"flat-plug"}"#).unwrap();
+        fs::write(pf.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            pf.join("skills").join("SKILL.md"),
+            "---\nname: flat-skill\ndescription: Flat.\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Plugin with `"disabled": true` in secondary candidate file must protect `dup-srv`.
+        let pd = global_root.join("plugins").join("sec-disabled");
+        fs::create_dir_all(pd.join(".antigravity-plugin")).unwrap();
+        fs::write(pd.join("plugin.json"), r#"{"name":"sec-disabled"}"#).unwrap();
+        fs::write(pd.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            pd.join("mcp_config.json"),
+            r#"{"mcpServers":{"dup-srv":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            pd.join(".antigravity-plugin").join("mcp_config.json"),
+            r#"{"mcpServers":{"dup-srv":{"disabled":true}}}"#,
+        )
+        .unwrap();
+
+        // Plugin storing remote_auth.json under `.antigravity-plugin/` must be recognized as auth-bundled.
+        let pauth = global_root.join("plugins").join("nested-auth");
+        fs::create_dir_all(pauth.join(".antigravity-plugin")).unwrap();
+        fs::write(pauth.join("plugin.json"), r#"{"name":"nested-auth"}"#).unwrap();
+        fs::write(
+            pauth.join(".antigravity-plugin").join("remote_auth.json"),
+            r#"{"providers":{"google":{}}}"#,
+        )
+        .unwrap();
+
+        fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let report = run_plugin_status_fast(
+            &workspace,
+            None,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+        )
+        .unwrap();
+        assert!(report.new_vault_skills.contains(&"deploy".to_string()));
+        assert!(!report
+            .new_vault_plugin_skills
+            .contains(&"pluginA/deploy".to_string()));
+        assert!(report
+            .new_vault_plugin_skills
+            .contains(&"pluginB/deploy".to_string()));
+        assert!(!report
+            .new_vault_plugin_skills
+            .contains(&"flat-plug/*".to_string()));
+        assert!(!report
+            .new_unindexed_plugin_mcp_servers
+            .contains(&"dup-srv".to_string()));
+        assert!(!report
+            .new_disable_plugins
+            .contains(&"nested-auth".to_string()));
+
+        // Verify `prune_plugin` removes only `enabled: false` while preserving sibling keys.
+        let adapter = AntigravityAdapter::new_with_scope(
+            global_root.clone(),
+            &agy_lazy_contracts::AdapterConfig::default(),
+            ProjectionScope::Global,
+        );
+        let snap_dir = adapter.snapshot_dir().to_path_buf();
+        fs::create_dir_all(&snap_dir).unwrap();
+        let inv = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Global,
+            baseline_static_tokens: 0,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec!["old-plug".to_string()],
+            vaulted_skills: vec![],
+            vaulted_links: vec![],
+        };
+        fs::write(
+            snap_dir.join("inventory.json"),
+            serde_json::to_vec(&inv).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            global_root.join("config.json"),
+            r#"{"plugins":{"old-plug":{"enabled":false,"customSetting":42}}}"#,
+        )
+        .unwrap();
+        assert!(adapter.prune_plugin("old-plug").unwrap());
+        let after_cfg: Value =
+            serde_json::from_slice(&fs::read(global_root.join("config.json")).unwrap()).unwrap();
+        assert_eq!(after_cfg["plugins"]["old-plug"]["customSetting"], 42);
+        assert!(after_cfg["plugins"]["old-plug"].get("enabled").is_none());
+
+        // Verify `strip_yaml_value` handles indentation, quotes, and comments.
+        let test_skill = tmp.path().join("fm-test");
+        fs::create_dir_all(&test_skill).unwrap();
+        fs::write(
+            test_skill.join("SKILL.md"),
+            "---\nmetadata:\n  name: wrong\nname: real-name # comment\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_skill_frontmatter_name_fast(&test_skill).as_deref(),
+            Some("real-name")
+        );
     }
 }

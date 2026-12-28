@@ -210,7 +210,7 @@ impl AntigravityAdapter {
             let norm = rel.replace('\\', "/");
             if let Some(rest) = norm.strip_prefix("plugins/") {
                 let first = rest.split('/').next().unwrap_or("");
-                if cfg!(windows) {
+                if cfg!(any(windows, target_os = "macos")) {
                     first.eq_ignore_ascii_case(trimmed)
                 } else {
                     first == trimmed
@@ -220,7 +220,7 @@ impl AntigravityAdapter {
             }
         };
         let matches_plugin_name = |name: &str| -> bool {
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 name.eq_ignore_ascii_case(trimmed)
             } else {
                 name == trimmed
@@ -341,17 +341,29 @@ impl AntigravityAdapter {
                             .get_mut("plugins")
                             .and_then(serde_json::Value::as_object_mut)
                         {
-                            let key_to_remove = plugins_obj
+                            let keys_to_clean: Vec<String> = plugins_obj
                                 .iter()
-                                .find(|(k, v)| {
+                                .filter(|(k, v)| {
                                     matches_plugin_name(k)
                                         && v.get("enabled").and_then(serde_json::Value::as_bool)
                                             == Some(false)
                                 })
-                                .map(|(k, _)| k.clone());
-                            if let Some(k) = key_to_remove {
-                                plugins_obj.remove(&k);
-                                removed = true;
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for k in keys_to_clean {
+                                let should_remove_entry = if let Some(entry_obj) = plugins_obj
+                                    .get_mut(&k)
+                                    .and_then(serde_json::Value::as_object_mut)
+                                {
+                                    entry_obj.remove("enabled");
+                                    removed = true;
+                                    entry_obj.is_empty()
+                                } else {
+                                    false
+                                };
+                                if should_remove_entry {
+                                    plugins_obj.remove(&k);
+                                }
                             }
                         }
                         if removed {

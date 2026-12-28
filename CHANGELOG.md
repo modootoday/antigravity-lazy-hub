@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.15] - 2026-12-28
+
+Fifteenth prerelease candidate resolving every HIGH, MEDIUM, LOW, and documentation finding from the final pre-GA audit ahead of immutable promotion to `v0.1.0`.
+
+### Fixed
+- **Windows `SessionStart` Hook & Multi-OS Launcher Cache (`scripts/agy-lazy-session-hook.mjs`):** Resolved native `.exe` ahead of `.cmd`/`.bat` shims, handled Windows `.cmd`/`.bat` via `ComSpec /d /s /c` with `windowsVerbatimArguments: true` and metacharacter rejection (fixing Node >= 20.12 CVE-2024-27980 `EINVAL` failure), fixed 2-level `<cacheRoot>/<tag>/<target>/<exe>` lookup and macOS `~/Library/Caches/agy-lazy` path, added descending SemVer sorting (`v0.1.0 > v0.1.0-rc.14 > v0.1.0-rc.9`), and stripped BiDi/zero-width/markdown-link characters in `sanitizeDetail`.
+- **HMR `handleUnexpectedExit` Respawn Race (`scripts/agy-lazy-hmr.mjs`):** Added the post-swap `activeState.retired || activeState.exitHandled` respawn guard inside `handleUnexpectedExit`'s `finally` block and gated the `"hot-swapped"` log line on live worker state.
+- **Discovery & Protection Parity (`crates/discovery/src/capabilities.rs`, `crates/discovery/src/lib.rs`, `crates/discovery/src/scanner.rs`):** Exported `strip_partial_auth_overlay_entries_json`, respected `AGY_BIN` in `load_agy_plugin_metadata`, detected `.antigravity-plugin/{auth,remote_auth}.json` and inline `plugin.json` `mcpServers` inside `scan_plugin_capabilities`, and normalized `config_disabled`/`excluded`/`external_meta` lookups case-insensitively on Windows/macOS.
+- **Symmetric `agy-lazy plugin` Hardening (`crates/cli/src/plugin_cmd.rs`):** Rejected empty, control-char, and `-`-prefixed positional targets across all 6 `agy plugin` forwarding subcommands, extracted safe leaf names for path/URL uninstall pruning, matched `sync`/`dry_run_sync` pinning and direct-skill vault rules exactly, recorded `"disabled": true` servers in `auth_protected`, scanned local `plugins.json`/`config.json` marketplace metadata (falling back to `agy plugin list --json` only under `official_marketplace_policy = "all"` when local metadata is missing), scoped `open_circuits` to the active cache dir, tightened YAML top-level `name:` parsing with inline comment stripping, and aligned `ignore_servers` and `run_plugin_list` case handling.
+- **Zero-Legacy Vault Hydration & Integrity (`crates/cli/src/runtime.rs`, `crates/agy-adapter/src/integrity.rs`, `crates/agy-adapter/src/adapter.rs`, `crates/router/src/transport.rs`):** Removed pre-rc.9 legacy `vault/<src_rel>` directory hydration fallback and `resolve_vault_skill_dir`; enforced content-addressed `vault/blobs/` paths in `integrity.rs`; preserved sibling keys when pruning `enabled: false` across case-variant entries in `adapter.rs`; closed the concurrent `pending_spawns` read window before `shutdown_idle()` in `transport.rs`.
+
+### Documentation
+- Synced `SOT_INDEX.md` (added ADR-008, ADR-009, `schemas/audit-report.schema.json`, and all evidence/change entries), `.spec/sot/agy-adapter-contract.sot.md` (8 bundled runtime plugin files including `hooks.json` and `scripts/agy-lazy-session-hook.mjs`), and `README.md`.
+
 ## [0.1.0-rc.14] - 2026-12-28
 
 Fourteenth prerelease candidate rewriting `plugin status` to a true zero-spawn, zero-hydration fast path (`< 100ms` vs `11.3s`) and resolving all findings from the final pre-GA delta audit.

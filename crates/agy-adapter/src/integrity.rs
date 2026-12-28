@@ -131,7 +131,6 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
     }
 
     let mut seen_vault_rel: HashSet<String> = HashSet::new();
-    let mut seen_vault_dst: HashSet<String> = HashSet::new();
     for vault_entry in &manifest.vault_entries {
         validate_safe_relative_path(&vault_entry.relative_path, "vault_entries.relative_path")?;
         validate_safe_relative_path(&vault_entry.vault_rel_path, "vault_entries.vault_rel_path")?;
@@ -148,12 +147,11 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         }
 
         let norm_dst = path_map_key(&vault_entry.vault_rel_path);
-        let is_content_addressed = norm_dst.starts_with("vault/blobs/");
-        if !is_content_addressed && !seen_vault_dst.insert(norm_dst) {
+        if !norm_dst.starts_with("vault/blobs/") {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
-                    "duplicate vault_entries.vault_rel_path in snapshot manifest: '{}'",
+                    "vault_entries.vault_rel_path must be content-addressed under 'vault/blobs/': '{}'",
                     vault_entry.vault_rel_path
                 ),
             ));
