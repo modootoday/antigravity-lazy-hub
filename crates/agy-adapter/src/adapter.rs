@@ -2350,8 +2350,22 @@ mod tests {
             vault_entries: vec![],
             vault_links: vec![],
         };
-        let err = validate_manifest_strict(&dup_manifest).expect_err("duplicate rejected");
-        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let err = validate_manifest_strict(&dup_manifest).expect_err("duplicate rejected");
+            assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert!(
+                validate_manifest_strict(&dup_manifest).is_ok(),
+                "distinct-case filenames are valid on case-sensitive Unix"
+            );
+            let mut exact_dup = dup_manifest;
+            exact_dup.entries[1].relative_path = "mcp_config.json".to_string();
+            let err = validate_manifest_strict(&exact_dup).expect_err("exact duplicate rejected");
+            assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        }
     }
 
     #[test]
