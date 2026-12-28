@@ -5,7 +5,6 @@ status: active
 created: 2026-12-26T19:09:20Z
 updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
-tags: [ai-drafted]
 verify: [manual]
 rel:
   governs: [CHANGELOG.md, .github/workflows/release.yml, .github/rulesets/release-tags-protected.json]
@@ -59,7 +58,7 @@ Governing decision: [[adr:agy-lazy/20261226190934]]. Applies Semantic Versioning
 2. Meta-tool, config, telemetry, Lua API, and Antigravity adapter contracts are frozen.
 3. Net token savings evidence (`>= 30%` at 5-turn baseline) committed under `.spec/evidence/`.
 4. Zero legacy shims, `deprecated` markers, or dead code paths remain.
-5. `v1.0.0-rc.N` passes full 6-target release build, `SHA256SUMS` verification, and wrapper install/restore smoke.
+5. `v1.0.0-rc.N` passes full 8-target release build, `SHA256SUMS` verification, SPDX 2.3 `SBOM.spdx.json`, SLSA provenance attestation, and wrapper install/restore smoke.
 
 ## Why
 

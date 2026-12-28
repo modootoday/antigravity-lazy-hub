@@ -4,7 +4,6 @@ title: "ADR-005: Component-Level Protection, Workspace-Marker Lua Profiles, and 
 status: active
 created: 2026-12-27T01:58:07Z
 updated: 2026-12-27T01:59:23Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

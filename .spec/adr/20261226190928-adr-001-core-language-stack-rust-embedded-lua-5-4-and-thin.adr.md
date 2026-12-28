@@ -4,7 +4,6 @@ title: "ADR-001: Core Language Stack (Rust + Embedded Lua 5.4) and Thin Wrapper 
 status: active
 created: 2026-12-26T19:09:28Z
 updated: 2026-12-26T19:38:31Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

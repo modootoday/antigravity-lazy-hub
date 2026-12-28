@@ -4,7 +4,6 @@ title: "ADR-004: Repository Governance, git/gh Workflow, Runner Switching CI, Se
 status: active
 created: 2026-12-26T19:09:34Z
 updated: 2026-12-26T19:38:32Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

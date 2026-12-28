@@ -4,7 +4,6 @@ title: "ADR-003: Google Antigravity SKILL.md and mcp_config.json Non-Destructive
 status: active
 created: 2026-12-26T19:09:32Z
 updated: 2026-12-26T19:38:32Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

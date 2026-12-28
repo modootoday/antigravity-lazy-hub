@@ -5,7 +5,6 @@ status: active
 created: 2026-12-27T01:58:12Z
 updated: 2026-12-27T01:59:25Z
 owners: [role:project-owner]
-tags: [ai-drafted]
 ---
 
 # v0.1.0-rc.5 Phase 1-3 Full Optimization Suite

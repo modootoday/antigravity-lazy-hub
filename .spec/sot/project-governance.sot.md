@@ -5,7 +5,7 @@ status: active
 created: 2026-12-26T19:09:20Z
 updated: 2026-12-26T19:38:28Z
 owners: [role:project-owner]
-tags: [ai-drafted, two-person-pending]
+tags: [two-person-pending]
 verify: [manual]
 rel:
   governs: [spec.toml, GOVERNANCE.md, .github]
