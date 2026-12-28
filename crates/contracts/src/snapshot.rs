@@ -202,6 +202,8 @@ pub struct VaultSnapshotEntry {
     pub sha256: String,
     pub size_bytes: u64,
     pub backed_up_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<u32>,
 }
 
 /// Target for surgical sub-plugin skill vaulting inside an enabled protected plugin.
@@ -430,6 +432,8 @@ pub struct SnapshotEntry {
     pub sha256: Option<String>,
     pub backup_file: Option<String>,
     pub backed_up_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<u32>,
 }
 
 /// Summary metadata returned by `AdapterProjectionPort::list_snapshots` (`restore --list`).
@@ -518,6 +522,17 @@ impl SnapshotManifest {
                     )
                 })?;
                 validate_backup_filename(backup)?;
+                if let Some(mode) = entry.unix_mode {
+                    if mode > 0o777 {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::AdapterSnapshotInvalid,
+                            format!(
+                                "snapshot entry '{}' has invalid unix_mode {mode:#o}; must be <= 0o777",
+                                entry.relative_path
+                            ),
+                        ));
+                    }
+                }
             } else {
                 if entry.sha256.is_some() {
                     return Err(AgyLazyError::new(
@@ -537,6 +552,15 @@ impl SnapshotManifest {
                         ),
                     ));
                 }
+                if entry.unix_mode.is_some() {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "snapshot entry '{}' has original_exists=false but non-null unix_mode",
+                            entry.relative_path
+                        ),
+                    ));
+                }
             }
         }
 
@@ -551,6 +575,17 @@ impl SnapshotManifest {
                         vault_entry.relative_path, vault_entry.sha256
                     ),
                 ));
+            }
+            if let Some(mode) = vault_entry.unix_mode {
+                if mode > 0o777 {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "vault entry '{}' has invalid unix_mode {mode:#o}; must be <= 0o777",
+                            vault_entry.relative_path
+                        ),
+                    ));
+                }
             }
         }
 

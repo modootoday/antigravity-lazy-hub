@@ -185,7 +185,7 @@ impl PinningEngine {
             }
         }
 
-        let mut dynamic_excluded: BTreeSet<String> = BTreeSet::new();
+        let mut dynamic_excluded: BTreeSet<usize> = BTreeSet::new();
         if let Some(engine) = policy {
             let initial_ctx = PolicyContext {
                 pinned_tokens_used: 0,
@@ -208,7 +208,7 @@ impl PinningEngine {
                 if shares_server
                     && engine.classify(&item.to_policy_view(), &initial_ctx) == PinTier::Excluded
                 {
-                    dynamic_excluded.insert(item.id.clone());
+                    dynamic_excluded.insert(idx);
                 }
             }
         }
@@ -216,10 +216,10 @@ impl PinningEngine {
         // Precompute server-level eager token cost across all non-excluded MCP tools
         // sharing `server_name` (pinning any tool on a server exposes that server's tools).
         let mut server_total_tokens: BTreeMap<String, u64> = BTreeMap::new();
-        for item in items.iter() {
+        for (idx, item) in items.iter().enumerate() {
             if item.kind == CatalogItemKind::McpTool
                 && !self.excluded_set.contains(&item.id)
-                && !dynamic_excluded.contains(&item.id)
+                && !dynamic_excluded.contains(&idx)
             {
                 if let Some(ref srv) = item.server_name {
                     let entry = server_total_tokens.entry(srv.clone()).or_insert(0);
@@ -262,19 +262,23 @@ impl PinningEngine {
 
         for idx in remaining_indices {
             let item = &mut items[idx];
-            let requested = match policy {
-                Some(engine) => {
-                    let ctx = PolicyContext {
-                        pinned_tokens_used: summary.pinned_tokens_used,
-                        max_pinned_tokens: self.config.max_pinned_tokens,
-                        promote_after_searches: self.promote_after_searches,
-                        baseline_turns: self.baseline_turns,
-                        workspace_markers: self.workspace_markers.clone(),
-                        active_profile: self.active_profile.clone(),
-                    };
-                    engine.classify(&item.to_policy_view(), &ctx)
+            let requested = if dynamic_excluded.contains(&idx) {
+                PinTier::Excluded
+            } else {
+                match policy {
+                    Some(engine) => {
+                        let ctx = PolicyContext {
+                            pinned_tokens_used: summary.pinned_tokens_used,
+                            max_pinned_tokens: self.config.max_pinned_tokens,
+                            promote_after_searches: self.promote_after_searches,
+                            baseline_turns: self.baseline_turns,
+                            workspace_markers: self.workspace_markers.clone(),
+                            active_profile: self.active_profile.clone(),
+                        };
+                        engine.classify(&item.to_policy_view(), &ctx)
+                    }
+                    None => default_tier,
                 }
-                None => default_tier,
             };
 
             match requested {
@@ -346,5 +350,106 @@ const fn tier_rank(tier: PinTier) -> u8 {
         PinTier::Pinned => 0,
         PinTier::Lazy => 1,
         PinTier::Excluded => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::PolicyItemView;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BudgetDivergentPolicy {
+        excluded_tool_id: &'static str,
+        calls_for_excluded: AtomicUsize,
+    }
+
+    impl PolicyEnginePort for BudgetDivergentPolicy {
+        fn classify(&self, item: &PolicyItemView, ctx: &PolicyContext) -> PinTier {
+            if item.id == self.excluded_tool_id {
+                self.calls_for_excluded.fetch_add(1, Ordering::Relaxed);
+                // Returns Excluded during the pre-pass (pinned_tokens_used == 0),
+                // but would return Pinned if re-evaluated with non-zero budget.
+                if ctx.pinned_tokens_used == 0 {
+                    PinTier::Excluded
+                } else {
+                    PinTier::Pinned
+                }
+            } else {
+                PinTier::Pinned
+            }
+        }
+    }
+
+    #[test]
+    fn pass3_reuses_prepass_dynamic_excluded_without_reinvoking_policy() {
+        let cfg = PinningConfig {
+            max_pinned_tokens: 1000,
+            ..PinningConfig::default()
+        };
+        let engine = PinningEngine::new(cfg, 1, 1);
+        let policy = BudgetDivergentPolicy {
+            excluded_tool_id: "mcp:srv:drop",
+            calls_for_excluded: AtomicUsize::new(0),
+        };
+        let mut items = vec![
+            CatalogItem {
+                id: "skill:first".to_string(),
+                kind: CatalogItemKind::Skill,
+                name: "first".to_string(),
+                source: "workspace".to_string(),
+                summary: "first".to_string(),
+                description: "first".to_string(),
+                server_name: None,
+                input_schema: None,
+                skill_body: None,
+                references: vec![],
+                tags: vec![],
+                tier: PinTier::Lazy,
+                estimated_tokens: 200,
+                search_hits: 10,
+            },
+            CatalogItem {
+                id: "mcp:srv:keep".to_string(),
+                kind: CatalogItemKind::McpTool,
+                name: "keep".to_string(),
+                source: "workspace".to_string(),
+                summary: "keep".to_string(),
+                description: "keep".to_string(),
+                server_name: Some("srv".to_string()),
+                input_schema: None,
+                skill_body: None,
+                references: vec![],
+                tags: vec![],
+                tier: PinTier::Lazy,
+                estimated_tokens: 300,
+                search_hits: 5,
+            },
+            CatalogItem {
+                id: "mcp:srv:drop".to_string(),
+                kind: CatalogItemKind::McpTool,
+                name: "drop".to_string(),
+                source: "workspace".to_string(),
+                summary: "drop".to_string(),
+                description: "drop".to_string(),
+                server_name: Some("srv".to_string()),
+                input_schema: None,
+                skill_body: None,
+                references: vec![],
+                tags: vec![],
+                tier: PinTier::Lazy,
+                estimated_tokens: 800,
+                search_hits: 4,
+            },
+        ];
+
+        let summary = engine.apply(&mut items, Some(&policy));
+        assert_eq!(policy.calls_for_excluded.load(Ordering::Relaxed), 1);
+        assert_eq!(summary.pinned_tokens_used, 500);
+        assert_eq!(summary.excluded_count, 1);
+        let drop_item = items.iter().find(|i| i.id == "mcp:srv:drop").unwrap();
+        assert_eq!(drop_item.tier, PinTier::Excluded);
+        let keep_item = items.iter().find(|i| i.id == "mcp:srv:keep").unwrap();
+        assert_eq!(keep_item.tier, PinTier::Pinned);
     }
 }

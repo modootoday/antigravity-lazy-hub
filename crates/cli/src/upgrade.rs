@@ -407,15 +407,14 @@ pub async fn run_upgrade_check(opts: &UpgradeOptions) -> Result<UpgradeCheckRepo
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let target_version = resolve_target_version(opts.version.as_deref()).await?;
     let plugin_dir = resolve_plugin_dir(opts.plugin_dir.as_deref());
-    let plugin_version = match plugin_dir {
-        Some(ref dir) => read_installed_plugin_version(dir)
-            .map_err(|msg| AgyLazyError::new(ErrorCode::AdapterIoError, msg))?,
-        None => None,
-    };
+    let (plugin_version, plugin_manifest_corrupt) =
+        resolve_plugin_version_before_upgrade(plugin_dir.as_deref(), opts.no_plugin_update)?;
     let update_available = compare_semver(&target_version, &current_version)? == Ordering::Greater;
-    let version_skew = plugin_version
-        .as_deref()
-        .is_some_and(|pv| pv != current_version);
+    let version_skew = !opts.no_plugin_update
+        && (plugin_manifest_corrupt
+            || plugin_version
+                .as_deref()
+                .is_some_and(|pv| pv != current_version));
 
     Ok(UpgradeCheckReport {
         current_version,
@@ -424,6 +423,53 @@ pub async fn run_upgrade_check(opts: &UpgradeOptions) -> Result<UpgradeCheckRepo
         update_available,
         version_skew,
     })
+}
+
+fn is_corrupt_regular_plugin_manifest(plugin_dir: &Path) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(plugin_dir) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let meta_dir = plugin_dir.join(".antigravity-plugin");
+    let Ok(meta_dir_meta) = fs::symlink_metadata(&meta_dir) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta_dir_meta) || !meta_dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let manifest_path = meta_dir.join("plugin.json");
+    fs::symlink_metadata(&manifest_path)
+        .map(|meta| !is_symlink_or_reparse(&meta) && meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn resolve_plugin_version_before_upgrade(
+    plugin_dir: Option<&Path>,
+    no_plugin_update: bool,
+) -> Result<(Option<String>, bool), AgyLazyError> {
+    if no_plugin_update {
+        return Ok((
+            plugin_dir.and_then(|dir| read_installed_plugin_version(dir).ok().flatten()),
+            false,
+        ));
+    }
+    match plugin_dir {
+        Some(dir) => match read_installed_plugin_version(dir) {
+            Ok(ver) => Ok((ver, false)),
+            Err(msg) if is_corrupt_regular_plugin_manifest(dir) => {
+                tracing::warn!(
+                    plugin_dir = %dir.display(),
+                    error = %msg,
+                    "installed plugin.json is corrupt or malformed; treating as version skew for repair"
+                );
+                Ok((None, true))
+            }
+            Err(msg) => Err(AgyLazyError::new(ErrorCode::AdapterIoError, msg)),
+        },
+        None => Ok((None, false)),
+    }
 }
 
 /// Downloads, verifies (constant-time SHA-256), unpacks safely, atomically swaps the
@@ -449,22 +495,14 @@ pub async fn run_upgrade(opts: &UpgradeOptions) -> Result<UpgradeReport, AgyLazy
         None => default_install_dir()?,
     };
     let plugin_dir = resolve_plugin_dir(opts.plugin_dir.as_deref());
-    let plugin_version_before = if opts.no_plugin_update {
-        plugin_dir
-            .as_ref()
-            .and_then(|dir| read_installed_plugin_version(dir).ok().flatten())
-    } else {
-        match plugin_dir {
-            Some(ref dir) => read_installed_plugin_version(dir)
-                .map_err(|msg| AgyLazyError::new(ErrorCode::AdapterIoError, msg))?,
-            None => None,
-        }
-    };
+    let (plugin_version_before, plugin_manifest_corrupt) =
+        resolve_plugin_version_before_upgrade(plugin_dir.as_deref(), opts.no_plugin_update)?;
 
     let plugin_skew = !opts.no_plugin_update
-        && plugin_version_before
-            .as_deref()
-            .is_some_and(|pv| pv != target_version);
+        && (plugin_manifest_corrupt
+            || plugin_version_before
+                .as_deref()
+                .is_some_and(|pv| pv != target_version));
     let action = classify_upgrade_action(
         opts.version.is_some(),
         &current_version,
@@ -2533,6 +2571,57 @@ mod tests {
                 0,
                 "case '{label}' extracted unexpected files"
             );
+        }
+    }
+
+    #[test]
+    fn resolve_plugin_version_before_upgrade_repairs_corrupt_manifest_and_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_dir = tmp.path().join(".antigravity-plugin");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        let manifest = manifest_dir.join("plugin.json");
+        fs::write(&manifest, "{corrupt json").unwrap();
+
+        let (ver, corrupt) =
+            resolve_plugin_version_before_upgrade(Some(tmp.path()), false).unwrap();
+        assert_eq!(ver, None);
+        assert!(
+            corrupt,
+            "corrupt regular plugin.json must trigger repair skew"
+        );
+
+        let (ver_skip, corrupt_skip) =
+            resolve_plugin_version_before_upgrade(Some(tmp.path()), true).unwrap();
+        assert_eq!(ver_skip, None);
+        assert!(!corrupt_skip);
+
+        // Symlink manifest must still fail closed.
+        let link_root = tempfile::tempdir().unwrap();
+        let link_dir = link_root.path().join(".antigravity-plugin");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link_path = link_dir.join("plugin.json");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&manifest, &link_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&manifest, &link_path).is_ok();
+        if linked {
+            let err =
+                resolve_plugin_version_before_upgrade(Some(link_root.path()), false).unwrap_err();
+            assert_eq!(err.code, ErrorCode::AdapterIoError);
+        }
+
+        // Symlinked .antigravity-plugin directory must not be treated as a corrupt regular manifest.
+        let link_meta_root = tempfile::tempdir().unwrap();
+        let link_meta_dir = link_meta_root.path().join(".antigravity-plugin");
+        #[cfg(unix)]
+        let linked_dir = std::os::unix::fs::symlink(&manifest_dir, &link_meta_dir).is_ok();
+        #[cfg(windows)]
+        let linked_dir = std::os::windows::fs::symlink_dir(&manifest_dir, &link_meta_dir).is_ok();
+        if linked_dir {
+            assert!(!is_corrupt_regular_plugin_manifest(link_meta_root.path()));
+            let err = resolve_plugin_version_before_upgrade(Some(link_meta_root.path()), false)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::AdapterIoError);
         }
     }
 }

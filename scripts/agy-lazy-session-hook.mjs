@@ -147,7 +147,8 @@ export function findOnPath(
   platform = process.platform,
   { nativeOnly = false } = {},
 ) {
-  const pathValue = env.PATH || env.Path || "";
+  const pathValue =
+    platform === "win32" ? (env.PATH ?? env.Path ?? "") : (env.PATH ?? "");
   if (!pathValue) {
     return null;
   }
@@ -220,14 +221,37 @@ function getCacheRoot(
   );
 }
 
+function hostTargetTriples(platform = process.platform, arch = process.arch) {
+  if (platform === "win32") {
+    if (arch === "x64") return ["x86_64-pc-windows-msvc"];
+    if (arch === "arm64") return ["aarch64-pc-windows-msvc"];
+    return [];
+  }
+  if (platform === "darwin") {
+    if (arch === "arm64") return ["aarch64-apple-darwin"];
+    if (arch === "x64") return ["x86_64-apple-darwin"];
+    return [];
+  }
+  if (platform === "linux") {
+    if (arch === "x64") return ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"];
+    if (arch === "arm64") return ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"];
+    return [];
+  }
+  return [];
+}
+
 export function findCachedLauncherBinary(
   env = process.env,
   platform = process.platform,
   homeDir = resolveDefaultHomeDir(env, platform),
-  { preferredVersion = null } = {},
+  { preferredVersion = null, arch = process.arch } = {},
 ) {
   const cacheRoot = getCacheRoot(env, platform, homeDir);
   const exeName = platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
+  const allowedTargets = new Set(hostTargetTriples(platform, arch));
+  if (allowedTargets.size === 0) {
+    return null;
+  }
   let versionEntries;
   try {
     versionEntries = fs.readdirSync(cacheRoot, { withFileTypes: true });
@@ -264,7 +288,7 @@ export function findCachedLauncherBinary(
     }
     targetEntries.sort((a, b) => a.name.localeCompare(b.name));
     for (const targetEntry of targetEntries) {
-      if (!targetEntry.isDirectory()) {
+      if (!targetEntry.isDirectory() || !allowedTargets.has(targetEntry.name)) {
         continue;
       }
       const candidate = path.join(versionDir, targetEntry.name, exeName);
@@ -370,7 +394,7 @@ export function resolveBinaryPath(
 
 export function sanitizeDetail(raw) {
   const cleaned = String(raw ?? "")
-    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
     .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
     .replaceAll("`", "'")
     .replace(/[\[\]]/g, "")

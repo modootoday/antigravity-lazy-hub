@@ -48,6 +48,11 @@
           "backed_up_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "unix_mode": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 511
           }
         },
         "allOf": [
@@ -71,7 +76,8 @@
             "then": {
               "properties": {
                 "sha256": { "type": "null" },
-                "backup_file": { "type": "null" }
+                "backup_file": { "type": "null" },
+                "unix_mode": { "type": "null" }
               }
             }
           }
@@ -104,6 +110,11 @@
           "backed_up_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "unix_mode": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "maximum": 511
           }
         }
       },

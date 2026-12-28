@@ -164,9 +164,12 @@ local function detect_profiles(ctx)
   local any = false
 
   local explicit = trim_lower(ctx.active_profile)
-  if explicit ~= "" and PROFILES[explicit] ~= nil then
-    matched[explicit] = true
-    return matched, true
+  if explicit ~= "" then
+    if PROFILES[explicit] ~= nil then
+      matched[explicit] = true
+      return matched, true
+    end
+    return matched, false
   end
 
   local markers = ctx.workspace_markers
@@ -201,8 +204,13 @@ end
 local function extract_item_keys(item)
   local keys = {}
   local source = trim_lower(item.source)
+  local plugin = nil
   if source ~= "" then
     keys[#keys + 1] = source
+    plugin = string.match(source, ":plugin:([^/:]+)$")
+    if plugin ~= nil and plugin ~= "" and plugin ~= source then
+      keys[#keys + 1] = plugin
+    end
   end
 
   local id = trim_lower(item.id)
@@ -210,7 +218,7 @@ local function extract_item_keys(item)
     local rest = string.match(id, "^skill:(.+)$") or string.match(id, "^mcp:(.+)$")
     if rest ~= nil then
       local prefix = string.match(rest, "^([^/:]+)")
-      if prefix ~= nil and prefix ~= "" and prefix ~= source then
+      if prefix ~= nil and prefix ~= "" and prefix ~= source and prefix ~= plugin then
         keys[#keys + 1] = prefix
       end
     end

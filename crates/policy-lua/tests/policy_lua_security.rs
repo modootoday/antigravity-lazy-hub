@@ -807,3 +807,57 @@ fn sandbox_allows_hyphenated_identifiers_in_patterns_and_amortizes_gc_over_many_
         assert_eq!(err.code, ErrorCode::PolicySandboxError);
     }
 }
+
+#[test]
+fn default_policy_matches_global_plugin_source_with_distinct_mcp_server_name() {
+    let engine = LuaPolicyEngine::from_file(default_policy_path(), &default_cfg()).unwrap();
+
+    let cf_tool = PolicyItemView {
+        id: "mcp:cloudflare_cloudflare:d1_studio".to_string(),
+        kind: CatalogItemKind::McpTool,
+        name: "d1_studio".to_string(),
+        source: "global:plugin:cloudflare".to_string(),
+        estimated_tokens: 200,
+        search_hits: 5,
+    };
+
+    // Active under cloudflare-worker profile (wrangler.toml).
+    let cf_ctx = ctx_with_profile(&["wrangler.toml"], None);
+    assert_eq!(engine.evaluate(&cf_tool, &cf_ctx).unwrap(), PinTier::Pinned);
+
+    // Slept under rust-core profile (Cargo.toml) despite distinct MCP server name.
+    let rust_ctx = ctx_with_profile(&["Cargo.toml"], None);
+    assert_eq!(engine.evaluate(&cf_tool, &rust_ctx).unwrap(), PinTier::Lazy);
+
+    // SHARED_CORE plugin matches via `:plugin:<name>` even with unrelated MCP server name.
+    let core_tool = PolicyItemView {
+        id: "mcp:custom_core_srv:status".to_string(),
+        kind: CatalogItemKind::McpTool,
+        name: "status".to_string(),
+        source: "global:plugin:agy-lazy".to_string(),
+        estimated_tokens: 200,
+        search_hits: 5,
+    };
+    assert_eq!(
+        engine.evaluate(&core_tool, &rust_ctx).unwrap(),
+        PinTier::Pinned
+    );
+}
+
+#[test]
+fn default_policy_unknown_explicit_profile_does_not_fall_through_to_markers() {
+    let engine = LuaPolicyEngine::from_file(default_policy_path(), &default_cfg()).unwrap();
+
+    // Cargo.toml alone would sleep `cloudflare`, but an explicit unknown profile
+    // must return conservative fallback instead of auto-detecting from markers.
+    let ctx = ctx_with_profile(&["Cargo.toml"], Some("unknown-profile"));
+    assert_eq!(
+        engine
+            .evaluate(
+                &item_with_source("skill:cloudflare/deploy", "cloudflare", 200, 5),
+                &ctx
+            )
+            .unwrap(),
+        PinTier::Pinned
+    );
+}

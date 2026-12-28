@@ -73,11 +73,21 @@ impl SchemaCache {
         cache_scope: &str,
         now_unix_ms: u64,
     ) -> CacheLookup {
+        use std::io::Read;
+
         let scope = normalize_cache_scope(cache_scope);
         let path = self.entry_path(&scope, &server.name);
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        let Ok((mut file, _meta)) =
+            crate::health::open_regular_no_follow(&path, &mut opts, true, "schema cache file")
+        else {
             return CacheLookup::Miss;
         };
+        let mut raw = String::new();
+        if file.read_to_string(&mut raw).is_err() {
+            return CacheLookup::Miss;
+        }
         let Ok(entry) = serde_json::from_str::<CachedServerSchemas>(&raw) else {
             return CacheLookup::Miss;
         };
@@ -339,32 +349,163 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), AgyLazyError> {
-    use std::io::Write;
+    write_atomic_file(target, bytes, "schema cache file")
+}
 
+/// Writes `bytes` atomically to `target` using a unique `create_new` temporary file
+/// (mode `0o600` on Unix) in the same directory, synced before rename.
+pub(crate) fn write_atomic_file(
+    target: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), AgyLazyError> {
+    use std::io::{ErrorKind, Write};
+
+    crate::health::verify_regular_file_target(target, label)?;
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| parse_err("invalid cache target filename"))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = target.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
+        .ok_or_else(|| parse_err(format!("invalid {label} target filename")))?;
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0..16u32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(attempt.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(format!("{:?}", std::thread::current().id()).as_bytes());
+        hasher.update((&target as *const _ as usize).to_le_bytes());
+        let nonce = hex::encode(hasher.finalize());
+        let candidate = target.with_file_name(format!(".{file_name}.{}.tmp", &nonce[..16]));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(parse_err(format!(
+                    "failed to create temporary {label} '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    let (tmp_path, mut f) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(parse_err(format!(
+                "failed to allocate unique temporary {label} for '{}'",
+                target.display()
+            )));
+        }
+    };
+
+    let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(parse_err(format!(
-            "failed to write temporary schema cache file '{}': {err}",
+            "failed to write temporary {label} '{}': {err}",
             tmp_path.display()
         )));
     }
     fs::rename(&tmp_path, target).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         parse_err(format!(
-            "failed to finalize schema cache file '{}': {err}",
+            "failed to finalize {label} '{}': {err}",
             target.display()
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::McpTransportKind;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    fn sample_server() -> McpServerConfig {
+        McpServerConfig {
+            name: "srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "echo".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        }
+    }
+
+    fn sample_tools() -> Vec<McpToolDescriptor> {
+        vec![McpToolDescriptor {
+            id: "mcp:srv:ping".to_string(),
+            server_name: "srv".to_string(),
+            name: "ping".to_string(),
+            source: "global".to_string(),
+            summary: "ping".to_string(),
+            description: "ping".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            tags: vec![],
+            estimated_tokens: 10,
+            ttl_ms: None,
+            cache_scope: None,
+        }]
+    }
+
+    #[test]
+    fn store_and_lookup_roundtrip_and_reject_directory_target() {
+        let dir = TempDir::new().unwrap();
+        let cache = SchemaCache::new(dir.path().to_path_buf(), 60);
+        let srv = sample_server();
+        cache.store(&srv, &sample_tools(), 100).unwrap();
+        assert!(matches!(cache.lookup(&srv, 110), CacheLookup::Hit(_)));
+
+        // Non-file target (directory) must fail closed on both lookup and store.
+        let bad_dir = TempDir::new().unwrap();
+        let bad_cache = SchemaCache::new(bad_dir.path().to_path_buf(), 60);
+        let key = cache_entry_key("global", &srv.name);
+        fs::create_dir_all(bad_dir.path().join(format!("{key}.json"))).unwrap();
+        assert_eq!(bad_cache.lookup(&srv, 100), CacheLookup::Miss);
+        assert!(bad_cache.store(&srv, &sample_tools(), 100).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_and_store_reject_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let real_dir = TempDir::new().unwrap();
+        let real_cache = SchemaCache::new(real_dir.path().to_path_buf(), 60);
+        let srv = sample_server();
+        real_cache.store(&srv, &sample_tools(), 100).unwrap();
+        let key = cache_entry_key("global", &srv.name);
+        let real_file = real_dir.path().join(format!("{key}.json"));
+
+        let link_dir = TempDir::new().unwrap();
+        let link_path = link_dir.path().join(format!("{key}.json"));
+        symlink(&real_file, &link_path).unwrap();
+
+        let link_cache = SchemaCache::new(link_dir.path().to_path_buf(), 60);
+        assert_eq!(link_cache.lookup(&srv, 110), CacheLookup::Miss);
+        assert!(link_cache.store(&srv, &sample_tools(), 110).is_err());
+    }
 }

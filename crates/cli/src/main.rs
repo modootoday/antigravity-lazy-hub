@@ -494,30 +494,23 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             index,
             dry_run,
         } => {
-            let global_override = (scope == ScopeArg::Global)
-                .then(|| config_root.clone())
-                .flatten();
+            let load_opts = runtime::AppRuntimeLoadOptions::for_scope(
+                config.clone(),
+                scope.into(),
+                config_root.clone(),
+            );
             if dry_run {
                 if index {
                     tracing::warn!(
                         "--index is skipped during --dry-run to guarantee zero mutation and zero downstream MCP spawns"
                     );
                 }
-                let app = runtime::AppRuntime::load_with_overrides(
-                    workspace,
-                    config,
-                    None,
-                    global_override,
-                )?;
+                let app = runtime::AppRuntime::load_with_options(workspace, load_opts)?;
                 let report = commands::run_sync_dry_run(&app, scope.into(), config_root)?;
                 return commands::write_json_stdout(&report);
             }
-            let mut app = runtime::AppRuntime::load_with_overrides(
-                workspace.clone(),
-                config.clone(),
-                None,
-                global_override.clone(),
-            )?;
+            let mut app = runtime::AppRuntime::load_with_options(workspace.clone(), load_opts)?;
+            commands::ensure_workspace_trusted_for_sync(&app, scope.into())?;
             if index {
                 let allowed = commands::compute_sync_index_allowed_servers(
                     &app,
@@ -536,11 +529,13 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                     failed_servers = summary.failed_servers.len(),
                     "pre-sync live MCP indexing complete"
                 );
-                app = runtime::AppRuntime::load_with_overrides(
+                app = runtime::AppRuntime::load_with_options(
                     workspace,
-                    config,
-                    None,
-                    global_override,
+                    runtime::AppRuntimeLoadOptions::for_scope(
+                        config,
+                        scope.into(),
+                        config_root.clone(),
+                    ),
                 )?;
             }
             let manifest = commands::run_sync(&app, scope.into(), config_root)?;
@@ -634,7 +629,14 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             config_root,
             turns,
         } => {
-            let app = runtime::AppRuntime::load(workspace, config)?;
+            let app = runtime::AppRuntime::load_with_options(
+                workspace,
+                runtime::AppRuntimeLoadOptions::for_scope(
+                    config,
+                    scope.into(),
+                    config_root.clone(),
+                ),
+            )?;
             let report = commands::run_audit(&app, scope.into(), config_root, turns)?;
             commands::write_json_stdout(&report)
         }
@@ -661,11 +663,14 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             config_root,
             dry_run,
         } => {
-            let global_override = (scope == ScopeArg::Global)
-                .then(|| config_root.clone())
-                .flatten();
-            let app =
-                runtime::AppRuntime::load_with_overrides(workspace, config, None, global_override)?;
+            let app = runtime::AppRuntime::load_with_options(
+                workspace,
+                runtime::AppRuntimeLoadOptions::for_scope(
+                    config,
+                    scope.into(),
+                    config_root.clone(),
+                ),
+            )?;
             let report = commands::run_gc(&app, scope.into(), config_root, dry_run)?;
             commands::write_json_stdout(&report)
         }

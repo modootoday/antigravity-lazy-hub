@@ -8,6 +8,79 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SNAPSHOT_LOCK_FILENAME: &str = ".snapshot.lock";
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+fn unix_no_follow_flags() -> Option<i32> {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0000_8000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        ),
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_eloop(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        err.raw_os_error() == Some(ELOOP)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// Exclusive RAII OS advisory lockfile guard for `<snapshot_dir>/.snapshot.lock`.
 ///
 /// Uses `std::fs::File::try_lock()` (`flock` / `LockFileEx`) with symlink/reparse-point
@@ -45,8 +118,21 @@ impl SnapshotFileLock {
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
+                if let Some(flags) = unix_no_follow_flags() {
+                    opts.custom_flags(flags);
+                }
             }
             let mut file = opts.open(&lock_path).map_err(|err| {
+                #[cfg(unix)]
+                if is_eloop(&err) {
+                    return AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "refusing to follow symlink snapshot lockfile '{}'",
+                            lock_path.display()
+                        ),
+                    );
+                }
                 AgyLazyError::new(
                     ErrorCode::AdapterIoError,
                     format!(

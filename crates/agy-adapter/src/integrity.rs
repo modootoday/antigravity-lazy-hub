@@ -415,9 +415,33 @@ fn csprng_hex_suffix(seq: u64) -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
+/// Captures the Unix permission bits (`mode & 0o777`) from file metadata.
+#[cfg(unix)]
+pub(crate) fn capture_unix_mode(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(meta.permissions().mode() & 0o777)
+}
+
+/// Returns `None` on non-Unix platforms where POSIX permission bits are not recorded.
+#[cfg(not(unix))]
+pub(crate) fn capture_unix_mode(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
 /// Atomically writes `bytes` to `target` via a sibling `create_new` temp file with an
 /// unpredictable CSPRNG suffix, owner-only permissions (`0o600` on Unix), `sync_all`, and `rename`.
 pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyLazyError> {
+    atomic_write_bytes_with_mode(target, bytes, None)
+}
+
+/// Atomically writes `bytes` to `target` via a sibling `create_new` temp file with an
+/// unpredictable CSPRNG suffix, explicit Unix mode (`mode & 0o777`, defaulting to `0o600`
+/// when `None`), `sync_all`, and `rename`.
+pub(crate) fn atomic_write_bytes_with_mode(
+    target: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> Result<(), AgyLazyError> {
     let parent = target.parent().ok_or_else(|| {
         AgyLazyError::new(
             ErrorCode::AdapterIoError,
@@ -439,6 +463,11 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyL
         .and_then(|n| n.to_str())
         .unwrap_or("file");
 
+    #[cfg(unix)]
+    let mode = unix_mode.map_or(0o600, |m| m & 0o777);
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
     let mut last_err = None;
     for _attempt in 0..8 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -451,7 +480,7 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyL
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(mode);
         }
 
         let mut file = match opts.open(&tmp_path) {
@@ -470,6 +499,11 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyL
 
         let write_res = (|| -> std::io::Result<()> {
             file.write_all(bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp_path, target)?;

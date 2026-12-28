@@ -24,6 +24,7 @@ import {
   MAX_SHA256SUMS_BYTES,
   buildZipInspectionScript,
   ensureBinary,
+  extractArchive,
   fetchHttpsWithManualRedirects,
   installStagedBinary,
   isTrustedRegularStat,
@@ -662,6 +663,41 @@ test("wrapper installStagedBinary writes .sha256 sidecar before rename", async (
       (await fsp.readFile(`${dest}.sha256`, "utf8")).trim(),
       concurrentDigest,
     );
+
+    // 6) L18: fresh install failure must NOT unlink sidecar if binary appeared or digest changed.
+    const raceBinA = path.join(tmpDir, "wrapper-l18-a");
+    const stagedA = path.join(tmpDir, "wrapper-l18-a.tmp");
+    await fsp.writeFile(stagedA, "writer-a-bytes");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedA, raceBinA, {
+          renameFn: async () => {
+            await fsp.writeFile(raceBinA, "winner-bytes");
+            throw Object.assign(new Error("boom"), { code: "EXDEV" });
+          },
+        }),
+      /boom/,
+    );
+    assert.equal(fs.existsSync(`${raceBinA}.sha256`), true);
+
+    const raceBinB = path.join(tmpDir, "wrapper-l18-b");
+    const stagedB = path.join(tmpDir, "wrapper-l18-b.tmp");
+    const otherDigest = sha256Buffer(Buffer.from("other-writer-b"));
+    await fsp.writeFile(stagedB, "writer-b-bytes");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedB, raceBinB, {
+          renameFn: async () => {
+            await fsp.writeFile(`${raceBinB}.sha256`, `${otherDigest}\n`, "utf8");
+            throw Object.assign(new Error("boom"), { code: "EXDEV" });
+          },
+        }),
+      /boom/,
+    );
+    assert.equal(
+      (await fsp.readFile(`${raceBinB}.sha256`, "utf8")).trim(),
+      otherDigest,
+    );
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -684,6 +720,7 @@ test("wrapper validates tar/zip listings and enforces download limits + 429 retr
   const script = buildZipInspectionScript("C:\\tmp\\test.zip");
   assert.match(script, /ZipFile\]::OpenRead/);
   assert.match(script, /0xA000/);
+  assert.match(script, /\\x00-\\x1f\\x7f-\\x9f/);
   assert.match(
     buildZipInspectionScript(),
     /ZipFile\]::OpenRead\(\$env:AGY_LAZY_ZIP_PATH\)/,
@@ -762,6 +799,43 @@ test("wrapper validates tar/zip listings and enforces download limits + 429 retr
         }),
       /exceeds .* bytes/i,
     );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("wrapper extractArchive clears outDir before PowerShell fallback and resolves full powershell.exe path", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-wrapper-extract-"));
+  try {
+    const outDir = path.join(tmpDir, "out");
+    await fsp.mkdir(outDir, { recursive: true });
+    await fsp.writeFile(path.join(outDir, "partial.bin"), "stale");
+    const calls = [];
+    const expectedPs = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    await extractArchive(
+      path.join(tmpDir, "archive.zip"),
+      outDir,
+      { archiveExt: ".zip", isWindows: true },
+      {
+        runCommandFn: async (cmd, args) => {
+          calls.push({ cmd, args, hadPartial: fs.existsSync(path.join(outDir, "partial.bin")), outDirExists: fs.existsSync(outDir) });
+          if (cmd.toLowerCase().endsWith("tar.exe")) {
+            throw new Error("tar.exe failed");
+          }
+        },
+      },
+    );
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].cmd, expectedPs);
+    assert.equal(calls[2].cmd, expectedPs);
+    assert.equal(calls[2].hadPartial, false);
+    assert.equal(calls[2].outDirExists, true);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

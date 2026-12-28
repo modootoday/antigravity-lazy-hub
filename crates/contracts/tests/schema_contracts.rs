@@ -488,6 +488,7 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
                 sha256: Some(sha),
                 backup_file: Some("20261226T194000000Z__000_mcp_config.json.bak".to_string()),
                 backed_up_at: ts,
+                unix_mode: None,
             },
             SnapshotEntry {
                 relative_path: "plugins.json".to_string(),
@@ -495,6 +496,7 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
                 sha256: None,
                 backup_file: None,
                 backed_up_at: ts,
+                unix_mode: None,
             },
         ],
         vault_entries: vec![VaultSnapshotEntry {
@@ -503,6 +505,7 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
             sha256: "c".repeat(64),
             size_bytes: 128,
             backed_up_at: ts,
+            unix_mode: None,
         }],
         vault_links: vec![VaultLinkEntry {
             link_type: VaultLinkKind::Junction,
@@ -544,6 +547,54 @@ fn snapshot_manifest_schema_and_path_traversal_validation() {
         &schema,
         &serde_json::to_value(&bad_id).unwrap(),
         "invalid snapshot_id rejected by schema",
+    );
+
+    let mut with_exec_mode = manifest.clone();
+    with_exec_mode.entries[0].unix_mode = Some(0o644);
+    with_exec_mode.vault_entries[0].unix_mode = Some(0o755);
+    with_exec_mode
+        .validate()
+        .expect("unix_mode <= 0o777 must pass");
+    assert_valid(
+        &schema,
+        &serde_json::to_value(&with_exec_mode).unwrap(),
+        "SnapshotManifest with unix_mode",
+    );
+
+    let mut bad_mode_entry = manifest.clone();
+    bad_mode_entry.entries[0].unix_mode = Some(0o4755);
+    assert_eq!(
+        bad_mode_entry.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&bad_mode_entry).unwrap(),
+        "setuid unix_mode rejected by schema",
+    );
+
+    let mut bad_mode_vault = manifest.clone();
+    bad_mode_vault.vault_entries[0].unix_mode = Some(0o1755);
+    assert_eq!(
+        bad_mode_vault.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&bad_mode_vault).unwrap(),
+        "sticky unix_mode rejected by schema",
+    );
+
+    let mut absent_with_mode = manifest.clone();
+    absent_with_mode.entries[1].unix_mode = Some(0o644);
+    assert_eq!(
+        absent_with_mode.validate().unwrap_err().code,
+        ErrorCode::AdapterSnapshotInvalid
+    );
+    assert_invalid(
+        &schema,
+        &serde_json::to_value(&absent_with_mode).unwrap(),
+        "unix_mode on absent entry rejected by schema",
     );
 
     let mut inverted_ts = manifest.clone();

@@ -248,15 +248,27 @@ impl ManifestFilter {
     }
 }
 
+pub(crate) fn is_non_empty_auth_provider_type(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+pub(crate) fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 /// Parse an Antigravity `skills.json` manifest.
 pub fn parse_skills_manifest(raw: &str) -> Result<ManifestFilter, AgyLazyError> {
-    serde_json::from_str::<ManifestFilter>(raw)
+    serde_json::from_str::<ManifestFilter>(strip_utf8_bom(raw))
         .map_err(|err| parse_err(format!("invalid skills.json manifest: {err}")))
 }
 
 /// Parse an Antigravity `plugins.json` manifest.
 pub fn parse_plugins_manifest(raw: &str) -> Result<ManifestFilter, AgyLazyError> {
-    serde_json::from_str::<ManifestFilter>(raw)
+    serde_json::from_str::<ManifestFilter>(strip_utf8_bom(raw))
         .map_err(|err| parse_err(format!("invalid plugins.json manifest: {err}")))
 }
 
@@ -280,7 +292,7 @@ pub fn parse_mcp_config_detailed(
     source: &str,
     plugin_root: Option<&Path>,
 ) -> Result<Vec<ParsedMcpServer>, AgyLazyError> {
-    let root: Value = serde_json::from_str(raw)
+    let root: Value = serde_json::from_str(strip_utf8_bom(raw))
         .map_err(|err| parse_err(format!("invalid mcp_config.json: {err}")))?;
 
     let root_obj = root
@@ -317,8 +329,7 @@ pub fn parse_mcp_config_detailed(
         let has_oauth_obj = spec.get("oauth").is_some_and(Value::is_object);
         let has_auth_provider = spec
             .get("authProviderType")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(is_non_empty_auth_provider_type);
 
         let (transport, oauth_managed) = match (has_command, has_url, has_server_url) {
             (true, true, _) | (true, _, true) => {
@@ -548,5 +559,46 @@ mod tests {
         assert_eq!(normalize_manifest_path("././skills/a/"), "skills/a");
         assert_eq!(normalize_manifest_path(r".\.\skills\a\"), "skills/a");
         assert_eq!(normalize_manifest_path("././"), ".");
+    }
+
+    #[test]
+    fn parse_manifests_strip_leading_utf8_bom() {
+        let skills = parse_skills_manifest("\u{feff}{\"include_only\":[\"a\"]}").unwrap();
+        assert_eq!(skills.include_only, Some(vec!["a".to_string()]));
+
+        let plugins = parse_plugins_manifest("\u{feff}{\"exclude\":[\"b\"]}").unwrap();
+        assert_eq!(plugins.exclude, vec!["b".to_string()]);
+
+        let mcp = parse_mcp_config_detailed(
+            "\u{feff}{\"mcpServers\":{\"srv\":{\"command\":\"echo\"}}}",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mcp.len(), 1);
+        assert_eq!(mcp[0].config.name, "srv");
+    }
+
+    #[test]
+    fn auth_provider_type_matches_non_null_non_empty_predicate() {
+        let raw = r#"{
+            "mcpServers": {
+                "bool_true": { "command": "a", "authProviderType": true },
+                "obj_empty": { "command": "b", "authProviderType": {} },
+                "null_val": { "command": "c", "authProviderType": null },
+                "blank_str": { "command": "d", "authProviderType": "   " },
+                "named_str": { "command": "e", "authProviderType": "oauth" }
+            }
+        }"#;
+        let parsed = parse_mcp_config_detailed(raw, "global", None).unwrap();
+        let by_name: BTreeMap<_, _> = parsed
+            .into_iter()
+            .map(|p| (p.config.name, p.oauth_managed))
+            .collect();
+        assert_eq!(by_name.get("bool_true"), Some(&true));
+        assert_eq!(by_name.get("obj_empty"), Some(&true));
+        assert_eq!(by_name.get("null_val"), Some(&false));
+        assert_eq!(by_name.get("blank_str"), Some(&false));
+        assert_eq!(by_name.get("named_str"), Some(&true));
     }
 }

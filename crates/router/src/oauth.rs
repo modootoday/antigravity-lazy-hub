@@ -336,6 +336,8 @@ impl OAuthBroker {
         www_authenticate: Option<&str>,
     ) -> Result<ProtectedResourceMetadata, AgyLazyError> {
         let expected_resource = validate_oauth_url(resource_url)?;
+        let allow_loopback_http =
+            expected_resource.scheme() == "http" && is_loopback_host(&expected_resource);
         let challenge = www_authenticate.and_then(parse_www_authenticate);
         let hint = challenge
             .as_ref()
@@ -349,7 +351,8 @@ impl OAuthBroker {
                 .await
             {
                 Ok(meta) => {
-                    let meta_resource = validate_oauth_url(&meta.resource)?;
+                    let meta_resource =
+                        validate_oauth_url_with_policy(&meta.resource, allow_loopback_http)?;
                     if meta_resource.origin() != expected_resource.origin() {
                         return Err(AgyLazyError::new(
                             ErrorCode::PolicyDenied,
@@ -378,6 +381,9 @@ impl OAuthBroker {
                             "RFC 9728 metadata missing authorization_servers",
                         ));
                     }
+                    for auth_server in &meta.authorization_servers {
+                        validate_oauth_url_with_policy(auth_server, allow_loopback_http)?;
+                    }
                     return Ok(meta);
                 }
                 Err(err) => last_err = Some(err),
@@ -393,13 +399,28 @@ impl OAuthBroker {
     }
 
     /// Discovers RFC 8414 Authorization Server Metadata for `issuer`, enforcing
-    /// exact `issuer` equality (mix-up defense), HTTPS-only (except loopback),
-    /// and `S256` PKCE support.
+    /// exact `issuer` equality (mix-up defense), HTTPS-only (allowing loopback HTTP
+    /// only when the issuer itself is loopback HTTP), and `S256` PKCE support.
     pub async fn discover_auth_server(
         &self,
         issuer: &str,
     ) -> Result<AuthorizationServerMetadata, AgyLazyError> {
-        let candidates = build_auth_server_probe_urls(issuer)?;
+        self.discover_auth_server_with_policy(issuer, is_loopback_http_url(issuer))
+            .await
+    }
+
+    /// Discovers RFC 8414 Authorization Server Metadata for `issuer` with explicit
+    /// loopback-HTTP allowance derived from the protected `resource_url`.
+    /// Effective loopback allowance requires BOTH `allow_loopback_http` and `issuer`
+    /// itself being loopback HTTP.
+    pub async fn discover_auth_server_with_policy(
+        &self,
+        issuer: &str,
+        allow_loopback_http: bool,
+    ) -> Result<AuthorizationServerMetadata, AgyLazyError> {
+        let effective_allow_loopback_http = allow_loopback_http && is_loopback_http_url(issuer);
+        let candidates =
+            build_auth_server_probe_urls_with_policy(issuer, effective_allow_loopback_http)?;
 
         let mut last_err = None;
         for url in candidates {
@@ -408,31 +429,7 @@ impl OAuthBroker {
                 .await
             {
                 Ok(meta) => {
-                    if meta.issuer != issuer {
-                        return Err(AgyLazyError::new(
-                            ErrorCode::PolicyDenied,
-                            format!(
-                                "RFC 8414 issuer mismatch: expected '{issuer}', got '{}'",
-                                meta.issuer
-                            ),
-                        ));
-                    }
-                    validate_oauth_url(&meta.authorization_endpoint)?;
-                    validate_oauth_url(&meta.token_endpoint)?;
-                    if let Some(ref reg) = meta.registration_endpoint {
-                        validate_oauth_url(reg)?;
-                    }
-                    if !meta.code_challenge_methods_supported.is_empty()
-                        && !meta
-                            .code_challenge_methods_supported
-                            .iter()
-                            .any(|m| m == "S256")
-                    {
-                        return Err(AgyLazyError::new(
-                            ErrorCode::PolicyDenied,
-                            "authorization server does not advertise PKCE S256 support",
-                        ));
-                    }
+                    validate_auth_server_metadata(issuer, &meta, effective_allow_loopback_http)?;
                     return Ok(meta);
                 }
                 Err(err) => last_err = Some(err),
@@ -454,7 +451,23 @@ impl OAuthBroker {
         client_name: &str,
         redirect_uri: &str,
     ) -> Result<String, AgyLazyError> {
-        let endpoint = validate_oauth_url(registration_endpoint)?;
+        self.register_client_with_policy(
+            registration_endpoint,
+            client_name,
+            redirect_uri,
+            is_loopback_http_url(registration_endpoint),
+        )
+        .await
+    }
+
+    async fn register_client_with_policy(
+        &self,
+        registration_endpoint: &str,
+        client_name: &str,
+        redirect_uri: &str,
+        allow_loopback_http: bool,
+    ) -> Result<String, AgyLazyError> {
+        let endpoint = validate_oauth_url_with_policy(registration_endpoint, allow_loopback_http)?;
         let resp = tokio::time::timeout(
             DEFAULT_HTTP_TIMEOUT,
             self.http_client
@@ -526,8 +539,35 @@ impl OAuthBroker {
         redirect_uri: &str,
         pkce: &PkcePair,
     ) -> Result<StoredToken, AgyLazyError> {
+        self.exchange_code_with_policy(
+            server_name,
+            issuer,
+            resource,
+            token_endpoint,
+            client_id,
+            code,
+            redirect_uri,
+            pkce,
+            is_loopback_http_url(resource),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_code_with_policy(
+        &self,
+        server_name: &str,
+        issuer: &str,
+        resource: &str,
+        token_endpoint: &str,
+        client_id: &str,
+        code: &str,
+        redirect_uri: &str,
+        pkce: &PkcePair,
+        allow_loopback_http: bool,
+    ) -> Result<StoredToken, AgyLazyError> {
         validate_safe_server_name(server_name)?;
-        let endpoint = validate_oauth_url(token_endpoint)?;
+        let endpoint = validate_oauth_url_with_policy(token_endpoint, allow_loopback_http)?;
 
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
@@ -553,7 +593,7 @@ impl OAuthBroker {
             client_id: client_id.to_string(),
             access_token: raw.access_token,
             token_type: raw.token_type.unwrap_or_else(|| "Bearer".to_string()),
-            refresh_token: raw.refresh_token,
+            refresh_token: raw.refresh_token.filter(|s| !s.trim().is_empty()),
             scope: raw.scope,
             expires_at: compute_expires_at(raw.expires_in)?,
         };
@@ -593,7 +633,9 @@ impl OAuthBroker {
         &self,
         server_name: &str,
     ) -> Result<Option<String>, AgyLazyError> {
-        validate_safe_server_name(server_name)?;
+        if validate_safe_server_name(server_name).is_err() {
+            return Ok(None);
+        }
         let Some(current) = self.load_token(server_name)? else {
             return Ok(None);
         };
@@ -778,13 +820,19 @@ impl OAuthBroker {
         F: FnOnce(&str),
     {
         validate_safe_server_name(server_name)?;
-        validate_oauth_url(resource_url)?;
+        let expected_resource = validate_oauth_url(resource_url)?;
+        let resource_allow_loopback_http =
+            expected_resource.scheme() == "http" && is_loopback_host(&expected_resource);
 
         let prm = self
             .discover_protected_resource(resource_url, www_authenticate)
             .await?;
         let issuer = &prm.authorization_servers[0];
-        let as_meta = self.discover_auth_server(issuer).await?;
+        let as_meta = self
+            .discover_auth_server_with_policy(issuer, resource_allow_loopback_http)
+            .await?;
+        let allow_loopback_http =
+            resource_allow_loopback_http && is_loopback_http_url(&as_meta.issuer);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
             AgyLazyError::new(
@@ -802,6 +850,7 @@ impl OAuthBroker {
             })?
             .port();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        validate_oauth_url(&redirect_uri)?;
 
         let effective_client_id = match client_id {
             Some(id) if !id.trim().is_empty() => id.to_string(),
@@ -812,8 +861,13 @@ impl OAuthBroker {
                         "no client_id provided and authorization server lacks registration_endpoint",
                     )
                 })?;
-                self.register_client(reg_endpoint, "agy-lazy", &redirect_uri)
-                    .await?
+                self.register_client_with_policy(
+                    reg_endpoint,
+                    "agy-lazy",
+                    &redirect_uri,
+                    allow_loopback_http,
+                )
+                .await?
             }
         };
 
@@ -834,7 +888,7 @@ impl OAuthBroker {
             scopes.to_vec()
         };
 
-        let auth_url = build_authorization_url(
+        let auth_url = build_authorization_url_with_policy(
             &as_meta.authorization_endpoint,
             &effective_client_id,
             &redirect_uri,
@@ -842,6 +896,7 @@ impl OAuthBroker {
             &state,
             Some(&prm.resource),
             &effective_scopes,
+            allow_loopback_http,
         )?;
         on_auth_url(auth_url.as_str());
 
@@ -851,7 +906,7 @@ impl OAuthBroker {
             .await?;
 
         let token = self
-            .exchange_code(
+            .exchange_code_with_policy(
                 server_name,
                 &as_meta.issuer,
                 &prm.resource,
@@ -860,6 +915,7 @@ impl OAuthBroker {
                 &callback.code,
                 &redirect_uri,
                 &pkce,
+                allow_loopback_http,
             )
             .await?;
 
@@ -1132,7 +1188,10 @@ impl OAuthBroker {
                 format!("stored OAuth token for '{server_name}' has no refresh_token"),
             )
         })?;
-        let endpoint = validate_oauth_url(&current.token_endpoint)?;
+        let allow_loopback_http =
+            is_loopback_http_url(&current.resource) && is_loopback_http_url(&current.issuer);
+        let endpoint =
+            validate_oauth_url_with_policy(&current.token_endpoint, allow_loopback_http)?;
 
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "refresh_token"),
@@ -1166,7 +1225,10 @@ impl OAuthBroker {
             client_id: current.client_id,
             access_token: raw.access_token,
             token_type: raw.token_type.unwrap_or(current.token_type),
-            refresh_token: raw.refresh_token.or(current.refresh_token),
+            refresh_token: raw
+                .refresh_token
+                .filter(|s| !s.trim().is_empty())
+                .or(current.refresh_token),
             scope: raw.scope.or(current.scope),
             expires_at: compute_expires_at(raw.expires_in)?,
         };
@@ -1364,9 +1426,67 @@ pub fn validate_safe_server_name(name: &str) -> Result<(), AgyLazyError> {
     }
 }
 
+fn validate_auth_server_metadata(
+    expected_issuer: &str,
+    meta: &AuthorizationServerMetadata,
+    allow_loopback_http: bool,
+) -> Result<(), AgyLazyError> {
+    let effective_allow_loopback_http =
+        allow_loopback_http && is_loopback_http_url(expected_issuer);
+    if meta.issuer != expected_issuer {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "RFC 8414 issuer mismatch: expected '{expected_issuer}', got '{}'",
+                meta.issuer
+            ),
+        ));
+    }
+    validate_oauth_url_with_policy(&meta.authorization_endpoint, effective_allow_loopback_http)?;
+    validate_oauth_url_with_policy(&meta.token_endpoint, effective_allow_loopback_http)?;
+    if let Some(ref reg) = meta.registration_endpoint {
+        validate_oauth_url_with_policy(reg, effective_allow_loopback_http)?;
+    }
+    if !meta.code_challenge_methods_supported.is_empty()
+        && !meta
+            .code_challenge_methods_supported
+            .iter()
+            .any(|m| m == "S256")
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            "authorization server does not advertise PKCE S256 support",
+        ));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| url.scheme() == "http" && is_loopback_host(&url))
+}
+
 /// Validates that an OAuth URL uses HTTPS, or HTTP exclusively on loopback hosts
 /// (`127.0.0.1`, `localhost`, `[::1]`). Rejects embedded userinfo.
+///
+/// Use [`validate_oauth_url_with_policy`] when validating authorization server metadata
+/// or token/registration endpoints so HTTPS protected resources cannot be downgraded to
+/// loopback HTTP.
 pub fn validate_oauth_url(raw: &str) -> Result<Url, AgyLazyError> {
+    validate_oauth_url_with_policy(raw, true)
+}
+
+/// Validates an OAuth URL enforcing HTTPS-only unless `allow_loopback_http` is `true`
+/// (derived from the protected `resource_url` being loopback HTTP, or unconditionally
+/// `true` for local loopback `redirect_uri`).
+pub fn validate_oauth_url_with_policy(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, AgyLazyError> {
     let url = Url::parse(raw).map_err(|err| {
         AgyLazyError::new(
             ErrorCode::ConfigInvalid,
@@ -1382,14 +1502,16 @@ pub fn validate_oauth_url(raw: &str) -> Result<Url, AgyLazyError> {
     match url.scheme() {
         "https" => Ok(url),
         "http" => {
-            let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-            let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-            if is_loopback {
+            if allow_loopback_http && is_loopback_host(&url) {
                 Ok(url)
             } else {
                 Err(AgyLazyError::new(
                     ErrorCode::PolicyDenied,
-                    "OAuth endpoints must use HTTPS (HTTP is allowed only on loopback)",
+                    if allow_loopback_http {
+                        "OAuth endpoints must use HTTPS (HTTP is allowed only on loopback)"
+                    } else {
+                        "OAuth endpoints for HTTPS resources must use HTTPS (loopback HTTP downgrade rejected)"
+                    },
                 ))
             }
         }
@@ -1596,18 +1718,27 @@ pub fn build_protected_resource_probe_urls(
 
 /// Builds RFC 8414 Authorization Server Metadata probe URLs in canonical order.
 pub fn build_auth_server_probe_urls(issuer: &str) -> Result<Vec<Url>, AgyLazyError> {
-    let parsed = validate_oauth_url(issuer)?;
+    build_auth_server_probe_urls_with_policy(issuer, is_loopback_http_url(issuer))
+}
+
+fn build_auth_server_probe_urls_with_policy(
+    issuer: &str,
+    allow_loopback_http: bool,
+) -> Result<Vec<Url>, AgyLazyError> {
+    let parsed = validate_oauth_url_with_policy(issuer, allow_loopback_http)?;
     let origin = parsed.origin().ascii_serialization();
     let path = parsed.path().trim_end_matches('/');
     let mut urls = Vec::new();
     if !path.is_empty() {
-        urls.push(validate_oauth_url(&format!(
-            "{origin}/.well-known/oauth-authorization-server{path}"
-        ))?);
+        urls.push(validate_oauth_url_with_policy(
+            &format!("{origin}/.well-known/oauth-authorization-server{path}"),
+            allow_loopback_http,
+        )?);
     }
-    urls.push(validate_oauth_url(&format!(
-        "{origin}/.well-known/oauth-authorization-server"
-    ))?);
+    urls.push(validate_oauth_url_with_policy(
+        &format!("{origin}/.well-known/oauth-authorization-server"),
+        allow_loopback_http,
+    )?);
     Ok(urls)
 }
 
@@ -1621,7 +1752,31 @@ pub fn build_authorization_url(
     resource: Option<&str>,
     scopes: &[String],
 ) -> Result<Url, AgyLazyError> {
-    let mut url = validate_oauth_url(authorization_endpoint)?;
+    let allow_loopback_http = resource.is_some_and(is_loopback_http_url);
+    build_authorization_url_with_policy(
+        authorization_endpoint,
+        client_id,
+        redirect_uri,
+        pkce,
+        state,
+        resource,
+        scopes,
+        allow_loopback_http,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_authorization_url_with_policy(
+    authorization_endpoint: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+    state: &str,
+    resource: Option<&str>,
+    scopes: &[String],
+    allow_loopback_http: bool,
+) -> Result<Url, AgyLazyError> {
+    let mut url = validate_oauth_url_with_policy(authorization_endpoint, allow_loopback_http)?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("response_type", "code");
@@ -1768,6 +1923,79 @@ fn verify_lockfile_not_symlink(lock_path: &Path) -> Result<Option<fs::Metadata>,
     }
 }
 
+#[cfg(unix)]
+fn unix_no_follow_flags() -> Option<i32> {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0000_8000;
+        const O_NONBLOCK: i32 = 0x0000_0800;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        const O_NOFOLLOW: i32 = 0x0100;
+        const O_NONBLOCK: i32 = 0x0004;
+        Some(O_NOFOLLOW | O_NONBLOCK)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        ),
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_eloop(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        err.raw_os_error() == Some(ELOOP)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 fn try_acquire_refresh_lock(lock_path: &Path) -> Result<RefreshLockGuard, LockAcquireError> {
     let _pre_meta = verify_lockfile_not_symlink(lock_path)?;
 
@@ -1777,8 +2005,20 @@ fn try_acquire_refresh_lock(lock_path: &Path) -> Result<RefreshLockGuard, LockAc
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        if let Some(flags) = unix_no_follow_flags() {
+            opts.custom_flags(flags);
+        }
     }
-    let mut file = opts.open(lock_path).map_err(LockAcquireError::Io)?;
+    let mut file = opts.open(lock_path).map_err(|err| {
+        #[cfg(unix)]
+        if is_eloop(&err) {
+            return LockAcquireError::Symlink(format!(
+                "refusing to follow symlink OAuth refresh lock '{}'",
+                lock_path.display()
+            ));
+        }
+        LockAcquireError::Io(err)
+    })?;
 
     let post_meta = verify_lockfile_not_symlink(lock_path)?.ok_or_else(|| {
         LockAcquireError::Io(std::io::Error::new(
@@ -2832,5 +3072,198 @@ mod tests {
                 .expect("logout dangling symlink ok"));
             assert!(fs::symlink_metadata(&token_path).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn https_resource_rejects_loopback_http_oauth_downgrade() {
+        let err = validate_oauth_url_with_policy("http://127.0.0.1:8080/token", false)
+            .expect_err("HTTPS resource must reject loopback HTTP token endpoint");
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+
+        assert!(validate_oauth_url_with_policy("http://127.0.0.1:8080/callback", true).is_ok());
+        assert!(validate_oauth_url("http://127.0.0.1:8080/callback").is_ok());
+
+        let pkce = generate_pkce_pair().unwrap();
+        let auth_err = build_authorization_url(
+            "http://127.0.0.1:8080/authorize",
+            "cid",
+            "http://127.0.0.1:9999/callback",
+            &pkce,
+            "st",
+            Some("https://mcp.example.com"),
+            &[],
+        )
+        .expect_err("HTTPS resource must reject loopback HTTP authorization_endpoint");
+        assert_eq!(auth_err.code, ErrorCode::PolicyDenied);
+
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let disc_err = broker
+            .discover_auth_server_with_policy("http://127.0.0.1:9/auth", false)
+            .await
+            .expect_err("HTTPS resource must reject loopback HTTP authorization_servers issuer");
+        assert_eq!(disc_err.code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn get_valid_access_token_returns_none_for_unsafe_server_name() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let got = broker
+            .get_valid_access_token("plain http/server")
+            .await
+            .expect("lookup for unsafe server name must return Ok(None)");
+        assert!(got.is_none());
+
+        let err = broker
+            .refresh_token("plain http/server")
+            .await
+            .expect_err("refresh must keep strict server name validation");
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn refresh_token_preserves_prior_refresh_token_when_response_is_blank() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let body = r#"{"access_token":"new-tok","token_type":"Bearer","refresh_token":"   ","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "blank-rot".to_string(),
+                issuer: format!("http://{addr}"),
+                resource: format!("http://{addr}/mcp"),
+                token_endpoint: format!("http://{addr}/token"),
+                client_id: "cid".to_string(),
+                access_token: "old-tok".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("keep-me".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .unwrap();
+
+        let refreshed = broker.refresh_token("blank-rot").await.unwrap();
+        assert_eq!(refreshed.access_token, "new-tok");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("keep-me"));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_resource_with_https_issuer_rejects_loopback_http_endpoints() {
+        let base_meta = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_string(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            registration_endpoint: Some("https://auth.example.com/register".to_string()),
+            code_challenge_methods_supported: vec!["S256".to_string()],
+        };
+        assert!(
+            validate_auth_server_metadata("https://auth.example.com", &base_meta, true).is_ok()
+        );
+
+        for field in ["authorize", "token", "register"] {
+            let mut meta = base_meta.clone();
+            match field {
+                "authorize" => {
+                    meta.authorization_endpoint = "http://127.0.0.1:9999/authorize".to_string();
+                }
+                "token" => {
+                    meta.token_endpoint = "http://127.0.0.1:9999/token".to_string();
+                }
+                "register" => {
+                    meta.registration_endpoint = Some("http://127.0.0.1:9999/register".to_string());
+                }
+                _ => unreachable!(),
+            }
+            let err = validate_auth_server_metadata("https://auth.example.com", &meta, true)
+                .expect_err("loopback HTTP endpoint must be rejected for HTTPS issuer");
+            assert_eq!(err.code, ErrorCode::PolicyDenied, "field={field}");
+        }
+
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let disc_err = broker
+            .discover_auth_server_with_policy("http://127.0.0.1:9/auth", false)
+            .await
+            .expect_err("HTTPS resource must reject loopback HTTP issuer");
+        assert_eq!(disc_err.code, ErrorCode::PolicyDenied);
+
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "mixed-issuer".to_string(),
+                issuer: "https://auth.example.com".to_string(),
+                resource: "http://127.0.0.1:8080/mcp".to_string(),
+                token_endpoint: "http://127.0.0.1:9999/token".to_string(),
+                client_id: "cid".to_string(),
+                access_token: "old".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("ref".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .unwrap();
+        let refresh_err = broker
+            .refresh_token("mixed-issuer")
+            .await
+            .expect_err("refresh must reject loopback HTTP token_endpoint for HTTPS issuer");
+        assert_eq!(refresh_err.code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_normalizes_blank_refresh_token_to_none() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let body = r#"{"access_token":"tok-1","token_type":"Bearer","refresh_token":"   ","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let pkce = generate_pkce_pair().unwrap();
+        let token = broker
+            .exchange_code_with_policy(
+                "blank-exchange",
+                &format!("http://{addr}"),
+                &format!("http://{addr}/mcp"),
+                &format!("http://{addr}/token"),
+                "cid",
+                "code-123",
+                "http://127.0.0.1:9999/callback",
+                &pkce,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.access_token, "tok-1");
+        assert!(token.refresh_token.is_none());
+        server_task.abort();
     }
 }

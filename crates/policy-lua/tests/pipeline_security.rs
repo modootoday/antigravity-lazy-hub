@@ -611,3 +611,52 @@ fn pipeline_blocks_balanced_delimiter_pattern_redos_bypass() {
         );
     }
 }
+
+#[test]
+fn pipeline_rejects_colliding_stringified_table_keys() {
+    let executor = LuaPipelineExecutor::with_defaults();
+    let err = executor
+        .execute(
+            r#"return { [1] = "int-one", ["1"] = "str-one" }"#,
+            &json!({}),
+            |_id, _args, _opts| Ok(json!({})),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicySandboxError);
+    assert!(
+        err.message.contains("duplicate stringified"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn pipeline_rejects_serialized_call_args_exceeding_max_result_bytes() {
+    let executor = LuaPipelineExecutor::new(PipelineLimits {
+        max_result_bytes: 512,
+        ..PipelineLimits::default()
+    })
+    .unwrap();
+    let mut called = false;
+    // 200 raw U+0001 bytes pass lua_to_json's raw byte check, but expand to ~1200 bytes in JSON (`\u0001`).
+    let err = executor
+        .execute(
+            r#"return call("mcp:srv:echo", { payload = string.rep("\001", 200) })"#,
+            &json!({}),
+            |_id, _args, _opts| {
+                called = true;
+                Ok(json!({ "ok": true }))
+            },
+        )
+        .unwrap_err();
+    assert!(
+        !called,
+        "dispatcher must not run when serialized args exceed limit"
+    );
+    assert_eq!(err.code, ErrorCode::PolicySandboxError);
+    assert!(
+        err.message.contains("pipeline call args"),
+        "unexpected error: {}",
+        err.message
+    );
+}

@@ -1,7 +1,7 @@
 use crate::commands;
 use crate::runtime::{
-    default_global_config_dir, load_and_validate_config, load_raw_and_validate_config, AppRuntime,
-    DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL,
+    default_global_config_dir, load_and_validate_config, load_raw_and_validate_config,
+    plugin_name_key, AppRuntime, DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL,
 };
 use agy_lazy_adapter::{evaluate_protection, AntigravityAdapter};
 use agy_lazy_contracts::{
@@ -183,14 +183,6 @@ pub(crate) fn extract_plugin_name(target: &str) -> &str {
     match trimmed.split_once('@') {
         Some((name, _)) => name.trim(),
         None => trimmed,
-    }
-}
-
-fn plugin_name_key(name: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_string()
     }
 }
 
@@ -623,7 +615,8 @@ pub(crate) fn run_plugin_status_fast(
 ) -> Result<PluginDriftReport, AgyLazyError> {
     let loaded = load_raw_and_validate_config(workspace, explicit_config)?;
     let config = loaded.config;
-    let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
+    let has_config_root_override = config_root_override.is_some();
+    let use_external_meta = !has_config_root_override && scope == ProjectionScope::Global;
     let config_root = resolve_config_root_fast(workspace, scope, config_root_override)?;
     let adapter = AntigravityAdapter::new_with_scope(config_root.clone(), &config.adapter, scope);
     let snapshot_dir = adapter.snapshot_dir().to_path_buf();
@@ -684,7 +677,7 @@ pub(crate) fn run_plugin_status_fast(
         .protection
         .proxy_plugin_mcp_exclude
         .iter()
-        .map(|s| plugin_name_key(s.trim()))
+        .map(|s| plugin_name_key(s))
         .collect();
     let ignore_servers: BTreeSet<&str> = config
         .mcp_proxy
@@ -784,6 +777,57 @@ pub(crate) fn run_plugin_status_fast(
         }
     }
 
+    let mut disable_candidates: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(&plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let key = plugin_name_key(name);
+                if config_disabled_lower.contains(&key) && !inv_disabled_lower.contains(&key) {
+                    continue;
+                }
+                if is_plugin_manifest_disabled(&path) {
+                    continue;
+                }
+                disable_candidates
+                    .entry(key)
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+    }
+    if let Some(ref inv) = inv_opt {
+        for name in &inv.disabled_plugins {
+            let key = plugin_name_key(name);
+            disable_candidates
+                .entry(key)
+                .or_insert_with(|| name.clone());
+        }
+    }
+    let plugin_has_pinned_fast = |plugin: &str| -> bool {
+        let p_lower = plugin.to_ascii_lowercase();
+        if pinned.plugin_wildcards.contains(&p_lower)
+            || pinned.plugin_skills.iter().any(|(p, _)| p == &p_lower)
+        {
+            return true;
+        }
+        let source_suffix = format!(":plugin:{}", plugin_name_key(plugin));
+        all_eval_servers.iter().any(|s| {
+            let s_src = plugin_name_key(&s.source);
+            s_src.ends_with(&source_suffix) && pinned_servers.contains(&s.name)
+        })
+    };
+    let disable_plugins: Vec<String> = disable_candidates
+        .into_values()
+        .filter(|plugin| !plugin.trim().is_empty() && !plugin.eq_ignore_ascii_case("agy-lazy"))
+        .filter(|plugin| !plugin_has_pinned_fast(plugin))
+        .collect();
+
     let dummy_inventory = ManagedInventory {
         schema_version: INVENTORY_SCHEMA_VERSION,
         created_at: Utc::now(),
@@ -802,7 +846,7 @@ pub(crate) fn run_plugin_status_fast(
         scope,
         pinned_items: Vec::new(),
         pinned_servers: Vec::new(),
-        disable_plugins: Vec::new(),
+        disable_plugins,
         meta_server: placeholder_meta_server(),
         inventory: dummy_inventory,
         protection: config.adapter.protection.clone(),
@@ -938,6 +982,7 @@ pub(crate) fn run_plugin_status_fast(
                         | ProtectionReason::OAuthManagedMcp
                         | ProtectionReason::ExplicitPluginAllowlist
                         | ProtectionReason::ExplicitServerAllowlist
+                        | ProtectionReason::OfficialMarketplace
                 )
             })
         })
@@ -955,9 +1000,13 @@ pub(crate) fn run_plugin_status_fast(
         .map(|d| d.schema_cache_ttl_sec)
         .unwrap_or(3600);
     let now_ms = current_unix_ms();
-    let cache_dir = match scope {
-        ProjectionScope::Global => config_root.join(DEFAULT_CACHE_REL),
-        ProjectionScope::Workspace => workspace.join(DEFAULT_CACHE_REL),
+    let cache_dir = if has_config_root_override {
+        config_root.join(DEFAULT_CACHE_REL)
+    } else {
+        match scope {
+            ProjectionScope::Global => config_root.join(DEFAULT_CACHE_REL),
+            ProjectionScope::Workspace => workspace.join(DEFAULT_CACHE_REL),
+        }
     };
     let schema_cache = SchemaCache::new(cache_dir.clone(), ttl_sec);
     let mut open_circuits = BTreeSet::new();
@@ -1081,15 +1130,15 @@ async fn absorb_after_plugin_change(
     config_root: Option<PathBuf>,
     no_index: bool,
 ) -> Result<(bool, Vec<String>, SnapshotManifest), AgyLazyError> {
-    let global_override = (scope == ProjectionScope::Global)
-        .then(|| config_root.clone())
-        .flatten();
-    let mut app = AppRuntime::load_with_overrides(
+    let mut app = AppRuntime::load_with_options(
         workspace.clone(),
-        explicit_config.clone(),
-        None,
-        global_override.clone(),
+        crate::runtime::AppRuntimeLoadOptions::for_scope(
+            explicit_config.clone(),
+            scope,
+            config_root.clone(),
+        ),
     )?;
+    commands::ensure_workspace_trusted_for_sync(&app, scope)?;
     let mut indexed = false;
     let mut failed_servers = Vec::new();
     if !no_index {
@@ -1099,7 +1148,14 @@ async fn absorb_after_plugin_change(
             commands::run_index(&app, None, false, Some(&allowed), config_root.as_deref()).await?;
         indexed = true;
         failed_servers = summary.failed_servers;
-        app = AppRuntime::load_with_overrides(workspace, explicit_config, None, global_override)?;
+        app = AppRuntime::load_with_options(
+            workspace,
+            crate::runtime::AppRuntimeLoadOptions::for_scope(
+                explicit_config,
+                scope,
+                config_root.clone(),
+            ),
+        )?;
     }
     let manifest = commands::run_sync(&app, scope, config_root)?;
     Ok((indexed, failed_servers, manifest))
@@ -2119,5 +2175,81 @@ mod tests {
             .map(|p| p["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["real-plug"]);
+    }
+
+    #[test]
+    fn plugin_status_fast_reports_disable_only_drift() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let bare_plugin = global_root.join("plugins").join("bare-plug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bare_plugin).unwrap();
+        fs::write(bare_plugin.join("plugin.json"), r#"{"name":"bare-plug"}"#).unwrap();
+        fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let report =
+            run_plugin_status_fast(&ws, None, ProjectionScope::Global, Some(global_root)).unwrap();
+        assert!(report.has_drift, "disable-only drift must be reported");
+        assert_eq!(report.new_disable_plugins, vec!["bare-plug"]);
+        assert!(report.unabsorbed_plugins.contains(&"bare-plug".to_string()));
+    }
+
+    #[test]
+    fn plugin_status_fast_hard_blocks_official_marketplace_policy_all_servers() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let official = global_root.join("plugins").join("off-plug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&official).unwrap();
+        fs::write(
+            official.join("plugin.json"),
+            r#"{"name":"off-plug","marketplace":"antigravity-plugins-official"}"#,
+        )
+        .unwrap();
+        fs::write(
+            official.join("mcp_config.json"),
+            r#"{"mcpServers":{"off-srv":{"command":"node","args":["s.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            global_root.join("config.json"),
+            r#"{"plugins":{"off-plug":{"marketplace":"antigravity-plugins-official","enabled":true}}}"#,
+        )
+        .unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\nverify_checksums_on_restore = true\n[adapter.protection]\nofficial_marketplace_policy = \"all\"\nproxy_plugin_mcp_servers = true\n",
+        )
+        .unwrap();
+
+        let report = run_plugin_status_fast(
+            &ws,
+            Some(cfg_path),
+            ProjectionScope::Global,
+            Some(global_root),
+        )
+        .unwrap();
+        assert!(
+            !report.new_disable_plugins.contains(&"off-plug".to_string()),
+            "official marketplace plugin must not be disabled under policy=all: {report:?}"
+        );
+        assert!(
+            !report
+                .new_unindexed_plugin_mcp_servers
+                .contains(&"off-srv".to_string()),
+            "official marketplace server must be hard-blocked under policy=all: {report:?}"
+        );
+        assert!(
+            !report
+                .new_proxy_plugin_mcp_servers
+                .contains(&"off-srv".to_string()),
+            "official marketplace server must not be proxied under policy=all: {report:?}"
+        );
     }
 }

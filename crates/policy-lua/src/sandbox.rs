@@ -309,11 +309,26 @@ pub(crate) fn scrub_globals(
         let _ = string_tbl.raw_set("dump", Value::Nil);
     }
 
-    // Cap `table.move` range size and charge element count against the VM instruction budget
+    // Cap `table.move` range size and charge element count against the VM instruction budget,
+    // and wrap `table.insert`/`table.remove` to charge `(#t - pos + 1)` shifts against the budget
     // to block C-loop DoS that bypasses VM instruction hooks.
     const MAX_TABLE_MOVE_ELEMENTS: i128 = 10_000;
+    fn charge_instructions(counter: &AtomicU64, charge: u64, limit: u64) -> mlua::Result<()> {
+        let total = counter
+            .fetch_add(charge, Ordering::Relaxed)
+            .saturating_add(charge);
+        if total > limit {
+            Err(mlua::Error::RuntimeError(format!(
+                "instruction limit exceeded ({limit})"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
     if let Ok(table_tbl) = globals.get::<Table>("table") {
         if let Ok(orig_move) = table_tbl.get::<Function>("move") {
+            let move_counter = Arc::clone(&instructions_used);
             let wrapped_move = lua
                 .create_function(move |lua, args: mlua::MultiValue| {
                     let f: i64 = mlua::FromLua::from_lua(
@@ -331,21 +346,77 @@ pub(crate) fn scrub_globals(
                                 "table.move range ({count}) exceeds {MAX_TABLE_MOVE_ELEMENTS} elements"
                             )));
                         }
-                        let charge = count as u64;
-                        let total = instructions_used
-                            .fetch_add(charge, Ordering::Relaxed)
-                            .saturating_add(charge);
-                        if total > instruction_limit {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "instruction limit exceeded ({instruction_limit})"
-                            )));
-                        }
+                        charge_instructions(&move_counter, count as u64, instruction_limit)?;
                     }
                     orig_move.call::<mlua::MultiValue>(args)
                 })
                 .map_err(sandbox_err)?;
             table_tbl
                 .raw_set("move", wrapped_move)
+                .map_err(sandbox_err)?;
+        }
+
+        if let Ok(orig_insert) = table_tbl.get::<Function>("insert") {
+            let insert_counter = Arc::clone(&instructions_used);
+            let wrapped_insert = lua
+                .create_function(move |lua, args: mlua::MultiValue| {
+                    let charge = if let Some(Value::Table(tbl)) = args.front() {
+                        if table_has_len_metamethod(tbl)? {
+                            return Err(mlua::Error::RuntimeError(
+                                "table.insert rejected: custom __len metamethod not allowed in sandbox".to_string(),
+                            ));
+                        }
+                        if args.len() >= 3 {
+                            let pos: i64 = mlua::FromLua::from_lua(
+                                args.get(1).cloned().unwrap_or(Value::Nil),
+                                lua,
+                            )?;
+                            table_shift_charge(tbl.raw_len(), pos)
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    charge_instructions(&insert_counter, charge, instruction_limit)?;
+                    orig_insert.call::<mlua::MultiValue>(args)
+                })
+                .map_err(sandbox_err)?;
+            table_tbl
+                .raw_set("insert", wrapped_insert)
+                .map_err(sandbox_err)?;
+        }
+
+        if let Ok(orig_remove) = table_tbl.get::<Function>("remove") {
+            let remove_counter = Arc::clone(&instructions_used);
+            let wrapped_remove = lua
+                .create_function(move |lua, args: mlua::MultiValue| {
+                    let charge = if let Some(Value::Table(tbl)) = args.front() {
+                        if table_has_len_metamethod(tbl)? {
+                            return Err(mlua::Error::RuntimeError(
+                                "table.remove rejected: custom __len metamethod not allowed in sandbox".to_string(),
+                            ));
+                        }
+                        if args.len() >= 2 {
+                            let pos_val = args.get(1).cloned().unwrap_or(Value::Nil);
+                            if !matches!(pos_val, Value::Nil) {
+                                let pos: i64 = mlua::FromLua::from_lua(pos_val, lua)?;
+                                table_shift_charge(tbl.raw_len(), pos)
+                            } else {
+                                1
+                            }
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    charge_instructions(&remove_counter, charge, instruction_limit)?;
+                    orig_remove.call::<mlua::MultiValue>(args)
+                })
+                .map_err(sandbox_err)?;
+            table_tbl
+                .raw_set("remove", wrapped_remove)
                 .map_err(sandbox_err)?;
         }
     }
@@ -481,6 +552,51 @@ pub(crate) fn sandbox_err(err: mlua::Error) -> AgyLazyError {
     )
 }
 
+fn table_has_len_metamethod(tbl: &Table) -> mlua::Result<bool> {
+    if let Some(mt) = tbl.metatable() {
+        let len_mm: Value = mt.raw_get("__len")?;
+        return Ok(!matches!(len_mm, Value::Nil));
+    }
+    Ok(false)
+}
+
+fn table_shift_charge(raw_len: usize, pos: i64) -> u64 {
+    let len = raw_len as i128;
+    if pos >= 1 && (pos as i128) <= len {
+        (len - (pos as i128) + 1).clamp(1, u64::MAX as i128) as u64
+    } else {
+        1
+    }
+}
+
+fn lua_number_str_len(f: f64) -> usize {
+    let s = f.to_string();
+    if f.is_finite() && !s.contains(['.', 'e', 'E']) {
+        s.len().saturating_add(2)
+    } else {
+        s.len()
+    }
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn gsub_value_repl_len(val: &Value) -> Option<usize> {
+    match val {
+        Value::String(s) => Some(s.as_bytes().len()),
+        Value::Integer(n) => Some(n.to_string().len()),
+        Value::Number(f) => Some(lua_number_str_len(*f)),
+        Value::Nil | Value::Boolean(false) => Some(0),
+        _ => None,
+    }
+}
+
 /// Guards Lua's C-side pattern matching (`string.find`, `match`, `gmatch`, `gsub`)
 /// against exponential backtracking (ReDoS), which bypasses Lua VM instruction hooks.
 fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
@@ -488,6 +604,9 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     const MAX_UNANCHORED_WILDCARD_INPUT_BYTES: usize = 1_024;
     const MAX_PATTERN_BYTES: usize = 256;
     const MAX_UNBOUNDED_QUANTIFIERS: usize = 1;
+    const MAX_GSUB_REPL_BYTES: usize = 4_096;
+    const MAX_GSUB_OUTPUT_BYTES: usize = 65_536;
+    const MAX_GSUB_TABLE_INSPECT_ENTRIES: usize = 1_024;
 
     let globals = lua.globals();
     let string_tbl: Table = globals.get("string").map_err(sandbox_err)?;
@@ -495,14 +614,17 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     for fn_name in ["find", "match", "gmatch", "gsub"] {
         let orig: Function = string_tbl.get(fn_name).map_err(sandbox_err)?;
         let is_find = fn_name == "find";
+        let is_gsub = fn_name == "gsub";
         let allow_caret_anchor = fn_name != "gmatch";
         let wrapped = lua
-            .create_function(move |_lua, args: mlua::MultiValue| {
+            .create_function(move |lua, args: mlua::MultiValue| {
                 let s = args.front().and_then(|v| v.as_string());
                 let pat = args.get(1).and_then(|v| v.as_string());
                 let plain = is_find && args.get(3).and_then(|v| v.as_boolean()).unwrap_or(false);
                 if !plain {
                     let mut unanchored_wildcard = false;
+                    let mut pat_is_anchored = false;
+                    let mut pat_has_pos_capture = false;
                     if let Some(p) = pat {
                         let p_bytes = p.as_bytes();
                         if p_bytes.len() > MAX_PATTERN_BYTES {
@@ -521,9 +643,13 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
                         }
                         unanchored_wildcard =
                             has_unanchored_wildcard(&p_bytes, allow_caret_anchor);
+                        pat_is_anchored = allow_caret_anchor && p_bytes.first() == Some(&b'^');
+                        if is_gsub {
+                            pat_has_pos_capture = has_position_capture(&p_bytes);
+                        }
                     }
-                    if let Some(input) = s {
-                        let input_len = input.as_bytes().len();
+                    let input_len = s.as_ref().map(|input| input.as_bytes().len()).unwrap_or(0);
+                    if s.is_some() {
                         if input_len > MAX_PATTERN_INPUT_BYTES {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "string.{fn_name} input exceeds {MAX_PATTERN_INPUT_BYTES} bytes"
@@ -535,6 +661,182 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
                             )));
                         }
                     }
+                    if is_gsub {
+                        let default_max_matches = if pat_is_anchored {
+                            1usize
+                        } else {
+                            input_len.saturating_add(1)
+                        };
+                        let max_matches = match args.get(3) {
+                            Some(Value::Integer(n)) if *n <= 0 => 0usize,
+                            Some(Value::Integer(n)) => usize::try_from(*n)
+                                .unwrap_or(usize::MAX)
+                                .min(default_max_matches),
+                            Some(Value::Number(f)) if f.is_finite() && *f <= 0.0 => 0usize,
+                            Some(Value::Number(f)) if f.is_finite() => {
+                                (*f as usize).min(default_max_matches)
+                            }
+                            _ => default_max_matches,
+                        };
+                        let mut override_repl: Option<Value> = None;
+                        match args.get(2) {
+                            Some(Value::String(repl)) => {
+                                let r_bytes = repl.as_bytes();
+                                if r_bytes.len() > MAX_GSUB_REPL_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                    )));
+                                }
+                                let (lit_bytes, whole_capture_refs, numbered_capture_refs) =
+                                    count_gsub_repl_cost(&r_bytes);
+                                let pos_capture_bytes = if pat_has_pos_capture {
+                                    max_matches.saturating_mul(decimal_digits(
+                                        input_len.saturating_add(1),
+                                    ))
+                                } else {
+                                    0
+                                };
+                                let worst_case = input_len
+                                    .saturating_add(max_matches.saturating_mul(lit_bytes))
+                                    .saturating_add(whole_capture_refs.saturating_mul(input_len))
+                                    .saturating_add(
+                                        numbered_capture_refs
+                                            .saturating_mul(input_len.max(pos_capture_bytes)),
+                                    );
+                                if worst_case > MAX_GSUB_OUTPUT_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub worst-case expansion ({worst_case} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                    )));
+                                }
+                            }
+                            Some(Value::Integer(n)) => {
+                                let r_len = n.to_string().len();
+                                if r_len > MAX_GSUB_REPL_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                    )));
+                                }
+                                let worst_case =
+                                    input_len.saturating_add(max_matches.saturating_mul(r_len));
+                                if worst_case > MAX_GSUB_OUTPUT_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub worst-case expansion ({worst_case} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                    )));
+                                }
+                            }
+                            Some(Value::Number(f)) => {
+                                let r_len = lua_number_str_len(*f);
+                                if r_len > MAX_GSUB_REPL_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                    )));
+                                }
+                                let worst_case =
+                                    input_len.saturating_add(max_matches.saturating_mul(r_len));
+                                if worst_case > MAX_GSUB_OUTPUT_BYTES {
+                                    return Err(mlua::Error::RuntimeError(format!(
+                                        "string.gsub worst-case expansion ({worst_case} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                    )));
+                                }
+                            }
+                            Some(Value::Table(tbl)) => {
+                                let mut needs_wrapper = tbl.metatable().is_some();
+                                if !needs_wrapper {
+                                    let mut inspected = 0usize;
+                                    let mut max_repl_len = 0usize;
+                                    for entry in tbl.pairs::<Value, Value>() {
+                                        let (_k, v) = entry?;
+                                        inspected += 1;
+                                        if inspected > MAX_GSUB_TABLE_INSPECT_ENTRIES {
+                                            needs_wrapper = true;
+                                            break;
+                                        }
+                                        if let Some(len) = gsub_value_repl_len(&v) {
+                                            if len > MAX_GSUB_REPL_BYTES {
+                                                return Err(mlua::Error::RuntimeError(format!(
+                                                    "string.gsub table replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                                )));
+                                            }
+                                            max_repl_len = max_repl_len.max(len);
+                                        }
+                                    }
+                                    if !needs_wrapper {
+                                        let worst_case = input_len.saturating_add(
+                                            max_matches.saturating_mul(max_repl_len),
+                                        );
+                                        if worst_case > MAX_GSUB_OUTPUT_BYTES {
+                                            return Err(mlua::Error::RuntimeError(format!(
+                                                "string.gsub worst-case expansion ({worst_case} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                            )));
+                                        }
+                                    }
+                                }
+                                if needs_wrapper {
+                                    let tbl_clone = tbl.clone();
+                                    let cumulative = Arc::new(AtomicU64::new(input_len as u64));
+                                    let wrapper = lua.create_function(
+                                        move |_lua, cb_args: mlua::MultiValue| {
+                                            let key = cb_args.front().cloned().unwrap_or(Value::Nil);
+                                            let val: Value = tbl_clone.get(key)?;
+                                            if let Some(len) = gsub_value_repl_len(&val) {
+                                                if len > MAX_GSUB_REPL_BYTES {
+                                                    return Err(mlua::Error::RuntimeError(format!(
+                                                        "string.gsub replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                                    )));
+                                                }
+                                                let total = cumulative
+                                                    .fetch_add(len as u64, Ordering::Relaxed)
+                                                    .saturating_add(len as u64);
+                                                if total > MAX_GSUB_OUTPUT_BYTES as u64 {
+                                                    return Err(mlua::Error::RuntimeError(format!(
+                                                        "string.gsub worst-case expansion ({total} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                                    )));
+                                                }
+                                            }
+                                            Ok(val)
+                                        },
+                                    )?;
+                                    override_repl = Some(Value::Function(wrapper));
+                                }
+                            }
+                            Some(Value::Function(func)) => {
+                                let func_clone = func.clone();
+                                let cumulative = Arc::new(AtomicU64::new(input_len as u64));
+                                let wrapper = lua.create_function(
+                                    move |_lua, cb_args: mlua::MultiValue| {
+                                        let val: Value = func_clone.call(cb_args)?;
+                                        if let Some(len) = gsub_value_repl_len(&val) {
+                                            if len > MAX_GSUB_REPL_BYTES {
+                                                return Err(mlua::Error::RuntimeError(format!(
+                                                    "string.gsub replacement exceeds {MAX_GSUB_REPL_BYTES} bytes"
+                                                )));
+                                            }
+                                            let total = cumulative
+                                                .fetch_add(len as u64, Ordering::Relaxed)
+                                                .saturating_add(len as u64);
+                                            if total > MAX_GSUB_OUTPUT_BYTES as u64 {
+                                                return Err(mlua::Error::RuntimeError(format!(
+                                                    "string.gsub worst-case expansion ({total} bytes) exceeds {MAX_GSUB_OUTPUT_BYTES} bytes"
+                                                )));
+                                            }
+                                        }
+                                        Ok(val)
+                                    },
+                                )?;
+                                override_repl = Some(Value::Function(wrapper));
+                            }
+                            _ => {}
+                        }
+                        if let Some(new_repl) = override_repl {
+                            let mut new_args: Vec<Value> = args.into_iter().collect();
+                            if new_args.len() > 2 {
+                                new_args[2] = new_repl;
+                            }
+                            return orig.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(
+                                new_args,
+                            ));
+                        }
+                    }
                 }
                 orig.call::<mlua::MultiValue>(args)
             })
@@ -543,6 +845,71 @@ fn guard_string_patterns(lua: &Lua) -> Result<(), AgyLazyError> {
     }
 
     Ok(())
+}
+
+fn count_gsub_repl_cost(repl: &[u8]) -> (usize, usize, usize) {
+    let mut lit_bytes = 0usize;
+    let mut whole_capture_refs = 0usize;
+    let mut numbered_capture_refs = 0usize;
+    let mut i = 0usize;
+    while i < repl.len() {
+        if repl[i] == b'%' {
+            match repl.get(i + 1) {
+                Some(b'%') => {
+                    lit_bytes += 1;
+                    i += 2;
+                    continue;
+                }
+                Some(b'0') => {
+                    whole_capture_refs += 1;
+                    i += 2;
+                    continue;
+                }
+                Some(b'1'..=b'9') => {
+                    numbered_capture_refs += 1;
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    lit_bytes += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        lit_bytes += 1;
+        i += 1;
+    }
+    (lit_bytes, whole_capture_refs, numbered_capture_refs)
+}
+
+/// Returns `true` if `pattern` contains a Lua position capture `()` outside character classes
+/// and `%`-escapes. Fails closed (`true`) on unclosed character classes.
+fn has_position_capture(pattern: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < pattern.len() {
+        let b = pattern[i];
+        if b == b'%' {
+            if pattern.get(i + 1) == Some(&b'b') {
+                i = (i + 4).min(pattern.len());
+            } else {
+                i = (i + 2).min(pattern.len());
+            }
+            continue;
+        }
+        if b == b'[' {
+            let Some(next) = consume_char_class(pattern, i) else {
+                return true;
+            };
+            i = next;
+            continue;
+        }
+        if b == b'(' && pattern.get(i + 1) == Some(&b')') {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -956,5 +1323,319 @@ mod pattern_guard_tests {
             err.to_string().contains("instruction limit exceeded"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn gsub_caps_repl_length_and_worst_case_expansion() {
+        let vm = create_sandboxed_lua(100_000, 1_048_576).unwrap();
+
+        let big_repl = vm
+            .lua
+            .load(r#"return string.gsub("a", "a", string.rep("x", 4097))"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            big_repl.to_string().contains("replacement exceeds"),
+            "unexpected err: {big_repl}"
+        );
+
+        let expansion_err = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 1000), "a", string.rep("b", 200))"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            expansion_err.to_string().contains("worst-case expansion"),
+            "unexpected err: {expansion_err}"
+        );
+
+        let capture_bomb = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 1000), "(a)", string.rep("%1", 100))"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            capture_bomb.to_string().contains("worst-case expansion"),
+            "unexpected err: {capture_bomb}"
+        );
+
+        // Normal replacement and explicit single replacement still succeed.
+        let ok: String = vm
+            .lua
+            .load(r#"return (string.gsub("a/b/c", "/", "_"))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(ok, "a_b_c");
+        let capped_n: String = vm
+            .lua
+            .load(r#"return (string.gsub(string.rep("a", 1000), "a", string.rep("b", 200), 1))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(capped_n.len(), 1199);
+    }
+
+    #[test]
+    fn table_insert_and_remove_charge_shift_cost_against_instruction_budget() {
+        let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let insert_err = vm
+            .lua
+            .load(
+                r#"
+                local t = {}
+                for i = 1, 500 do t[i] = i end
+                for i = 1, 50 do table.insert(t, 1, 0) end
+                return #t
+                "#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            insert_err
+                .to_string()
+                .contains("instruction limit exceeded"),
+            "unexpected insert err: {insert_err}"
+        );
+
+        let vm2 = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let remove_err = vm2
+            .lua
+            .load(
+                r#"
+                local t = {}
+                for i = 1, 500 do t[i] = i end
+                for i = 1, 50 do table.remove(t, 1) end
+                return #t
+                "#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            remove_err
+                .to_string()
+                .contains("instruction limit exceeded"),
+            "unexpected remove err: {remove_err}"
+        );
+    }
+
+    #[test]
+    fn gsub_guards_table_number_function_and_position_captures() {
+        let vm = create_sandboxed_lua(500_000, 1_048_576).unwrap();
+
+        // Integer & Number replacements.
+        let int_err = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 10000), "a", 1234567890)"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            int_err.to_string().contains("worst-case expansion"),
+            "unexpected int_err: {int_err}"
+        );
+
+        let num_err = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 10000), "a", 1234567890.5)"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            num_err.to_string().contains("worst-case expansion"),
+            "unexpected num_err: {num_err}"
+        );
+
+        let num_ok: String = vm
+            .lua
+            .load(r#"return (string.gsub("a/b", "/", 42))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(num_ok, "a42b");
+
+        // Table replacement: huge entry & worst-case expansion & metatable __index.
+        let tbl_big_entry = vm
+            .lua
+            .load(r#"return string.gsub("a", "a", { a = string.rep("x", 4097) })"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            tbl_big_entry.to_string().contains("replacement exceeds"),
+            "unexpected tbl_big_entry: {tbl_big_entry}"
+        );
+
+        let tbl_expand = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 1000), "a", { a = string.rep("b", 200) })"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            tbl_expand.to_string().contains("worst-case expansion"),
+            "unexpected tbl_expand: {tbl_expand}"
+        );
+
+        let tbl_mt_err = vm
+            .lua
+            .load(
+                r#"
+                local t = setmetatable({}, { __index = function() return string.rep("z", 100) end })
+                return string.gsub(string.rep("a", 1000), "a", t)
+                "#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            tbl_mt_err.to_string().contains("worst-case expansion"),
+            "unexpected tbl_mt_err: {tbl_mt_err}"
+        );
+
+        let tbl_ok: String = vm
+            .lua
+            .load(r#"return (string.gsub("a b c", " ", { [" "] = "_" }))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(tbl_ok, "a_b_c");
+
+        // Function replacement: huge single return & cumulative expansion.
+        let fn_big = vm
+            .lua
+            .load(r#"return string.gsub("a", "a", function() return string.rep("x", 4097) end)"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            fn_big.to_string().contains("replacement exceeds"),
+            "unexpected fn_big: {fn_big}"
+        );
+
+        let fn_expand = vm
+            .lua
+            .load(
+                r#"return string.gsub(string.rep("a", 1000), "a", function() return string.rep("y", 100) end)"#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            fn_expand.to_string().contains("worst-case expansion"),
+            "unexpected fn_expand: {fn_expand}"
+        );
+
+        let fn_ok: String = vm
+            .lua
+            .load(r#"return (string.gsub("abc", "(a)", function(c) return string.upper(c) end))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(fn_ok, "Abc");
+
+        // Position captures `()`.
+        assert!(has_position_capture(b"()"));
+        assert!(!has_position_capture(b"%(%)"));
+        assert!(!has_position_capture(b"[()]"));
+        assert!(!has_position_capture(b"%b()"));
+
+        let pos_triple = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 16384), "()", "%1%1%1")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            pos_triple.to_string().contains("worst-case expansion"),
+            "unexpected pos_triple: {pos_triple}"
+        );
+
+        let pos_single = vm
+            .lua
+            .load(r#"return string.gsub(string.rep("a", 16384), "()", "%1")"#)
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            pos_single.to_string().contains("worst-case expansion"),
+            "unexpected pos_single: {pos_single}"
+        );
+
+        let pos_small_ok: String = vm
+            .lua
+            .load(r#"return (string.gsub("ab", "()", "%1"))"#)
+            .eval()
+            .unwrap();
+        assert_eq!(pos_small_ok, "1a2b3");
+    }
+
+    #[test]
+    fn table_insert_and_remove_coerce_pos_and_reject_custom_len() {
+        // String `"1"` and float `1.0` must charge shift cost just like integer `1`.
+        for pos_expr in [r#""1""#, "1.0"] {
+            let vm = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+            let err = vm
+                .lua
+                .load(format!(
+                    r#"
+                    local t = {{}}
+                    for i = 1, 500 do t[i] = i end
+                    for i = 1, 50 do table.insert(t, {pos_expr}, 0) end
+                    return #t
+                    "#
+                ))
+                .eval::<Value>()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("instruction limit exceeded"),
+                "insert with pos {pos_expr} bypassed budget: {err}"
+            );
+
+            let vm2 = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+            let err2 = vm2
+                .lua
+                .load(format!(
+                    r#"
+                    local t = {{}}
+                    for i = 1, 500 do t[i] = i end
+                    for i = 1, 50 do table.remove(t, {pos_expr}) end
+                    return #t
+                    "#
+                ))
+                .eval::<Value>()
+                .unwrap_err();
+            assert!(
+                err2.to_string().contains("instruction limit exceeded"),
+                "remove with pos {pos_expr} bypassed budget: {err2}"
+            );
+        }
+
+        // Custom `__len` metamethod must be rejected on both `table.insert` and `table.remove`.
+        let vm3 = create_sandboxed_lua(10_000, 1_048_576).unwrap();
+        let insert_mm_err = vm3
+            .lua
+            .load(
+                r#"
+                local n = 0
+                local t = setmetatable({1, 2, 3}, { __len = function() n = n + 1; return n end })
+                table.insert(t, 1, 9)
+                "#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            insert_mm_err.to_string().contains("custom __len"),
+            "unexpected insert_mm_err: {insert_mm_err}"
+        );
+
+        let remove_mm_err = vm3
+            .lua
+            .load(
+                r#"
+                local t = setmetatable({1, 2, 3}, { __len = function() return 3 end })
+                table.remove(t, 1)
+                "#,
+            )
+            .eval::<Value>()
+            .unwrap_err();
+        assert!(
+            remove_mm_err.to_string().contains("custom __len"),
+            "unexpected remove_mm_err: {remove_mm_err}"
+        );
+
+        // Plain table remove with explicit nil still works.
+        let rem_nil: i64 = vm3
+            .lua
+            .load(r#"local t = {10, 20, 30}; return table.remove(t, nil)"#)
+            .eval()
+            .unwrap();
+        assert_eq!(rem_nil, 30);
     }
 }

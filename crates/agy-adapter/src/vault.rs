@@ -1,5 +1,6 @@
 use crate::integrity::{
-    atomic_write_bytes, reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
+    atomic_write_bytes, atomic_write_bytes_with_mode, capture_unix_mode,
+    reject_normalized_device_prefix, resolve_contained_path, sha256_hex,
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::protection::{extract_source_plugin, plugin_name_key};
@@ -391,6 +392,22 @@ pub(crate) fn prepare_vault_plans(
 
         for rel_file in &rel_files {
             let abs_src = resolve_contained_path(&source_dir, rel_file)?;
+            let src_meta = fs::symlink_metadata(&abs_src).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to stat '{}': {err}", abs_src.display()),
+                )
+            })?;
+            if is_reparse_or_symlink(&src_meta) || !src_meta.file_type().is_file() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "refusing to vault symlink, reparse point, or non-regular file '{}'",
+                        abs_src.display()
+                    ),
+                ));
+            }
+            let unix_mode = capture_unix_mode(&src_meta);
             let bytes = fs::read(&abs_src).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::AdapterIoError,
@@ -417,6 +434,7 @@ pub(crate) fn prepare_vault_plans(
                 sha256: sha.clone(),
                 size_bytes: bytes.len() as u64,
                 backed_up_at,
+                unix_mode,
             });
             files.push(PreparedVaultFile {
                 vault_path,
@@ -710,6 +728,22 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
 
         for rel_file in &rel_files {
             let abs_src = resolve_contained_path(&source_dir, rel_file)?;
+            let src_meta = fs::symlink_metadata(&abs_src).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to stat '{}': {err}", abs_src.display()),
+                )
+            })?;
+            if is_reparse_or_symlink(&src_meta) || !src_meta.file_type().is_file() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "refusing to vault symlink, reparse point, or non-regular file '{}'",
+                        abs_src.display()
+                    ),
+                ));
+            }
+            let unix_mode = capture_unix_mode(&src_meta);
             let bytes = fs::read(&abs_src).map_err(|err| {
                 AgyLazyError::new(
                     ErrorCode::AdapterIoError,
@@ -736,6 +770,7 @@ pub(crate) fn prepare_plugin_skill_vault_plans(
                 sha256: sha.clone(),
                 size_bytes: bytes.len() as u64,
                 backed_up_at,
+                unix_mode,
             });
             files.push(PreparedVaultFile {
                 vault_path,
@@ -888,7 +923,9 @@ fn rollback_removed_originals(config_root: &Path, removed: &[&PreparedVaultSkill
             }
             match resolve_contained_path(config_root, &entry.relative_path) {
                 Ok(target_path) => {
-                    if let Err(err) = atomic_write_bytes(&target_path, &file.bytes) {
+                    if let Err(err) =
+                        atomic_write_bytes_with_mode(&target_path, &file.bytes, entry.unix_mode)
+                    {
                         tracing::error!(
                             path = %entry.relative_path,
                             error = %err,
@@ -923,7 +960,7 @@ fn format_rollback_failure(base_msg: String, rollback_errors: &[String]) -> Stri
     }
 }
 
-pub(crate) type VerifiedVaultRestoreEntry = (String, PathBuf, Vec<u8>, String);
+pub(crate) type VerifiedVaultRestoreEntry = (String, PathBuf, Vec<u8>, String, Option<u32>);
 
 /// Phase 1 of restore (fail-closed): verifies EVERY vaulted file exists in `snapshot_dir`,
 /// is not a symlink (nor under a symlink ancestor), and matches its recorded SHA-256 digest
@@ -988,6 +1025,7 @@ pub(crate) fn verify_vault_for_restore(
             target_path,
             bytes,
             entry.sha256.clone(),
+            entry.unix_mode,
         ));
     }
     Ok(plan)
@@ -999,15 +1037,15 @@ pub(crate) fn verify_vault_for_restore(
 /// manifests are removed.
 pub(crate) fn apply_vault_restore(
     config_root: &Path,
-    restore_plan: &[(String, PathBuf, Vec<u8>, String)],
+    restore_plan: &[VerifiedVaultRestoreEntry],
     verify_checksums: bool,
 ) -> Result<(), AgyLazyError> {
     if restore_plan.is_empty() {
         return Ok(());
     }
-    for (rel_path, target_path, bytes, expected_sha) in restore_plan {
+    for (rel_path, target_path, bytes, expected_sha, unix_mode) in restore_plan {
         verify_no_symlink_ancestors(config_root, rel_path)?;
-        atomic_write_bytes(target_path, bytes)?;
+        atomic_write_bytes_with_mode(target_path, bytes, *unix_mode)?;
         if verify_checksums {
             let restored = fs::read(target_path).map_err(|err| {
                 AgyLazyError::new(
@@ -1393,6 +1431,10 @@ pub(crate) fn prepare_vault_link_plans(
             backed_up_at,
         };
         entry.validate()?;
+        #[cfg(windows)]
+        if entry.link_type == VaultLinkKind::Junction {
+            validate_cmd_safe_path(&link_path, "vault_links.link_path")?;
+        }
 
         plans.push(PreparedVaultLink { link_path, entry });
     }
@@ -2016,6 +2058,7 @@ Tag value: Mount Point
                 sha256: "0".repeat(64),
                 size_bytes: 6,
                 backed_up_at: Utc::now(),
+                unix_mode: None,
             }],
         };
 
@@ -2042,5 +2085,43 @@ Tag value: Mount Point
             "link rollback must reject symlink/junction ancestor"
         );
         assert!(!outside.join("ext-skill").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_vault_link_plans_rejects_cmd_metacharacter_in_junction_link_path() {
+        use super::prepare_vault_link_plans;
+        use agy_lazy_contracts::ErrorCode;
+        use chrono::Utc;
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(cfg.join("skills")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let unsafe_name = "a&b";
+        let link_path = cfg.join("skills").join(unsafe_name);
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !created {
+            return;
+        }
+
+        let err = prepare_vault_link_plans(&cfg, &[unsafe_name.to_string()], Some(Utc::now()))
+            .err()
+            .expect("junction link_path with '&' must fail closed before committing manifests");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(err.message.contains("vault_links.link_path"));
     }
 }

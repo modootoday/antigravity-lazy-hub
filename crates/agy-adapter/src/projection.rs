@@ -78,9 +78,14 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
         if found_end && is_valid_frontmatter_block(&lines) {
             let mut has_trigger = false;
             let mut has_desc = false;
+            let mut skip_continuations = false;
             let mut new_fm: Vec<String> = Vec::with_capacity(lines.len() + 2);
             for line in &lines {
+                if skip_continuations && line.trim().is_empty() {
+                    continue;
+                }
                 if !line.starts_with([' ', '\t']) {
+                    skip_continuations = false;
                     if let Some((k, v)) = line.split_once(':') {
                         match k.trim() {
                             "trigger" => {
@@ -91,6 +96,7 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
                                     return original_bytes.to_vec();
                                 }
                                 new_fm.push("trigger: model_decision".to_string());
+                                skip_continuations = true;
                                 continue;
                             }
                             "description" => {
@@ -102,6 +108,7 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
                                     let val = unquote_yaml_scalar(stripped);
                                     if val.trim().is_empty() {
                                         // Replace empty description with synthesized description below.
+                                        skip_continuations = true;
                                         continue;
                                     }
                                     has_desc = true;
@@ -110,6 +117,8 @@ pub(crate) fn render_demoted_rule_markdown(original_bytes: &[u8], plugin_name: &
                             _ => {}
                         }
                     }
+                } else if skip_continuations {
+                    continue;
                 }
                 new_fm.push((*line).to_string());
             }
@@ -372,6 +381,9 @@ fn render_mcp_config(
         }
     }
     for server in keep_servers {
+        if servers.contains_key(&server.name) {
+            continue;
+        }
         servers.insert(server.name.clone(), encode_mcp_server(server));
     }
     if include_meta_server {
@@ -1003,5 +1015,98 @@ fn format_skills_by_source_compact(
         summary
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::{McpServerConfig, McpTransportKind};
+
+    #[test]
+    fn render_demoted_rule_markdown_drops_multiline_trigger_and_empty_desc_continuations() {
+        let input = "\
+---
+trigger: >-
+  always_on
+  extra
+description:
+  stale indented line
+globs: \"**/*.rs\"
+---
+# Body Heading
+Rule body content.
+";
+        let out = render_demoted_rule_markdown(input.as_bytes(), "demo-plugin");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("trigger: model_decision\n"));
+        assert!(!text.contains("always_on"));
+        assert!(!text.contains("  extra"));
+        assert!(!text.contains("stale indented line"));
+        assert!(text.contains("globs: \"**/*.rs\"\n"));
+        assert!(text.contains("description: \""));
+    }
+
+    #[test]
+    fn render_demoted_rule_markdown_drops_continuations_across_blank_lines() {
+        let input = "\
+---
+trigger: >-
+  always_on
+
+  continued after blank
+description: \"\"
+
+  stale desc continuation
+globs: \"**/*.ts\"
+---
+# Body Heading
+Rule body content.
+";
+        let out = render_demoted_rule_markdown(input.as_bytes(), "demo-plugin");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("trigger: model_decision\n"), "{text}");
+        assert!(!text.contains("always_on"), "{text}");
+        assert!(!text.contains("continued after blank"), "{text}");
+        assert!(!text.contains("stale desc continuation"), "{text}");
+        assert!(text.contains("globs: \"**/*.ts\"\n"), "{text}");
+        assert!(text.contains("description: \""), "{text}");
+    }
+
+    #[test]
+    fn render_mcp_config_preserves_disabled_keep_server() {
+        let existing =
+            br#"{"mcpServers":{"alpha":{"command":"npx","args":["-y","alpha"],"disabled":true}}}"#;
+        let alpha = McpServerConfig {
+            name: "alpha".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "npx".to_string(),
+                args: vec!["-y".to_string(), "alpha".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let meta = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["mcp".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+            source: "self".to_string(),
+        };
+        let rendered = render_mcp_config(&meta, &[alpha], Some(existing), true).unwrap();
+        let servers = rendered
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(
+            servers
+                .get("alpha")
+                .and_then(|v| v.get("disabled"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(servers.contains_key("agy-lazy"));
     }
 }

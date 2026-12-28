@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -17,6 +18,7 @@ import {
   buildReleaseAsset,
   buildZipInspectionScript,
   ensureBinary,
+  extractArchive,
   fetchHttpsWithManualRedirects,
   findOnPath,
   getCacheDir,
@@ -35,9 +37,12 @@ import {
 } from "../scripts/agy-lazy-mcp.mjs";
 import { fetchHttpsWithManualRedirects as wrapperFetchHttpsWithManualRedirects } from "../wrappers/node/bin/agy-lazy.mjs";
 import {
+  MAX_BACKPRESSURE_QUEUE_BYTES,
+  MAX_NDJSON_LINE_BYTES,
   collectWatchFingerprint,
   defaultInventoryPaths,
   runHmrSession,
+  writeLineSafe,
 } from "../scripts/agy-lazy-hmr.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -68,7 +73,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "1.1.1");
+  assert.equal(plugin.version, "1.1.2");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -808,15 +813,17 @@ function bumpMtime(filePath, offsetSeconds = 5) {
 
 test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain and queue buffering", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-swap-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1", slowMs: 220 }),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -844,7 +851,7 @@ test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain
 
     // Start an in-flight slow request on v1, then swap the script to v2 and queue id=4 during drain/swap.
     h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "slow" } });
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v2", slowMs: 0 }),
     );
@@ -891,23 +898,27 @@ test("HMR 3-layer loader performs zero-drop live v1 -> v2 worker swap with drain
     const exitCode = await loaderPromise;
     assert.equal(exitCode, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("HMR 3-layer loader hot-reloads worker when inventory.json changes", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-inv-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const invPath = path.join(tmpDir, "inventory.json");
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "initial" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "initial" }));
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -931,7 +942,7 @@ test("HMR 3-layer loader hot-reloads worker when inventory.json changes", async 
     assert.equal(r2.result.invTag, "initial");
     const pid1 = r2.result.pid;
 
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "reloaded-catalog" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "reloaded-catalog" }));
     bumpMtime(invPath, 3);
     await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
 
@@ -951,21 +962,25 @@ test("HMR 3-layer loader hot-reloads worker when inventory.json changes", async 
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("HMR 3-layer loader rolls back to active worker on broken candidate handshake", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-rollback-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v2" }),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -991,7 +1006,7 @@ test("HMR 3-layer loader rolls back to active worker on broken candidate handsha
     const v2Pid = r2.result.pid;
 
     // Replace binary with invalid JSON output during initialize handshake.
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       'process.stdout.write("not-valid-json\\n"); setTimeout(() => process.exit(0), 200);\n',
     );
@@ -1013,22 +1028,26 @@ test("HMR 3-layer loader rolls back to active worker on broken candidate handsha
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("HMR 3-layer loader emits -32000 on unexpected crash, respawns, and replays initialize", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-crash-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const hangMarkerPath = path.join(tmpDir, "hang.pid");
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1", hangMarkerPath }),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -1070,15 +1089,19 @@ test("HMR 3-layer loader emits -32000 on unexpected crash, respawns, and replays
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on syntax errors without dropping worker or session", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-self-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1" }),
     );
@@ -1093,10 +1116,10 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
       );
 
     const tmpHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
-    await fsp.writeFile(tmpHmrPath, buildTaggedHmr("v1"));
+    fs.writeFileSync(tmpHmrPath, buildTaggedHmr("v1"));
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: tmpHmrPath,
       hmrAllowedDir: tmpDir,
@@ -1122,7 +1145,7 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     const workerPid = r2.result.pid;
 
     // 1. Overwrite HMR module with broken syntax -> rollback keeps v1 & live worker!
-    await fsp.writeFile(tmpHmrPath, "export function runHmrSession( { broken");
+    fs.writeFileSync(tmpHmrPath, "export function runHmrSession( { broken");
     bumpMtime(tmpHmrPath, 2);
     await h.waitForStderr((s) => s.includes("HMR module reload rollback"));
 
@@ -1131,7 +1154,7 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     assert.equal(r3.result.pid, workerPid, "Worker PID must stay alive across HMR rollback");
 
     // 2. Overwrite HMR module with valid v2 -> hot-reloads Layer 2 without killing worker!
-    await fsp.writeFile(tmpHmrPath, buildTaggedHmr("v2"));
+    fs.writeFileSync(tmpHmrPath, buildTaggedHmr("v2"));
     bumpMtime(tmpHmrPath, 5);
     await h.waitForStderr(
       (s) =>
@@ -1160,23 +1183,27 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test("HMR 3-layer loader suppresses notifications/tools/list_changed before client initialization", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-preinit-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const invPath = path.join(tmpDir, "inventory.json");
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "initial" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "initial" }));
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -1193,7 +1220,7 @@ test("HMR 3-layer loader suppresses notifications/tools/list_changed before clie
 
     // Wait briefly so the initial worker has started before triggering an inventory swap pre-init.
     await new Promise((resolve) => setTimeout(resolve, 60));
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "updated-before-init" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "updated-before-init" }));
     bumpMtime(invPath, 3);
     await h.waitForStderr((s) =>
       s.includes("hot-swapped MCP worker (inventory)"),
@@ -1211,6 +1238,8 @@ test("HMR 3-layer loader suppresses notifications/tools/list_changed before clie
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1321,7 +1350,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     assert.equal(JSON.parse(fpMissingPreserved).version, "0.1.2");
 
     // Binary stat change
-    await fsp.writeFile(binPath, "bin-v2-longer");
+    fs.writeFileSync(binPath, "bin-v2-longer");
     bumpMtime(binPath, 2);
     const fpBin = await collectWatchFingerprint({
       binaryPath: binPath,
@@ -1366,7 +1395,7 @@ test("collectWatchFingerprint tracks version, binary, PATH binary, inventory, an
     assert.notEqual(fpInv, fpPath);
 
     // HMR module stat change
-    await fsp.writeFile(fakeHmrPath, "export async function runHmrSession() { return { action: 'exit', code: 0 }; }");
+    fs.writeFileSync(fakeHmrPath, "export async function runHmrSession() { return { action: 'exit', code: 0 }; }");
     bumpMtime(fakeHmrPath, 4);
     const fpHmr = await collectWatchFingerprint({
       binaryPath: binPath,
@@ -1642,7 +1671,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
       },
     });
 
-    await fsp.writeFile(
+    fs.writeFileSync(
       tmpHmrPath,
       "export async function runHmrSession() { return { action: 'exit', code: 0 }; }\n",
     );
@@ -1686,15 +1715,20 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
       state: reloadResult.state,
     });
 
-    const delivered = await h2.waitForMessage((m) => m.id === 77);
-    assert.deepEqual(delivered.result, { ok: "buffered-during-detach" });
+    try {
+      const delivered = await h2.waitForMessage((m) => m.id === 77);
+      assert.deepEqual(delivered.result, { ok: "buffered-during-detach" });
 
-    const onIdx = events.lastIndexOf("on");
-    const resumeIdx = events.lastIndexOf("resume");
-    assert.ok(onIdx !== -1 && resumeIdx > onIdx, `resume must happen after on('data'): ${JSON.stringify(events)}`);
+      const onIdx = events.lastIndexOf("on");
+      const resumeIdx = events.lastIndexOf("resume");
+      assert.ok(onIdx !== -1 && resumeIdx > onIdx, `resume must happen after on('data'): ${JSON.stringify(events)}`);
 
-    endBus2();
-    assert.deepEqual(await session2Promise, { action: "exit", code: 0 });
+      endBus2();
+      assert.deepEqual(await session2Promise, { action: "exit", code: 0 });
+    } finally {
+      if (endBus2) endBus2();
+      await session2Promise.catch(() => {});
+    }
   } finally {
     clearInterval(keepAlive);
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -1745,7 +1779,7 @@ test("HMR drain timeout emits -32000 JSON-RPC errors and clears inFlightIds", as
     }
     assert.ok(fs.existsSync(hangMarkerPath), "Worker did not receive hang request");
 
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "swapped-1" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "swapped-1" }));
     bumpMtime(invPath, 3);
 
     const timeoutErr = await h.waitForMessage((m) => m.id === 2);
@@ -1758,7 +1792,7 @@ test("HMR drain timeout emits -32000 JSON-RPC errors and clears inFlightIds", as
     const r3 = await h.waitForMessage((m) => m.id === 3);
     assert.equal(r3.result.invTag, "swapped-1");
 
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "swapped-2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "swapped-2" }));
     bumpMtime(invPath, 6);
     await h.waitForStderr(
       (s) => (s.match(/hot-swapped MCP worker \(inventory\)/g) || []).length >= 2,
@@ -1782,18 +1816,20 @@ test("HMR drain timeout emits -32000 JSON-RPC errors and clears inFlightIds", as
 
 test("re-initialize arriving while draining is queued, receives its response, and updates cachedInitializeId for subsequent swaps", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-init-drain-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const invPath = path.join(tmpDir, "inventory.json");
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v1" }));
     const serverScript = path.join(tmpDir, "mock-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       buildMockMcpServerSource({ version: "v1", inventoryPath: invPath, slowMs: 250 }),
     );
 
     const spawnedStdinLogs = [];
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -1832,7 +1868,7 @@ test("re-initialize arriving while draining is queued, receives its response, an
 
     // Trigger slow request and hot-swap so draining === true for ~250ms.
     h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow" } });
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
 
     // Wait past pollIntervalMs so performHotSwap enters draining === true while slow id=2 is in-flight.
@@ -1867,7 +1903,7 @@ test("re-initialize arriving while draining is queued, receives its response, an
     assert.equal(v2Inits[1].id, 99, "queued re-initialize (id=99) must be forwarded after swap");
 
     // Trigger another swap and verify cachedInitializeId updated to 99.
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
     bumpMtime(invPath, 6);
     await h.waitForStderr(
       (s) => (s.match(/hot-swapped MCP worker \(inventory\)/g) || []).length >= 2,
@@ -1880,6 +1916,8 @@ test("re-initialize arriving while draining is queued, receives its response, an
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1936,7 +1974,7 @@ test("worker exit during swapping plus failed swap rollback respawns a fresh wor
 
     // Start an in-flight slow request and trigger swap.
     h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow" } });
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
 
     // Wait until performHotSwap enters draining/swapping, then crash the active worker.
@@ -2012,7 +2050,7 @@ test("post-drain-timeout duplicate JSON-RPC response from old worker is suppress
     h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
     h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow" } });
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
 
     const err2 = await h.waitForMessage((m) => m.id === 2);
@@ -2305,7 +2343,7 @@ test("HMR post-swap newChild crash during old worker teardown triggers respawn",
     h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
     // Trigger swap to child #2.
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
 
     const waitForSpawn2 = async () => {
@@ -2414,7 +2452,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.writeFile(macBin, "#!/bin/sh\n");
     await fsp.chmod(macBin, 0o755);
     await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
-    assert.equal(findCachedLauncherBinary({}, "darwin", macHome), macBin);
+    assert.equal(findCachedLauncherBinary({}, "darwin", macHome, { arch: "arm64" }), macBin);
 
     // Linux 2-level cache: $XDG_CACHE_HOME/agy-lazy/<tag>/<target>/agy-lazy
     const xdgCache = path.join(tmpDir, "xdg");
@@ -2430,7 +2468,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.chmod(linuxBin, 0o755);
     await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
     assert.equal(
-      findCachedLauncherBinary({ XDG_CACHE_HOME: xdgCache }, "linux", tmpDir),
+      findCachedLauncherBinary({ XDG_CACHE_HOME: xdgCache }, "linux", tmpDir, { arch: "x64" }),
       linuxBin,
     );
 
@@ -3049,11 +3087,13 @@ test("isTrustedRegularStat(stat, platform) checks 0o022 mode bits regardless of 
 
 test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools/list_changed and emits on real schema delta", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-digest-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const invPath = path.join(tmpDir, "inventory.json");
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v1" }));
     const toolsFile = path.join(tmpDir, "tools.json");
-    await fsp.writeFile(
+    fs.writeFileSync(
       toolsFile,
       JSON.stringify({
         tools: [{ name: "lazy_find", description: "find", inputSchema: { type: "object" } }],
@@ -3061,7 +3101,7 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
     );
 
     const serverScript = path.join(tmpDir, "digest-server.mjs");
-    await fsp.writeFile(
+    fs.writeFileSync(
       serverScript,
       [
         'import fs from "node:fs";',
@@ -3086,8 +3126,8 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
       ].join("\n"),
     );
 
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -3109,13 +3149,13 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
     await h.waitForMessage((m) => m.id === 2);
 
     // Swap with identical canonical tools/list -> MUST suppress notifications/tools/list_changed!
-    await fsp.writeFile(
+    fs.writeFileSync(
       toolsFile,
       JSON.stringify({
         tools: [{ inputSchema: { type: "object" }, description: "find", name: "lazy_find" }],
       }),
     );
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
     await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
     assert.equal(
@@ -3125,7 +3165,7 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
     );
 
     // Swap with changed tools/list -> MUST emit notifications/tools/list_changed once!
-    await fsp.writeFile(
+    fs.writeFileSync(
       toolsFile,
       JSON.stringify({
         tools: [
@@ -3134,7 +3174,7 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
         ],
       }),
     );
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
     bumpMtime(invPath, 6);
     await h.waitForMessage((m) => m.method === "notifications/tools/list_changed");
     assert.equal(
@@ -3153,6 +3193,8 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -3160,12 +3202,14 @@ test("HMR tools/list SHA-256 digest gate suppresses spurious notifications/tools
 test("HMR rolls back when candidate worker crashes or emits corrupt stdout during tools/list probe", async () => {
   for (const mode of ["crash", "corrupt"]) {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), `agy-hmr-probe-${mode}-`));
+    let h = null;
+    let loaderPromise = null;
     try {
       const serverScript = path.join(tmpDir, "probe-fail-server.mjs");
-      await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1" }));
+      fs.writeFileSync(serverScript, buildMockMcpServerSource({ version: "v1" }));
 
-      const h = createNdjsonHarness();
-      const loaderPromise = runFixedLoader({
+      h = createNdjsonHarness();
+      loaderPromise = runFixedLoader({
         args: ["serve"],
         hmrModulePath: hmrPath,
         resolveBinary: async () => serverScript,
@@ -3194,7 +3238,7 @@ test("HMR rolls back when candidate worker crashes or emits corrupt stdout durin
         mode === "crash"
           ? "process.exit(1);"
           : 'process.stdout.write("corrupt-probe-output\\n");';
-      await fsp.writeFile(
+      fs.writeFileSync(
         serverScript,
         [
           'import readline from "node:readline";',
@@ -3227,6 +3271,8 @@ test("HMR rolls back when candidate worker crashes or emits corrupt stdout durin
       h.stdin.end();
       assert.equal(await loaderPromise, 0);
     } finally {
+      if (h) h.stdin.end();
+      if (loaderPromise) await loaderPromise.catch(() => {});
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   }
@@ -3768,7 +3814,7 @@ test("validateTarListing and buildZipInspectionScript reject traversal, symlinks
   assert.match(zipScript, /ZipFile\]::OpenRead\('C:\\tmp\\a''b\.zip'\)/);
   assert.match(zipScript, /0xA000/);
   assert.match(zipScript, /0x400/);
-  assert.match(zipScript, /\\x00-\\x1f\\x7f/);
+  assert.match(zipScript, /\\x00-\\x1f\\x7f-\\x9f/);
 
   // No-arg form reads $env:AGY_LAZY_ZIP_PATH (zero string interpolation).
   const envZipScript = buildZipInspectionScript();
@@ -3986,11 +4032,13 @@ test("download hardening enforces 120s timeout, 1 MiB SHA256SUMS cap, 256 MiB ar
 
 test("runFixedLoader handles stdout and stdin EPIPE errors gracefully without uncaught crash", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-epipe-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const serverScript = path.join(tmpDir, "mock.mjs");
-    await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1" }));
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    fs.writeFileSync(serverScript, buildMockMcpServerSource({ version: "v1" }));
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -4010,6 +4058,8 @@ test("runFixedLoader handles stdout and stdin EPIPE errors gracefully without un
     h.stdout.emit("error", epipe);
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -4173,40 +4223,45 @@ test("HMR caps pendingQueue with -32000, forwards notifications/cancelled during
       env: {},
     });
 
-    while (lineBusSubscribers.length === 0) {
-      await new Promise((r) => setTimeout(r, 10));
+    try {
+      while (lineBusSubscribers.length === 0) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const push = (obj) => lineBusSubscribers[0].onLine(JSON.stringify(obj));
+
+      push({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      push({ jsonrpc: "2.0", method: "notifications/initialized" });
+      // Start slow in-flight request 10
+      push({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "wait_cancel" } });
+      // Trigger swap -> enters draining
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+      bumpMtime(invPath, 3);
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Queue 1 item (fits maxPendingQueue=1) and send a 2nd (rejected with -32000)
+      push({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "echo" } });
+      push({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "echo" } });
+      const rejected = await h.waitForMessage((m) => m.id === 12);
+      assert.equal(rejected.error.code, -32000);
+      assert.match(rejected.error.message, /queue full/i);
+
+      // Send notifications/cancelled for in-flight ID 10 -> forwarded to oldState directly
+      push({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 10 } });
+      const cancelledReply = await h.waitForMessage((m) => m.id === 10);
+      assert.equal(cancelledReply.result.cancelled, true);
+      assert.equal(JSON.parse(fs.readFileSync(cancelLog, "utf8")).requestId, 10);
+
+      // Swap completes and queued id 11 is served by v2
+      const r11 = await h.waitForMessage((m) => m.id === 11);
+      assert.equal(r11.result.tag, "v2");
+
+      lineBusSubscribers[0].onEnd();
+      assert.equal((await sessionPromise).action, "exit");
+    } finally {
+      if (lineBusSubscribers[0]) lineBusSubscribers[0].onEnd();
+      await sessionPromise.catch(() => {});
     }
-    const push = (obj) => lineBusSubscribers[0].onLine(JSON.stringify(obj));
-
-    push({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    await h.waitForMessage((m) => m.id === 1);
-    push({ jsonrpc: "2.0", method: "notifications/initialized" });
-    // Start slow in-flight request 10
-    push({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "wait_cancel" } });
-    // Trigger swap -> enters draining
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
-    bumpMtime(invPath, 3);
-    await new Promise((r) => setTimeout(r, 80));
-
-    // Queue 1 item (fits maxPendingQueue=1) and send a 2nd (rejected with -32000)
-    push({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "echo" } });
-    push({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "echo" } });
-    const rejected = await h.waitForMessage((m) => m.id === 12);
-    assert.equal(rejected.error.code, -32000);
-    assert.match(rejected.error.message, /queue full/i);
-
-    // Send notifications/cancelled for in-flight ID 10 -> forwarded to oldState directly
-    push({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 10 } });
-    const cancelledReply = await h.waitForMessage((m) => m.id === 10);
-    assert.equal(cancelledReply.result.cancelled, true);
-    assert.equal(JSON.parse(fs.readFileSync(cancelLog, "utf8")).requestId, 10);
-
-    // Swap completes and queued id 11 is served by v2
-    const r11 = await h.waitForMessage((m) => m.id === 11);
-    assert.equal(r11.result.tag, "v2");
-
-    lineBusSubscribers[0].onEnd();
-    assert.equal((await sessionPromise).action, "exit");
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -4214,15 +4269,17 @@ test("HMR caps pendingQueue with -32000, forwards notifications/cancelled during
 
 test("HMR snapshots targetFingerprint before spawnChild so mid-swap updates are not swallowed", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-snap-"));
+  let h = null;
+  let loaderPromise = null;
   try {
     const invPath = path.join(tmpDir, "inventory.json");
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v1" }));
     const serverScript = path.join(tmpDir, "mock.mjs");
-    await fsp.writeFile(serverScript, buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }));
+    fs.writeFileSync(serverScript, buildMockMcpServerSource({ version: "v1", inventoryPath: invPath }));
 
     let spawnCount = 0;
-    const h = createNdjsonHarness();
-    const loaderPromise = runFixedLoader({
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: hmrPath,
       resolveBinary: async () => serverScript,
@@ -4249,7 +4306,7 @@ test("HMR snapshots targetFingerprint before spawnChild so mid-swap updates are 
     h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
     // Trigger swap #1 (v1 -> v2); spawnChild #2 writes v3 mid-swap.
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
     bumpMtime(invPath, 3);
 
     // Wait until a 3rd child spawns (proving v3 was NOT swallowed).
@@ -4266,6 +4323,8 @@ test("HMR snapshots targetFingerprint before spawnChild so mid-swap updates are 
     h.stdin.end();
     assert.equal(await loaderPromise, 0);
   } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -4333,7 +4392,16 @@ test("install.ps1 and install.sh include v1.0.1 hardening guards", async () => {
   const shSrc = await fsp.readFile(shPath, "utf8");
 
   // install.ps1 checks
-  assert.match(ps1Src, /PSObject\.Properties\["Response"\]/);
+  assert.match(ps1Src, /\[System\.Net\.HttpWebRequest\]::Create/);
+  assert.doesNotMatch(ps1Src, /\bInvoke-WebRequest\b/);
+  assert.match(ps1Src, /AllowAutoRedirect\s*=\s*\$false/);
+  assert.match(ps1Src, /ReadWriteTimeout/);
+  assert.match(ps1Src, /Retry-After/);
+  assert.match(ps1Src, /268435456/);
+  assert.match(ps1Src, /1048576/);
+  assert.match(ps1Src, /\$_\.Exception\.InnerException -is \[System\.Net\.WebException\]/);
+  assert.match(ps1Src, /\$proxy\.Credentials = \[System\.Net\.NetworkCredential\]::new/);
+  assert.match(ps1Src, /\$resp\.Dispose\(\)/);
   assert.match(ps1Src, /\$nextUri\.UserInfo/);
   assert.match(ps1Src, /TimeoutSec/);
   assert.match(ps1Src, /DoNotExpandEnvironmentNames/);
@@ -4407,7 +4475,7 @@ test("install.ps1 extracts relative offline archive via powershell.exe 5.1", asy
     const installDir = path.join(tmpDir, "install-bin");
     await fsp.mkdir(pkgDir, { recursive: true });
     await fsp.mkdir(relDir, { recursive: true });
-    const expectedBytes = Buffer.from("stub-agy-lazy-binary-v1.1.1");
+    const expectedBytes = Buffer.from("stub-agy-lazy-binary-v1.1.2");
     await fsp.writeFile(path.join(pkgDir, "agy-lazy.exe"), expectedBytes);
 
     const archiveAbs = path.join(relDir, archiveName);
@@ -4582,4 +4650,851 @@ test("fetchHttpsWithManualRedirects fails closed immediately on credentialed URL
     /credentials/i,
   );
   assert.equal(redirectCalls, 1);
+});
+
+// ---- v1.1.2 Track 4 zero-bug sweep regression tests ----
+
+test(
+  "H1: install.ps1 Invoke-HttpsDownload uses HttpWebRequest and validates HTTPS/credentials/redirects in Windows PowerShell 5.1",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const ps1Path = path.join(repoRoot, "wrappers", "shell", "install.ps1");
+    const ps1Src = await fsp.readFile(ps1Path, "utf8");
+    assert.doesNotMatch(ps1Src, /\bInvoke-WebRequest\b/);
+
+    const fnStart = ps1Src.indexOf("function Invoke-HttpsDownload {");
+    const fnEnd = ps1Src.indexOf("$archiveFile = Join-Path $tempDir $archive", fnStart);
+    assert.ok(fnStart !== -1 && fnEnd > fnStart, "Invoke-HttpsDownload not found in install.ps1");
+    const fnBlock = ps1Src.slice(fnStart, fnEnd);
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-h1-ps51-"));
+    try {
+      const testScript = [
+        '$ErrorActionPreference = "Stop"',
+        "Set-StrictMode -Version Latest",
+        '$Version = "1.1.2"',
+        fnBlock,
+        // Verify HttpWebRequest creation options work on PS 5.1 / .NET Framework
+        '$req = [System.Net.HttpWebRequest]::Create("https://example.com/test.zip")',
+        '$req.AllowAutoRedirect = $false',
+        '$req.Timeout = 120000',
+        '$req.ReadWriteTimeout = 120000',
+        '$req.UserAgent = "agy-lazy-installer/$Version"',
+        '$req.Proxy = [System.Net.WebProxy]::new("http://127.0.0.1:8888")',
+        // Verify non-HTTPS refusal
+        '$failedHttp = $false',
+        'try { Invoke-HttpsDownload -Uri "http://insecure.example/a" -OutFile "' + path.join(tmpDir, "a").replaceAll("'", "''") + '" } catch { $failedHttp = ($_.Exception.Message -match "non-HTTPS") }',
+        'if (-not $failedHttp) { throw "Expected non-HTTPS rejection" }',
+        // Verify embedded credentials refusal
+        '$failedCred = $false',
+        'try { Invoke-HttpsDownload -Uri "https://user:pass@example.com/a" -OutFile "' + path.join(tmpDir, "b").replaceAll("'", "''") + '" } catch { $failedCred = ($_.Exception.Message -match "credentials") }',
+        'if (-not $failedCred) { throw "Expected credentials rejection" }',
+        // Verify file parse passes under PS 5.1
+        `$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replaceAll("'", "''")}', [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { throw ($errs | Out-String) }`,
+        'Write-Output "H1_PS51_OK"',
+      ].join("\r\n");
+
+      const run = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", testScript],
+        { encoding: "utf8" },
+      );
+      assert.equal(run.status, 0, run.stderr || run.stdout);
+      assert.match(run.stdout, /H1_PS51_OK/);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("M16: slow tools/list probe timeout suppresses late synthetic probe response from client stdout", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-m16-"));
+  let h = null;
+  let loaderPromise = null;
+  try {
+    const invPath = path.join(tmpDir, "inventory.json");
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v1" }));
+    const serverScript = path.join(tmpDir, "slow-probe-server.mjs");
+    fs.writeFileSync(
+      serverScript,
+      [
+        'import fs from "node:fs";',
+        'import readline from "node:readline";',
+        `const INV_PATH = ${JSON.stringify(invPath)};`,
+        'const INV_TAG = JSON.parse(fs.readFileSync(INV_PATH, "utf8")).tag;',
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26" } }) + "\\n");',
+        '  } else if (msg.method === "tools/list") {',
+        '    const reply = () => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo" }] } }) + "\\n");',
+        '    if (String(msg.id).startsWith("__agy_lazy_hmr_probe_")) {',
+        '      setTimeout(reply, 200);',
+        '    } else {',
+        '      reply();',
+        '    }',
+        '  } else if (msg.method === "tools/call") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tag: INV_TAG } }) + "\\n");',
+        '  }',
+        '});',
+        'process.stdin.on("end", () => process.exit(0));',
+      ].join("\n"),
+    );
+
+    h = createNdjsonHarness();
+    loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: hmrPath,
+      resolveBinary: async () => serverScript,
+      spawnChild: (bin) =>
+        spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 25,
+      toolsListProbeTimeoutMs: 40,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+    bumpMtime(invPath, 3);
+    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker (inventory)"));
+
+    // Wait long enough for the delayed 200ms synthetic probe reply to arrive.
+    await new Promise((r) => setTimeout(r, 280));
+    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+    const r2 = await h.waitForMessage((m) => m.id === 2);
+    assert.equal(r2.result.tag, "v2");
+
+    assert.equal(
+      h.messages.some((m) =>
+        /^__agy_lazy_hmr_probe_[0-9a-f]+__$/.test(String(m.id ?? "")),
+      ),
+      false,
+      "late synthetic tools/list probe response must never leak to client stdout",
+    );
+
+    h.stdin.end();
+    assert.equal(await loaderPromise, 0);
+  } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("M17: runFixedLoader forwards toolsListProbeTimeoutMs and default resolveBinary forwards env/platform/manifestCandidates", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-m17-"));
+  let h = null;
+  let loaderPromise = null;
+  try {
+    const capturePath = path.join(tmpDir, "capture.json");
+    const fakeHmr = path.join(tmpDir, "capture-hmr.mjs");
+    fs.writeFileSync(
+      fakeHmr,
+      [
+        'import fs from "node:fs";',
+        `const CAP = ${JSON.stringify(capturePath)};`,
+        'export async function runHmrSession(opts) {',
+        '  let resolveErr = null;',
+        '  try { await opts.resolveBinary(); } catch (e) { resolveErr = String(e.message || e); }',
+        '  fs.writeFileSync(CAP, JSON.stringify({ toolsListProbeTimeoutMs: opts.toolsListProbeTimeoutMs, resolveErr }));',
+        '  return { action: "exit", code: 0 };',
+        '}',
+      ].join("\n"),
+    );
+
+    h = createNdjsonHarness();
+    const missingManifest = path.join(tmpDir, "nonexistent-plugin.json");
+    loaderPromise = runFixedLoader({
+      args: ["serve"],
+      hmrModulePath: fakeHmr,
+      hmrAllowedDir: tmpDir,
+      toolsListProbeTimeoutMs: 777,
+      manifestCandidates: [missingManifest],
+      env: { PATH: "" },
+      platform: process.platform,
+      stdin: h.stdin,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 0,
+      inventoryPaths: [],
+    });
+
+    assert.equal(await loaderPromise, 0);
+    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8"));
+    assert.equal(captured.toolsListProbeTimeoutMs, 777);
+    assert.match(captured.resolveErr ?? "", new RegExp(missingManifest.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+    // Static check that default resolveBinary forwards env, platform, and manifestCandidates.
+    const mcpSrc = await fsp.readFile(launcherPath, "utf8");
+    assert.match(mcpSrc, /ensureBinary\(\{\s*env,\s*platform,\s*manifestCandidates\s*\}\)/);
+  } finally {
+    if (h) h.stdin.end();
+    if (loaderPromise) await loaderPromise.catch(() => {});
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("M18: already-exited child in createWorkerState marks retired synchronously, skips flushPendingQueue, and respawns", async () => {
+  const deadStdinWrites = [];
+  const deadChild = Object.assign(new PassThrough(), {
+    exitCode: 1,
+    signalCode: null,
+    stdin: Object.assign(new PassThrough(), {
+      write(chunk) {
+        deadStdinWrites.push(chunk.toString("utf8"));
+        return true;
+      },
+    }),
+    stdout: new PassThrough(),
+    kill() {},
+  });
+  const liveReceived = [];
+  const liveChild = Object.assign(new PassThrough(), {
+    exitCode: null,
+    signalCode: null,
+    stdin: Object.assign(new PassThrough(), {
+      write(chunk) {
+        liveReceived.push(chunk.toString("utf8"));
+        return true;
+      },
+    }),
+    stdout: new PassThrough(),
+    kill() {
+      this.exitCode = 0;
+      this.emit("exit", 0, null);
+    },
+  });
+
+  let spawned = 0;
+  let endBus = null;
+  const h = createNdjsonHarness();
+  const sessionPromise = runHmrSession({
+    args: ["serve"],
+    resolveBinary: async () => "mock-bin",
+    spawnChild: () => {
+      spawned += 1;
+      return spawned === 1 ? deadChild : liveChild;
+    },
+    lineBus: {
+      subscribe(sub) {
+        endBus = sub.onEnd;
+        return () => {};
+      },
+    },
+    stdout: h.stdout,
+    stderr: h.stderr,
+    pollIntervalMs: 0,
+    inventoryPaths: [],
+    manifestCandidates: [],
+    env: {},
+    state: {
+      pendingQueue: [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {} }),
+      ],
+    },
+  });
+
+  try {
+    const deadline = Date.now() + 2000;
+    while (liveReceived.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(deadStdinWrites.length, 0, "must not flush queued frames into an already-exited worker");
+    assert.equal(spawned, 2, "must respawn a live worker after already-exited initial child");
+    assert.equal(liveReceived.length, 1);
+    assert.equal(JSON.parse(liveReceived[0]).id, 1);
+    assert.equal(
+      h.messages.filter((m) => m.method === "notifications/tools/list_changed").length,
+      0,
+    );
+    endBus();
+    assert.deepEqual(await sessionPromise, { action: "exit", code: 0 });
+  } finally {
+    if (endBus) endBus();
+    await sessionPromise.catch(() => {});
+  }
+});
+
+test("M19: writeLineSafe pauses source on backpressure, resumes on drain, respects canResume, and enforces cap", () => {
+  const events = [];
+  let allowResume = true;
+  const source = {
+    destroyed: false,
+    pause() {
+      events.push("pause");
+    },
+    resume() {
+      events.push("resume");
+    },
+  };
+  const slowStream = new PassThrough();
+  slowStream.write = () => false;
+
+  assert.equal(
+    writeLineSafe(slowStream, '{"ok":1}', {
+      source,
+      canResume: () => allowResume,
+    }),
+    true,
+  );
+  assert.deepEqual(events, ["pause"]);
+  slowStream.emit("drain");
+  assert.deepEqual(events, ["pause", "resume"]);
+
+  // When canResume returns false (e.g. detached/retired worker), do not resume source.
+  allowResume = false;
+  assert.equal(
+    writeLineSafe(slowStream, '{"ok":2}', {
+      source,
+      canResume: () => allowResume,
+    }),
+    true,
+  );
+  slowStream.emit("drain");
+  assert.deepEqual(events, ["pause", "resume", "pause"]);
+
+  // Bounded cap refuses write when writableLength + payload exceeds maxQueuedBytes.
+  let writeCalled = false;
+  const cappedStream = new PassThrough();
+  Object.defineProperty(cappedStream, "writableLength", { value: 100 });
+  cappedStream.write = () => {
+    writeCalled = true;
+    return true;
+  };
+  assert.equal(
+    writeLineSafe(cappedStream, "0123456789", {
+      source,
+      maxQueuedBytes: 50,
+    }),
+    false,
+  );
+  assert.equal(writeCalled, false);
+});
+
+test("Track4 R2: writeLineSafe allows single max-length 16 MiB line without deadlock when writableLength === 0", () => {
+  assert.ok(MAX_BACKPRESSURE_QUEUE_BYTES >= MAX_NDJSON_LINE_BYTES + 1);
+  let paused = false;
+  let drainRegistered = false;
+  let writtenBytes = 0;
+  const source = {
+    destroyed: false,
+    pause() {
+      paused = true;
+    },
+    resume() {
+      paused = false;
+    },
+  };
+  const stream = new PassThrough();
+  const origOnce = stream.once.bind(stream);
+  stream.once = (ev, fn) => {
+    if (ev === "drain") {
+      drainRegistered = true;
+    }
+    return origOnce(ev, fn);
+  };
+  stream.write = (chunk) => {
+    writtenBytes += Buffer.byteLength(chunk, "utf8");
+    return true;
+  };
+
+  // payloadBytes === MAX_NDJSON_LINE_BYTES + 1 (line + trailing '\n').
+  const maxLine = "a".repeat(MAX_NDJSON_LINE_BYTES);
+  const ok = writeLineSafe(stream, maxLine, { source });
+  assert.equal(ok, true);
+  assert.equal(writtenBytes, MAX_NDJSON_LINE_BYTES + 1);
+  assert.equal(paused, false);
+  assert.equal(drainRegistered, false);
+
+  // Even with an explicit tight cap, a single line when writableLength === 0 must not deadlock.
+  let tightPaused = false;
+  let tightDrainRegistered = false;
+  let tightWrittenBytes = 0;
+  const tightSource = {
+    destroyed: false,
+    pause() {
+      tightPaused = true;
+    },
+    resume() {
+      tightPaused = false;
+    },
+  };
+  const tightStream = new PassThrough();
+  const origTightOnce = tightStream.once.bind(tightStream);
+  tightStream.once = (ev, fn) => {
+    if (ev === "drain") {
+      tightDrainRegistered = true;
+    }
+    return origTightOnce(ev, fn);
+  };
+  tightStream.write = (chunk) => {
+    tightWrittenBytes += Buffer.byteLength(chunk, "utf8");
+    return true;
+  };
+  assert.equal(
+    writeLineSafe(tightStream, maxLine, {
+      source: tightSource,
+      maxQueuedBytes: MAX_NDJSON_LINE_BYTES,
+    }),
+    true,
+  );
+  assert.equal(tightWrittenBytes, MAX_NDJSON_LINE_BYTES + 1);
+  assert.equal(tightPaused, false);
+  assert.equal(tightDrainRegistered, false);
+});
+
+test("Track4 R2: handleIncomingLine does not leak inFlightIds when writeLineSafe fails", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-inflight-"));
+  const invPath = path.join(tmpDir, "inventory.json");
+  await fsp.writeFile(invPath, JSON.stringify({ tag: "v1" }));
+  const h = createNdjsonHarness();
+  const lineBusSubscribers = [];
+  const lineBus = {
+    subscribe(sub) {
+      lineBusSubscribers.push(sub);
+      return () => {};
+    },
+  };
+  let blocked = false;
+  let fakeChild = null;
+  let loaderPromise = null;
+  try {
+    loaderPromise = runHmrSession({
+      args: ["serve"],
+      resolveBinary: async () => "mock-bin",
+      spawnChild: () => {
+        const stdin = new PassThrough();
+        Object.defineProperty(stdin, "writableLength", {
+          get() {
+            return blocked ? MAX_BACKPRESSURE_QUEUE_BYTES : 0;
+          },
+        });
+        const origWrite = stdin.write.bind(stdin);
+        const child = Object.assign(new PassThrough(), {
+          exitCode: null,
+          signalCode: null,
+          stdin,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill() {
+            this.exitCode = 0;
+            this.emit("exit", 0, null);
+          },
+        });
+        stdin.write = (chunk, ...rest) => {
+          if (blocked) {
+            throw new Error("should not write when backpressured");
+          }
+          const line = String(chunk).trim();
+          const msg = JSON.parse(line);
+          if (msg.method === "initialize") {
+            queueMicrotask(() => {
+              child.stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } })}\n`,
+              );
+            });
+          } else if (msg.method === "tools/list") {
+            queueMicrotask(() => {
+              child.stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } })}\n`,
+              );
+            });
+          }
+          return origWrite(chunk, ...rest);
+        };
+        fakeChild = child;
+        return child;
+      },
+      lineBus,
+      stdout: h.stdout,
+      stderr: h.stderr,
+      pollIntervalMs: 0,
+      inventoryPaths: [invPath],
+      manifestCandidates: [],
+      env: {},
+    });
+
+    while (lineBusSubscribers.length === 0) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const push = (obj) => lineBusSubscribers[0].onLine(JSON.stringify(obj));
+
+    push({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    await h.waitForMessage((m) => m.id === 1);
+    push({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    blocked = true;
+    push({ jsonrpc: "2.0", id: 99, method: "tools/list", params: {} });
+    await h.waitForStderr((s) => s.includes("dropped outgoing frame"));
+
+    // Also send a valid request that IS in-flight, crash the child, and verify ONLY id 100 gets -32000.
+    blocked = false;
+    const origWriteRef = fakeChild.stdin.write;
+    fakeChild.stdin.write = (chunk) => {
+      const msg = JSON.parse(String(chunk).trim());
+      if (msg.id === 100) {
+        return true; // keep in-flight without replying
+      }
+      return origWriteRef.call(fakeChild.stdin, chunk);
+    };
+    push({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "x" } });
+    fakeChild.exitCode = 1;
+    fakeChild.emit("exit", 1, null);
+    await h.waitForMessage((m) => m.id === 100);
+    await h.waitForStderr((s) => s.includes("respawning"));
+    const leaked = h.messages.find((m) => m.id === 99);
+    assert.equal(leaked, undefined, "dropped request id 99 must not leak into inFlightIds");
+    assert.equal(h.messages.find((m) => m.id === 100)?.error?.code, -32000);
+
+    lineBusSubscribers[0].onEnd();
+    await loaderPromise;
+  } finally {
+    if (lineBusSubscribers[0]) {
+      lineBusSubscribers[0].onEnd();
+    }
+    if (loaderPromise) {
+      await loaderPromise.catch(() => {});
+    }
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "Track4 R2: install.ps1 Invoke-HttpsDownload unwraps MethodInvocationException(WebException), retries 429/500, disposes error responses, and decodes proxy creds in PS 5.1",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const ps1Path = path.join(repoRoot, "wrappers", "shell", "install.ps1");
+    const ps1Src = await fsp.readFile(ps1Path, "utf8");
+    const fnStart = ps1Src.indexOf("function Invoke-HttpsDownload {");
+    const fnEnd = ps1Src.indexOf("$archiveFile = Join-Path $tempDir $archive", fnStart);
+    assert.ok(fnStart !== -1 && fnEnd > fnStart, "Invoke-HttpsDownload not found in install.ps1");
+    const origFnBlock = ps1Src.slice(fnStart, fnEnd);
+    assert.match(origFnBlock, /if \(\$parsed\.Scheme -ne "https"\)/);
+
+    // Allow loopback http:// ONLY inside the in-memory PS 5.1 test harness copy.
+    const loopbackFnBlock = origFnBlock.replace(
+      'if ($parsed.Scheme -ne "https") {',
+      'if ($parsed.Scheme -notin @("http", "https")) {',
+    );
+
+    const counts = new Map();
+    const retry429Times = [];
+    const seenProxyAuth = [];
+    const server = http.createServer((req, res) => {
+      const reqPath = req.url || "/";
+      const n = (counts.get(reqPath) || 0) + 1;
+      counts.set(reqPath, n);
+
+      if (reqPath.includes("/proxy-test")) {
+        const auth = req.headers["proxy-authorization"] || "";
+        seenProxyAuth.push(auth);
+        const expected = `Basic ${Buffer.from("user@name:p:ss", "utf8").toString("base64")}`;
+        if (auth === expected) {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("ok-proxy");
+        } else {
+          res.writeHead(407, { "Proxy-Authenticate": 'Basic realm="test"' });
+          res.end("proxy auth required");
+        }
+        return;
+      }
+
+      if (reqPath === "/404" || reqPath === "/401" || reqPath === "/403" || reqPath === "/407") {
+        const code = Number(reqPath.slice(1));
+        res.writeHead(code, { "Content-Type": "text/plain" });
+        res.end(`err-${code}`);
+        return;
+      }
+      if (reqPath === "/429") {
+        retry429Times.push(Date.now());
+        if (n === 1) {
+          res.writeHead(429, { "Retry-After": "1", "Content-Type": "text/plain" });
+          res.end("slow down");
+        } else {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("ok-429");
+        }
+        return;
+      }
+      if (reqPath === "/500") {
+        if (n === 1) {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("boom");
+        } else {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("ok-500");
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const base = `http://127.0.0.1:${addr.port}`;
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-r2-ps51-"));
+    try {
+      const testScript = [
+        '$ErrorActionPreference = "Stop"',
+        "Set-StrictMode -Version Latest",
+        '$Version = "1.1.2"',
+        loopbackFnBlock,
+        `$base = '${base}'`,
+        `$tmp = '${tmpDir.replaceAll("'", "''")}'`,
+        // 404/401/403/407 throw immediately without retrying, and error response is disposed in finally.
+        'foreach ($code in @(404, 401, 403, 407)) {',
+        '  $out = Join-Path $tmp "err-$code.bin"',
+        '  $caught = $null',
+        '  try { Invoke-HttpsDownload -Uri "$base/$code" -OutFile $out -MaxRetries 2 } catch { $caught = $_ }',
+        '  if ($null -eq $caught) { throw "Expected HTTP $code to throw" }',
+        '  $wex = if ($caught.Exception -is [System.Net.WebException]) { $caught.Exception } else { $caught.Exception.InnerException }',
+        '  if ($null -eq $wex -or $null -eq $wex.Response) { throw "Expected WebException with Response for HTTP $code" }',
+        '  $disposed = $false',
+        '  try { $null = $wex.Response.GetResponseStream() } catch [System.ObjectDisposedException] { $disposed = $true } catch { if ($_.Exception.InnerException -is [System.ObjectDisposedException]) { $disposed = $true } }',
+        '  if (-not $disposed) { throw "Expected error response for HTTP $code to be disposed" }',
+        '}',
+        // 429 honors Retry-After and succeeds on retry.
+        '$out429 = Join-Path $tmp "ok-429.bin"',
+        'Invoke-HttpsDownload -Uri "$base/429" -OutFile $out429 -MaxRetries 2',
+        'if ([System.IO.File]::ReadAllText($out429) -ne "ok-429") { throw "Unexpected 429 body" }',
+        // 500 retries with backoff and succeeds on retry.
+        '$out500 = Join-Path $tmp "ok-500.bin"',
+        'Invoke-HttpsDownload -Uri "$base/500" -OutFile $out500 -MaxRetries 2',
+        'if ([System.IO.File]::ReadAllText($out500) -ne "ok-500") { throw "Unexpected 500 body" }',
+        // URL-encoded proxy credentials are decoded and applied via NetworkCredential with a credential-free proxy URI.
+        '$outProxy = Join-Path $tmp "ok-proxy.bin"',
+        'Invoke-HttpsDownload -Uri "http://proxy-target.invalid/proxy-test" -OutFile $outProxy -ProxyUrl "http://user%40name:p%3Ass@127.0.0.1:' + String(addr.port) + '" -MaxRetries 1',
+        'if ([System.IO.File]::ReadAllText($outProxy) -ne "ok-proxy") { throw "Unexpected proxy body" }',
+        'Write-Output "R2_PS51_LOOPBACK_OK"',
+      ].join("\r\n");
+
+      const result = await new Promise((resolve) => {
+        const child = spawn(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", testScript],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => {
+          stdout += d.toString("utf8");
+        });
+        child.stderr.on("data", (d) => {
+          stderr += d.toString("utf8");
+        });
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      assert.match(result.stdout, /R2_PS51_LOOPBACK_OK/);
+      assert.equal(counts.get("/404"), 1, "404 must not retry");
+      assert.equal(counts.get("/401"), 1, "401 must not retry");
+      assert.equal(counts.get("/403"), 1, "403 must not retry");
+      assert.equal(counts.get("/407"), 1, "407 must not retry");
+      assert.equal(counts.get("/429"), 2, "429 must retry once then succeed");
+      assert.ok(
+        retry429Times.length === 2 && retry429Times[1] - retry429Times[0] >= 800,
+        `429 must honor Retry-After: 1 (got ${retry429Times[1] - retry429Times[0]}ms)`,
+      );
+      assert.equal(counts.get("/500"), 2, "500 must retry once then succeed");
+      assert.ok(
+        seenProxyAuth.includes(
+          `Basic ${Buffer.from("user@name:p:ss", "utf8").toString("base64")}`,
+        ),
+        `expected decoded Proxy-Authorization header, got: ${JSON.stringify(seenProxyAuth)}`,
+      );
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("M20 & L17: extractArchive clears outDir before PowerShell fallback and resolves full powershell.exe path", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-mcp-m20-"));
+  try {
+    const outDir = path.join(tmpDir, "extract");
+    await fsp.mkdir(outDir, { recursive: true });
+    await fsp.writeFile(path.join(outDir, "partial.txt"), "partial");
+    const calls = [];
+    const expectedPs = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    await extractArchive(
+      path.join(tmpDir, "archive.zip"),
+      outDir,
+      { archiveExt: ".zip", isWindows: true },
+      {
+        runCommandFn: async (cmd, args) => {
+          calls.push({
+            cmd,
+            args,
+            partialExists: fs.existsSync(path.join(outDir, "partial.txt")),
+            outDirExists: fs.existsSync(outDir),
+          });
+          if (cmd.toLowerCase().endsWith("tar.exe")) {
+            throw new Error("simulated tar.exe failure");
+          }
+        },
+      },
+    );
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].cmd, expectedPs);
+    assert.equal(calls[2].cmd, expectedPs);
+    assert.equal(calls[2].partialExists, false);
+    assert.equal(calls[2].outDirExists, true);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("L18: installStagedBinary restoreSidecar keeps sidecar if binary appeared or digest changed", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-l18-"));
+  try {
+    // 1. Binary created concurrently before rename failure -> keep sidecar.
+    const binA = path.join(tmpDir, "bin-a");
+    const stagedA = path.join(tmpDir, "bin-a.tmp");
+    await fsp.writeFile(stagedA, "writer-a");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedA, binA, {
+          renameFn: async () => {
+            await fsp.writeFile(binA, "winner-binary");
+            throw Object.assign(new Error("rename failed"), { code: "EXDEV" });
+          },
+        }),
+      /rename failed/,
+    );
+    assert.equal(fs.existsSync(`${binA}.sha256`), true);
+
+    // 2. Sidecar overwritten concurrently before rename failure -> keep concurrent sidecar.
+    const binB = path.join(tmpDir, "bin-b");
+    const stagedB = path.join(tmpDir, "bin-b.tmp");
+    const otherDigest = sha256Buffer(Buffer.from("other-writer"));
+    await fsp.writeFile(stagedB, "writer-b");
+    await assert.rejects(
+      () =>
+        installStagedBinary(stagedB, binB, {
+          renameFn: async () => {
+            await fsp.writeFile(`${binB}.sha256`, `${otherDigest}\n`, "utf8");
+            throw Object.assign(new Error("rename failed"), { code: "EXDEV" });
+          },
+        }),
+      /rename failed/,
+    );
+    assert.equal((await fsp.readFile(`${binB}.sha256`, "utf8")).trim(), otherDigest);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("L19: execPassthrough gates signal forwarding on exitCode/signalCode instead of killed", async () => {
+  for (const rel of ["scripts/agy-lazy-mcp.mjs", "wrappers/node/bin/agy-lazy.mjs"]) {
+    const src = await fsp.readFile(path.join(repoRoot, rel), "utf8");
+    assert.doesNotMatch(src, /if \(!child\.killed\)/, rel);
+    assert.match(src, /child\.exitCode === null && child\.signalCode === null/, rel);
+  }
+});
+
+test("L21: runHmrSession checks isShuttingDown before re-adopting state.activeChild or flushing pendingQueue", async () => {
+  let killed = false;
+  let flushed = 0;
+  const fakeChild = Object.assign(new PassThrough(), {
+    exitCode: null,
+    signalCode: null,
+    stdin: Object.assign(new PassThrough(), {
+      write() {
+        flushed += 1;
+        return true;
+      },
+    }),
+    stdout: new PassThrough(),
+    kill() {
+      killed = true;
+      this.exitCode = 0;
+      this.emit("exit", 0, null);
+    },
+  });
+  const res = await runHmrSession({
+    args: ["serve"],
+    isShuttingDown: () => true,
+    pollIntervalMs: 0,
+    inventoryPaths: [],
+    manifestCandidates: [],
+    env: {},
+    state: {
+      activeChild: fakeChild,
+      activeBinaryPath: "mock-bin",
+      pendingQueue: [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })],
+    },
+  });
+  assert.deepEqual(res, { action: "exit", code: 0 });
+  assert.equal(flushed, 0);
+  assert.equal(killed, true);
+});
+
+test("L22: session-hook gates Path fallback on win32, filters target triples to host OS/arch, and strips C1 controls", async () => {
+  const {
+    findCachedLauncherBinary,
+    findOnPath: hookFindOnPath,
+    sanitizeDetail,
+  } = await import("../scripts/agy-lazy-session-hook.mjs");
+
+  assert.equal(sanitizeDetail("hello\x80\x85\x9fworld"), "hello world");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-l22-"));
+  try {
+    // PATH vs Path fallback gated on win32
+    const binDir = path.join(tmpDir, "bin");
+    await fsp.mkdir(binDir, { recursive: true });
+    const posixBin = path.join(binDir, "agy-lazy");
+    await fsp.writeFile(posixBin, "#!/bin/sh\n");
+    if (process.platform !== "win32") {
+      await fsp.chmod(posixBin, 0o755);
+    }
+    assert.equal(hookFindOnPath("agy-lazy", { Path: binDir }, "linux"), null);
+
+    // Filter foreign target triple out of findCachedLauncherBinary
+    const cacheEnv = { LOCALAPPDATA: path.join(tmpDir, "local") };
+    const cacheRoot = path.join(cacheEnv.LOCALAPPDATA, "agy-lazy", "cache");
+    const wrongArchBin = path.join(
+      cacheRoot,
+      "v2.0.0",
+      "aarch64-pc-windows-msvc",
+      "agy-lazy.exe",
+    );
+    const rightArchBin = path.join(
+      cacheRoot,
+      "v1.0.0",
+      "x86_64-pc-windows-msvc",
+      "agy-lazy.exe",
+    );
+    for (const f of [wrongArchBin, rightArchBin]) {
+      await fsp.mkdir(path.dirname(f), { recursive: true });
+      await fsp.writeFile(f, "bin");
+      await fsp.writeFile(`${f}.sha256`, `${sha256Buffer(Buffer.from("bin"))}\n`);
+    }
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, "win32", tmpDir, { arch: "x64" }),
+      rightArchBin,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });

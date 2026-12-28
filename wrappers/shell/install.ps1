@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "1.1.1",
+  [string]$Version = "1.1.2",
   [string]$InstallDir = "",
   [string]$PluginDir = "",
   [string]$BaseUrl = "",
@@ -172,9 +172,10 @@ try {
       param(
         [Parameter(Mandatory = $true)][string]$Uri,
         [Parameter(Mandatory = $true)][string]$OutFile,
-        [hashtable]$BaseParams = @{},
+        [string]$ProxyUrl = "",
         [int]$TimeoutSec = 120,
-        [int]$MaxRetries = 2
+        [int]$MaxRetries = 2,
+        [int64]$MaxBytes = 268435456
       )
       $currentUri = $Uri
       $maxRedirects = 10
@@ -187,85 +188,184 @@ try {
         if (-not [string]::IsNullOrEmpty($parsed.UserInfo)) {
           throw "Refusing download URL containing embedded credentials: '$currentUri'"
         }
-        $reqParams = @{}
-        foreach ($k in $BaseParams.Keys) { $reqParams[$k] = $BaseParams[$k] }
-        $reqParams["Uri"] = $currentUri
-        $reqParams["OutFile"] = $OutFile
-        $reqParams["MaximumRedirection"] = 0
-        $reqParams["TimeoutSec"] = $TimeoutSec
-        try {
-          $null = Invoke-WebRequest @reqParams
-          return
-        }
-        catch {
-          $resp = $null
-          if ($_.Exception.PSObject.Properties["Response"] -and $null -ne $_.Exception.Response) {
-            $resp = $_.Exception.Response
-          }
-          if ($null -eq $resp) {
-            if ($retryAttempt -lt $MaxRetries) {
-              Start-Sleep -Milliseconds (250 * [Math]::Pow(2, $retryAttempt))
-              $retryAttempt++
-              continue
-            }
-            throw
-          }
-          $status = [int]$resp.StatusCode
-          if (($status -eq 429 -or ($status -ge 500 -and $status -le 599)) -and $retryAttempt -lt $MaxRetries) {
-            Start-Sleep -Milliseconds (250 * [Math]::Pow(2, $retryAttempt))
-            $retryAttempt++
-            continue
-          }
-          if ($status -notin @(301, 302, 303, 307, 308)) { throw }
-          $location = $null
-          $headers = $resp.Headers
-          if ($null -ne $headers) {
-            if ($headers.PSObject.Properties["Location"] -and $null -ne $headers.Location) {
-              if ($headers.Location -is [System.Uri]) {
-                $location = $headers.Location.OriginalString
-              } else {
-                $location = [string]$headers.Location
-              }
-            } elseif ($headers.PSObject.Methods["TryGetValues"]) {
-              $vals = $null
-              if ($headers.TryGetValues("Location", [ref]$vals)) {
-                $location = [string]($vals | Select-Object -First 1)
-              }
+        $req = [System.Net.HttpWebRequest]::Create($currentUri)
+        $req.Method = "GET"
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = $TimeoutSec * 1000
+        $req.ReadWriteTimeout = $TimeoutSec * 1000
+        $req.UserAgent = "agy-lazy-installer/$Version"
+        if (-not [string]::IsNullOrWhiteSpace($ProxyUrl)) {
+          $parsedProxyUri = [Uri]$ProxyUrl
+          if (-not [string]::IsNullOrEmpty($parsedProxyUri.UserInfo)) {
+            $colonIdx = $parsedProxyUri.UserInfo.IndexOf(':')
+            if ($colonIdx -ge 0) {
+              $proxyUser = [Uri]::UnescapeDataString($parsedProxyUri.UserInfo.Substring(0, $colonIdx))
+              $proxyPass = [Uri]::UnescapeDataString($parsedProxyUri.UserInfo.Substring($colonIdx + 1))
             } else {
-              $locationRaw = $headers["Location"]
-              if ($locationRaw -is [System.Collections.IEnumerable] -and -not ($locationRaw -is [string])) {
-                $location = [string]($locationRaw | Select-Object -First 1)
-              } else {
-                $location = [string]$locationRaw
-              }
+              $proxyUser = [Uri]::UnescapeDataString($parsedProxyUri.UserInfo)
+              $proxyPass = ""
+            }
+            $proxyBuilder = [System.UriBuilder]::new($parsedProxyUri)
+            $proxyBuilder.UserName = ""
+            $proxyBuilder.Password = ""
+            $proxy = [System.Net.WebProxy]::new($proxyBuilder.Uri)
+            $proxy.Credentials = [System.Net.NetworkCredential]::new($proxyUser, $proxyPass)
+            $req.Proxy = $proxy
+          } else {
+            $req.Proxy = [System.Net.WebProxy]::new($parsedProxyUri)
+          }
+        }
+        $resp = $null
+        $shouldRetry = $false
+        $retryDelayMs = 0
+        $nextUriStr = $null
+        try {
+          $webEx = $null
+          $ex = $null
+          try {
+            $resp = $req.GetResponse()
+          }
+          catch {
+            $webEx = $_
+            $ex = if ($_.Exception -is [System.Net.WebException]) {
+              $_.Exception
+            } elseif ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException -is [System.Net.WebException]) {
+              $_.Exception.InnerException
+            } else {
+              $null
+            }
+            if ($null -ne $ex -and $null -ne $ex.Response) {
+              $resp = $ex.Response
+            } else {
+              throw
             }
           }
-          if ([string]::IsNullOrWhiteSpace($location)) {
-            throw "Redirect response ($status) missing Location header for '$currentUri'"
+          if (-not $shouldRetry -and $null -ne $resp) {
+            $status = [int]$resp.StatusCode
+            if ($status -ge 200 -and $status -le 299) {
+              if ($resp.ContentLength -gt $MaxBytes) {
+                throw "Download exceeded maximum allowed size ($MaxBytes bytes): '$currentUri'"
+              }
+              $inStream = $resp.GetResponseStream()
+              try {
+                $outStream = [System.IO.File]::Create($OutFile)
+                try {
+                  $buffer = New-Object byte[] 65536
+                  [int64]$totalBytes = 0
+                  while ($true) {
+                    $read = $inStream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) {
+                      break
+                    }
+                    $totalBytes += $read
+                    if ($totalBytes -gt $MaxBytes) {
+                      throw "Download exceeded maximum allowed size ($MaxBytes bytes): '$currentUri'"
+                    }
+                    $outStream.Write($buffer, 0, $read)
+                  }
+                }
+                finally {
+                  $outStream.Dispose()
+                }
+              }
+              catch {
+                if (Test-Path -LiteralPath $OutFile -PathType Leaf) {
+                  Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+                }
+                throw
+              }
+              finally {
+                $inStream.Dispose()
+              }
+              return
+            }
+            if (($status -eq 429 -or ($status -ge 500 -and $status -le 599)) -and $retryAttempt -lt $MaxRetries) {
+              $retryDelayMs = [int](250 * [Math]::Pow(2, $retryAttempt))
+              if ($status -eq 429 -and $null -ne $resp.Headers) {
+                $retryAfterRaw = $null
+                if ($resp.Headers.PSObject.Methods["Get"]) {
+                  $retryAfterRaw = $resp.Headers.Get("Retry-After")
+                }
+                if (-not [string]::IsNullOrWhiteSpace($retryAfterRaw)) {
+                  $trimmedRetry = $retryAfterRaw.Trim()
+                  [int64]$retrySec = 0
+                  [DateTimeOffset]$retryDate = [DateTimeOffset]::MinValue
+                  if ([int64]::TryParse($trimmedRetry, [ref]$retrySec) -and $retrySec -ge 0) {
+                    $retryDelayMs = [int][Math]::Min($retrySec * 1000, 30000)
+                  } elseif ([DateTimeOffset]::TryParse($trimmedRetry, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$retryDate)) {
+                    $diffMs = [int64][Math]::Ceiling(($retryDate - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+                    $retryDelayMs = [int][Math]::Min([Math]::Max([int64]0, $diffMs), 30000)
+                  }
+                }
+              }
+              $shouldRetry = $true
+            } elseif ($status -notin @(301, 302, 303, 307, 308)) {
+              if ($null -ne $ex) {
+                throw $ex
+              }
+              if ($null -ne $webEx) {
+                throw $webEx.Exception
+              }
+              throw "HTTP $status downloading '$currentUri'"
+            } else {
+              $location = $null
+              $headers = $resp.Headers
+              if ($null -ne $headers) {
+                if ($headers.PSObject.Properties["Location"] -and $null -ne $headers.Location) {
+                  if ($headers.Location -is [System.Uri]) {
+                    $location = $headers.Location.OriginalString
+                  } else {
+                    $location = [string]$headers.Location
+                  }
+                } elseif ($headers.PSObject.Methods["TryGetValues"]) {
+                  $vals = $null
+                  if ($headers.TryGetValues("Location", [ref]$vals)) {
+                    $location = [string]($vals | Select-Object -First 1)
+                  }
+                } else {
+                  $locationRaw = $headers["Location"]
+                  if ($locationRaw -is [System.Collections.IEnumerable] -and -not ($locationRaw -is [string])) {
+                    $location = [string]($locationRaw | Select-Object -First 1)
+                  } else {
+                    $location = [string]$locationRaw
+                  }
+                }
+              }
+              if ([string]::IsNullOrWhiteSpace($location)) {
+                throw "Redirect response ($status) missing Location header for '$currentUri'"
+              }
+              $nextUri = [Uri]::new($parsed, $location)
+              if ($nextUri.Scheme -ne "https") {
+                throw "Refusing HTTPS downgrade redirect to '$($nextUri.AbsoluteUri)'"
+              }
+              if (-not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
+                throw "Refusing redirect containing embedded credentials: '$($nextUri.AbsoluteUri)'"
+              }
+              $nextUriStr = $nextUri.AbsoluteUri
+            }
           }
-          $nextUri = [Uri]::new($parsed, $location)
-          if ($nextUri.Scheme -ne "https") {
-            throw "Refusing HTTPS downgrade redirect to '$($nextUri.AbsoluteUri)'"
-          }
-          if (-not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
-            throw "Refusing redirect containing embedded credentials: '$($nextUri.AbsoluteUri)'"
-          }
-          $currentUri = $nextUri.AbsoluteUri
-          $hop++
         }
+        finally {
+          if ($null -ne $resp) {
+            $resp.Dispose()
+          }
+        }
+        if ($shouldRetry) {
+          Start-Sleep -Milliseconds $retryDelayMs
+          $retryAttempt++
+          continue
+        }
+        $currentUri = $nextUriStr
+        $hop++
       }
       throw "Exceeded maximum redirect limit ($maxRedirects) downloading '$Uri'"
     }
 
     $archiveFile = Join-Path $tempDir $archive
     $sumsFile = Join-Path $tempDir "SHA256SUMS"
-    $webParams = @{ UseBasicParsing = $true }
-    if (-not [string]::IsNullOrWhiteSpace($effectiveProxy)) {
-      $webParams["Proxy"] = $effectiveProxy
-    }
     Write-Host "Downloading $archive..."
-    Invoke-HttpsDownload -Uri "$baseUrl/$archive" -OutFile $archiveFile -BaseParams $webParams
-    Invoke-HttpsDownload -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -BaseParams $webParams
+    Invoke-HttpsDownload -Uri "$baseUrl/$archive" -OutFile $archiveFile -ProxyUrl $effectiveProxy -MaxBytes 268435456
+    Invoke-HttpsDownload -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -ProxyUrl $effectiveProxy -MaxBytes 1048576
   }
 
   $expected = $null

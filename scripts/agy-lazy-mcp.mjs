@@ -465,6 +465,19 @@ export async function installStagedBinary(
     if (!sidecarPrewritten) {
       return;
     }
+    if (fs.existsSync(binaryPath)) {
+      return;
+    }
+    const sidecarStat = await fsp.lstat(sidecarPath).catch(() => null);
+    if (!isTrustedRegularStat(sidecarStat, platform)) {
+      return;
+    }
+    const existingSidecar = parseSha256Sidecar(
+      await fsp.readFile(sidecarPath, "utf8").catch(() => ""),
+    );
+    if (!existingSidecar || !digestsEqual(existingSidecar, stagedDigest)) {
+      return;
+    }
     await fsp.rm(sidecarPath, { force: true }).catch(() => {});
   };
 
@@ -985,6 +998,16 @@ function escapePsSingleQuoted(value) {
   return String(value).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 }
 
+function resolveWindowsPowerShell() {
+  return path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+}
+
 export function buildZipInspectionScript(archivePath) {
   const openReadArg =
     archivePath === undefined
@@ -997,7 +1020,7 @@ export function buildZipInspectionScript(archivePath) {
     "try {",
     "  foreach ($entry in $zip.Entries) {",
     "    $name = $entry.FullName",
-    "    if ($name -match '[\\x00-\\x1f\\x7f]') { throw \"Archive contains control characters in zip entry: $name\" }",
+    "    if ($name -match '[\\x00-\\x1f\\x7f-\\x9f]') { throw \"Archive contains control characters in zip entry: $name\" }",
     "    if ($name -match '^[\\\\/]' -or $name -match '^[A-Za-z]:' -or $name -match ':') { throw \"Archive contains unsafe rooted/drive/ADS zip entry: $name\" }",
     "    $norm = $name -replace '\\\\', '/'",
     "    if ($norm -match '(^|/)\\.\\.(/|$)') { throw \"Archive contains path traversal zip entry: $name\" }",
@@ -1011,15 +1034,20 @@ export function buildZipInspectionScript(archivePath) {
   ].join("; ");
 }
 
-async function inspectZipArchive(archivePath) {
-  await runCommand(
-    "powershell.exe",
+async function inspectZipArchive(archivePath, runCommandFn = runCommand) {
+  await runCommandFn(
+    resolveWindowsPowerShell(),
     ["-NoProfile", "-NonInteractive", "-Command", buildZipInspectionScript()],
     { env: { AGY_LAZY_ZIP_PATH: archivePath } },
   );
 }
 
-async function extractArchive(archivePath, outDir, targetInfo) {
+export async function extractArchive(
+  archivePath,
+  outDir,
+  targetInfo,
+  { runCommandFn = runCommand, rmFn = fsp.rm, mkdirFn = fsp.mkdir } = {},
+) {
   if (targetInfo.archiveExt === ".tar.gz") {
     const tvzf = await runCommandCapture("tar", ["-tvzf", archivePath], {
       env: { LC_ALL: "C" },
@@ -1029,23 +1057,25 @@ async function extractArchive(archivePath, outDir, targetInfo) {
     });
     validateTarListing(tvzf, tzf);
     const flags = detectTarExtractFlags();
-    await runCommand("tar", [...flags, "-xzf", archivePath, "-C", outDir]);
+    await runCommandFn("tar", [...flags, "-xzf", archivePath, "-C", outDir]);
     return;
   }
 
   if (targetInfo.isWindows) {
-    await inspectZipArchive(archivePath);
+    await inspectZipArchive(archivePath, runCommandFn);
     const winTar = path.join(
       process.env.SystemRoot || "C:\\Windows",
       "System32",
       "tar.exe",
     );
     try {
-      await runCommand(winTar, ["-xf", archivePath, "-C", outDir]);
+      await runCommandFn(winTar, ["-xf", archivePath, "-C", outDir]);
       return;
     } catch {
-      await runCommand(
-        "powershell.exe",
+      await rmFn(outDir, { recursive: true, force: true });
+      await mkdirFn(outDir, { recursive: true });
+      await runCommandFn(
+        resolveWindowsPowerShell(),
         [
           "-NoProfile",
           "-NonInteractive",
@@ -1265,7 +1295,7 @@ export function execPassthrough(binaryPath, args) {
         : ["SIGINT", "SIGTERM", "SIGHUP"];
     const handlers = signals.map((sig) => {
       const handler = () => {
-        if (!child.killed) {
+        if (child.exitCode === null && child.signalCode === null) {
           child.kill(sig);
         }
       };
@@ -1556,7 +1586,7 @@ export async function runFixedLoader({
   args = [],
   hmrModulePath = DEFAULT_HMR_MODULE_PATH,
   hmrAllowedDir = path.join(PLUGIN_ROOT, "scripts"),
-  resolveBinary = () => ensureBinary(),
+  resolveBinary,
   spawnChild = (bin, spawnArgs) =>
     spawn(bin, spawnArgs, {
       stdio: ["pipe", "pipe", "inherit"],
@@ -1568,11 +1598,16 @@ export async function runFixedLoader({
   pollIntervalMs = 2000,
   drainTimeoutMs = 15_000,
   handshakeTimeoutMs = 10_000,
+  toolsListProbeTimeoutMs = 250,
   inventoryPaths,
   manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
   env = process.env,
   platform = process.platform,
 } = {}) {
+  const effectiveResolveBinary =
+    typeof resolveBinary === "function"
+      ? resolveBinary
+      : () => ensureBinary({ env, platform, manifestCandidates });
   const logStderr = (message) => {
     try {
       if (stderr && !stderr.destroyed && !stderr.writableEnded) {
@@ -1687,7 +1722,7 @@ export async function runFixedLoader({
         result = await currentMod.runHmrSession({
           args,
           hmrModulePath,
-          resolveBinary,
+          resolveBinary: effectiveResolveBinary,
           spawnChild: trackedSpawnChild,
           lineBus,
           stdout,
@@ -1695,6 +1730,7 @@ export async function runFixedLoader({
           pollIntervalMs,
           drainTimeoutMs,
           handshakeTimeoutMs,
+          toolsListProbeTimeoutMs,
           inventoryPaths: effectiveInventoryPaths,
           manifestCandidates,
           env,
@@ -1737,6 +1773,11 @@ export async function runFixedLoader({
           allowedDir: hmrAllowedDir,
           platform,
         });
+        if (shutdownRequested) {
+          await terminateChild(handoffState.activeChild);
+          handoffState.activeChild = null;
+          return 0;
+        }
         currentMod = loaded.mod;
         handoffState.loadedHmrStamp = loaded.stamp;
         handoffState.failedHmrStamp = null;
@@ -1744,6 +1785,11 @@ export async function runFixedLoader({
           `[agy-lazy] hot-reloaded HMR layer -> v=${loaded.versionTag}`,
         );
       } catch (err) {
+        if (shutdownRequested) {
+          await terminateChild(handoffState.activeChild);
+          handoffState.activeChild = null;
+          return 0;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         logStderr(`[agy-lazy] HMR module reload rollback: ${msg}`);
         if (targetStamp) {

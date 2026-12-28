@@ -48,8 +48,9 @@ fn main() {
     test_plugin_cli_symmetric_lifecycle_and_drift_status();
     rc5::run_all();
     wave1::run_all();
+    test_sync_workspace_custom_config_root_shares_cache_with_index();
 
-    eprintln!("PASS: all 26 E2E integration suites succeeded");
+    eprintln!("PASS: all 27 E2E integration suites succeeded");
 }
 
 // ---------------------------------------------------------------------------
@@ -606,7 +607,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
-log_path = ".agy-lazy/telemetry.jsonl"
+log_path = "telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -1320,7 +1321,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
-log_path = ".agy-lazy/telemetry.jsonl"
+log_path = "telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -1725,7 +1726,7 @@ verify_checksums_on_restore = true
 
 [telemetry]
 enabled = true
-log_path = ".agy-lazy/telemetry.jsonl"
+log_path = "telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -2122,7 +2123,7 @@ protected_servers = ["pinned-keep-srv"]
 
 [telemetry]
 enabled = true
-log_path = ".agy-lazy/telemetry.jsonl"
+log_path = "telemetry.jsonl"
 baseline_turns = 5
 min_net_savings_ratio = 0.30
 promote_after_searches = 3
@@ -2891,6 +2892,114 @@ fn test_plugin_cli_symmetric_lifecycle_and_drift_status() {
     );
     let uninst_json: Value = serde_json::from_slice(&uninst_alpha.stdout).unwrap();
     assert_eq!(uninst_json["pruned"], json!(true));
+}
+
+fn test_sync_workspace_custom_config_root_shares_cache_with_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let custom_root = tmp.path().join("custom-agents");
+    let fake_home = tmp.path().join("home");
+    let trust_file = tmp.path().join("trusted-workspaces.json");
+    fs::create_dir_all(workspace.join(".agents")).unwrap();
+    fs::create_dir_all(&custom_root).unwrap();
+    fs::create_dir_all(fake_home.join(".gemini").join("config")).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mcp_cfg = json!({
+        "mcpServers": {
+            "mock-custom": {
+                "command": exe.to_string_lossy(),
+                "args": [],
+                "env": {
+                    MOCK_ENV_FLAG: "1"
+                }
+            }
+        }
+    });
+    fs::write(
+        workspace.join(".agents").join("mcp_config.json"),
+        serde_json::to_string_pretty(&mcp_cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Untrusted workspace sync must fail closed (M5).
+    let untrusted = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "sync",
+            "--scope",
+            "workspace",
+            "--config-root",
+            custom_root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run untrusted sync");
+    assert!(!untrusted.status.success());
+    assert!(
+        String::from_utf8_lossy(&untrusted.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied for untrusted workspace sync: {}",
+        String::from_utf8_lossy(&untrusted.stderr)
+    );
+
+    // Trust workspace, then sync --scope workspace --config-root <custom> --index.
+    let trust_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("trust")
+        .output()
+        .expect("trust workspace");
+    assert!(
+        trust_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
+    let sync_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "sync",
+            "--scope",
+            "workspace",
+            "--config-root",
+            custom_root.to_str().unwrap(),
+            "--index",
+        ])
+        .output()
+        .expect("run workspace sync with custom config-root and --index");
+    assert!(
+        sync_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    // Cache files must land under custom_root/.agy-lazy/cache, NOT workspace/.agy-lazy/cache.
+    let custom_cache = custom_root.join(".agy-lazy").join("cache");
+    let ws_cache = workspace.join(".agy-lazy").join("cache");
+    assert!(
+        custom_cache.is_dir(),
+        "expected cache dir under custom config-root: {}",
+        custom_cache.display()
+    );
+    let custom_cache_files: Vec<_> = fs::read_dir(&custom_cache).unwrap().flatten().collect();
+    assert!(
+        !custom_cache_files.is_empty(),
+        "expected indexed cache files in custom config-root cache dir"
+    );
+    assert!(
+        !ws_cache.exists() || fs::read_dir(&ws_cache).unwrap().count() == 0,
+        "workspace default cache dir must not be polluted when --config-root is set"
+    );
 }
 
 fn load_schema(filename: &str) -> Value {
