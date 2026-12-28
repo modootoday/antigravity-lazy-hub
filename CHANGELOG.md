@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-28
+
+Immutable promotion of verified `v1.1.0-rc.1` (`4311200`, 8/8 targets, SPDX 2.3/NTIA `SBOM.spdx.json` with `230` packages / `550` relationships / `218` PURLs / `0` slash licenses, SLSA provenance, `windows-2025` & `macos-15` CI matrix green, and live workstation smoke check) with **zero production code changes** (`[[change:agy-lazy/20261228100052]]`).
+
+### Stability Guarantee
+- Promotes `v1.1.0-rc.1` (`[[change:agy-lazy/20261228091957]]`) under strict SemVer 2.0.0 post-1.0 compatibility per [[sot:agy-lazy/versioning-and-release]].
+
 ## [1.1.0-rc.1] - 2026-12-28
 
 Release candidate for Milestone B: full SPDX 2.3/NTIA SBOM, Node 24 SHA-pinned Actions, cross-platform CI matrix, repository hygiene, and telemetry/registry/config parity (`[[change:agy-lazy/20261228091957]]`).

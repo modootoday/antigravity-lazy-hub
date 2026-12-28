@@ -5,7 +5,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 - **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
 - **ADR count:** <!-- spec:count find type=adr -->9<!-- /spec:count -->
 - **Evidence count:** <!-- spec:count find type=evidence -->6<!-- /spec:count -->
-- **Change count:** <!-- spec:count find type=change -->14<!-- /spec:count -->
+- **Change count:** <!-- spec:count find type=change -->15<!-- /spec:count -->
 - **Plan count:** <!-- spec:count find type=plan -->2<!-- /spec:count -->
 
 ## 1. Canonical Sources of Truth (`.spec/sot/`)
@@ -61,6 +61,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[change:agy-lazy/20261228070746]] | `v1.0.0` General Availability (GA) Immutable Promotion |
 | [[change:agy-lazy/20261228083713]] | `v1.0.1` Security and Stability Hardening Patch |
 | [[change:agy-lazy/20261228091957]] | `v1.1.0-rc.1` Supply-Chain SBOM, Cross-Platform CI, and Parity |
+| [[change:agy-lazy/20261228100052]] | `v1.1.0` Immutable Minor Promotion |
 
 ## 4. Machine-Readable Contracts (`schemas/`)
 
