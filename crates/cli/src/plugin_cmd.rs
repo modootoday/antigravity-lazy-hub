@@ -94,8 +94,48 @@ pub(crate) fn extract_plugin_name(target: &str) -> &str {
     }
 }
 
+fn plugin_name_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Non-destructively merges remote `agy plugin list --json` metadata into local metadata,
+/// preserving non-`None` local fields and handling case-variant keys on Windows/macOS.
+fn merge_external_meta_nondestructive(
+    target: &mut BTreeMap<String, PluginExternalMeta>,
+    remote: BTreeMap<String, PluginExternalMeta>,
+) {
+    for (name, meta) in remote {
+        let existing_key = if target.contains_key(&name) {
+            Some(name.clone())
+        } else if cfg!(any(windows, target_os = "macos")) {
+            target
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&name))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(key) = existing_key {
+            if let Some(entry) = target.get_mut(&key) {
+                if entry.marketplace.is_none() {
+                    entry.marketplace = meta.marketplace;
+                }
+                if entry.enabled.is_none() {
+                    entry.enabled = meta.enabled;
+                }
+            }
+        } else {
+            target.insert(name, meta);
+        }
+    }
+}
+
 /// Validates a positional plugin target argument before forwarding to `agy plugin`.
-/// Rejects empty strings, control characters, and leading `-` flags to prevent argument injection.
+/// Rejects empty strings, ASCII control characters, and leading `-` flags to prevent argument injection.
 fn validate_plugin_target_arg<'a>(raw: &'a str, label: &str) -> Result<&'a str, AgyLazyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -104,7 +144,7 @@ fn validate_plugin_target_arg<'a>(raw: &'a str, label: &str) -> Result<&'a str, 
             format!("{label} must not be empty"),
         ));
     }
-    if trimmed.contains(['\0', '\r', '\n']) {
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AgyLazyError::new(
             ErrorCode::ConfigInvalid,
             format!("{label} must not contain control characters"),
@@ -222,11 +262,31 @@ fn extract_pinned_matchers(pinned: &[String]) -> PinnedMatchers {
     }
 }
 
-fn strip_yaml_value(raw: &str) -> &str {
+fn strip_yaml_value(raw: &str) -> String {
     let v = raw.trim();
-    if let Some(quote) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        if let Some(end_idx) = v[1..].find(quote) {
-            return v[1..1 + end_idx].trim();
+    if v.is_empty() || v.starts_with('#') {
+        return String::new();
+    }
+    if let Some(rest) = v.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return out.trim().to_string();
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out.trim().to_string();
+    }
+    if let Some(rest) = v.strip_prefix('"') {
+        if let Some(end_idx) = rest.find('"') {
+            return rest[..end_idx].trim().to_string();
         }
     }
     let without_comment = match (v.find(" #"), v.find("\t#")) {
@@ -240,6 +300,7 @@ fn strip_yaml_value(raw: &str) -> &str {
         .trim_matches('"')
         .trim_matches('\'')
         .trim()
+        .to_string()
 }
 
 fn read_skill_frontmatter_name_fast(skill_dir: &Path) -> Option<String> {
@@ -261,7 +322,7 @@ fn read_skill_frontmatter_name_fast(skill_dir: &Path) -> Option<String> {
             if k.trim() == "name" {
                 let val = strip_yaml_value(v);
                 if !val.is_empty() {
-                    return Some(val.to_string());
+                    return Some(val);
                 }
             }
         }
@@ -459,9 +520,9 @@ fn placeholder_meta_server() -> McpServerConfig {
     }
 }
 
-/// True `< 100ms` zero-spawn, zero-hydration drift detector.
-/// Never invokes `agy plugin list --json`, never hydrates vault blobs, and never builds
-/// BM25F/TDWA vectors or Lua VMs.
+/// Fast zero-mutation, zero-hydration drift detector.
+/// Strictly zero-spawn under default `capabilities_only` (falls back to `agy plugin list --json`
+/// only under `official_marketplace_policy = "all"` when local marketplace metadata is missing).
 pub(crate) fn run_plugin_status_fast(
     workspace: &Path,
     explicit_config: Option<PathBuf>,
@@ -490,21 +551,19 @@ pub(crate) fn run_plugin_status_fast(
         && use_external_meta
         && plugin_capabilities.iter().any(|c| c.marketplace.is_none())
     {
-        for (name, meta) in load_agy_plugin_metadata() {
-            external_meta.insert(name, meta);
-        }
+        merge_external_meta_nondestructive(&mut external_meta, load_agy_plugin_metadata());
         plugin_capabilities = scan_plugin_capabilities(&config_root, &external_meta)?;
     }
     let config_disabled_lower: BTreeSet<String> = read_disabled_plugins_from_config(&config_root)
         .into_iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| plugin_name_key(&s))
         .collect();
     let inv_disabled_lower: BTreeSet<String> = inv_opt
         .as_ref()
         .map(|inv| {
             inv.disabled_plugins
                 .iter()
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| plugin_name_key(s))
                 .collect()
         })
         .unwrap_or_default();
@@ -513,9 +572,9 @@ pub(crate) fn run_plugin_status_fast(
         .iter()
         .map(|c| c.plugin_name.clone())
         .filter(|name| {
-            let lower = name.to_ascii_lowercase();
+            let p_key = plugin_name_key(name);
             !name.eq_ignore_ascii_case("agy-lazy")
-                && !(config_disabled_lower.contains(&lower) && !inv_disabled_lower.contains(&lower))
+                && !(config_disabled_lower.contains(&p_key) && !inv_disabled_lower.contains(&p_key))
         })
         .collect();
 
@@ -533,7 +592,7 @@ pub(crate) fn run_plugin_status_fast(
         .protection
         .proxy_plugin_mcp_exclude
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| plugin_name_key(s.trim()))
         .collect();
     let ignore_servers: BTreeSet<&str> = config
         .mcp_proxy
@@ -571,7 +630,7 @@ pub(crate) fn run_plugin_status_fast(
             if !meta.file_type().is_dir() {
                 continue;
             }
-            let lower = plugin_name.to_ascii_lowercase();
+            let lower = plugin_name_key(plugin_name);
             if config_disabled_lower.contains(&lower) || is_plugin_manifest_disabled(&plugin_dir) {
                 continue;
             }
@@ -668,7 +727,7 @@ pub(crate) fn run_plugin_status_fast(
         .disable_plugins
         .iter()
         .filter(|name| {
-            let lower = name.to_ascii_lowercase();
+            let lower = plugin_name_key(name);
             !inv_disabled_lower.contains(&lower) && !config_disabled_lower.contains(&lower)
         })
         .cloned()
@@ -676,7 +735,7 @@ pub(crate) fn run_plugin_status_fast(
     let disabling_lower: BTreeSet<String> = evaluation
         .disable_plugins
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| plugin_name_key(s))
         .collect();
 
     // Direct skills (matches `sync` / `dry_run_sync`: vaults all discovered direct skills).
@@ -701,7 +760,7 @@ pub(crate) fn run_plugin_status_fast(
             &config.adapter.protection.vault_plugin_skills_exclude,
         )
         .into_iter()
-        .filter(|t| !disabling_lower.contains(&t.plugin_name.to_ascii_lowercase()))
+        .filter(|t| !disabling_lower.contains(&plugin_name_key(&t.plugin_name)))
         .filter(|t| {
             let p_lower = t.plugin_name.to_ascii_lowercase();
             if pinned.plugin_wildcards.contains(&p_lower) {
@@ -730,24 +789,7 @@ pub(crate) fn run_plugin_status_fast(
                     }
                     true
                 }
-                None => {
-                    if pinned.plugin_skills.iter().any(|(p, _)| p == &p_lower) {
-                        return false;
-                    }
-                    let sdir = config_root
-                        .join("plugins")
-                        .join(&t.plugin_name)
-                        .join("skills");
-                    if let Some(fm_name) = read_skill_frontmatter_name_fast(&sdir) {
-                        if pinned
-                            .plugin_skills
-                            .contains(&(p_lower, fm_name.to_ascii_lowercase()))
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                }
+                None => !pinned.plugin_skills.iter().any(|(p, _)| p == &p_lower),
             }
         })
         .map(|t| match t.skill_dir {
@@ -767,7 +809,7 @@ pub(crate) fn run_plugin_status_fast(
             &config.adapter.protection.demote_plugin_rules_exclude,
         )
         .into_iter()
-        .filter(|t| !disabling_lower.contains(&t.plugin_name.to_ascii_lowercase()))
+        .filter(|t| !disabling_lower.contains(&plugin_name_key(&t.plugin_name)))
         .map(|t| t.rel_path)
         .collect()
     } else {
@@ -833,8 +875,8 @@ pub(crate) fn run_plugin_status_fast(
 
     if config.adapter.protection.proxy_plugin_mcp_servers {
         for (srv_name, (plugin_name, srv_cfg)) in live_server_to_plugin {
-            if plugins_with_auth.contains(&plugin_name.to_ascii_lowercase())
-                || disabling_lower.contains(&plugin_name.to_ascii_lowercase())
+            if plugins_with_auth.contains(&plugin_name_key(&plugin_name))
+                || disabling_lower.contains(&plugin_name_key(&plugin_name))
                 || hard_blocked_servers.contains(srv_name.as_str())
                 || pinned_servers.contains(srv_name.as_str())
                 || protected_server_names.contains(srv_name.as_str())
@@ -1117,14 +1159,14 @@ pub(crate) fn run_plugin_list(
         .collect();
     let config_disabled: BTreeSet<String> = read_disabled_plugins_from_config(&resolved_root)
         .into_iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| plugin_name_key(&s))
         .collect();
     let inv_disabled: BTreeSet<String> = inv_opt
         .as_ref()
         .map(|inv| {
             inv.disabled_plugins
                 .iter()
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| plugin_name_key(s))
                 .collect()
         })
         .unwrap_or_default();
@@ -1134,7 +1176,7 @@ pub(crate) fn run_plugin_list(
             inv.vaulted_skills
                 .iter()
                 .filter_map(|v| extract_plugin_from_rel_path(&v.source_rel_path))
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| plugin_name_key(&s))
                 .collect()
         })
         .unwrap_or_default();
@@ -1144,14 +1186,14 @@ pub(crate) fn run_plugin_list(
             s.entries
                 .iter()
                 .filter_map(|e| extract_plugin_from_rel_path(&e.relative_path))
-                .map(|p| p.to_ascii_lowercase())
+                .map(|p| plugin_name_key(&p))
                 .collect()
         })
         .unwrap_or_default();
     let unabsorbed_set: BTreeSet<String> = drift
         .unabsorbed_plugins
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| plugin_name_key(s))
         .collect();
 
     let mut plugin_names = BTreeSet::new();
@@ -1172,7 +1214,7 @@ pub(crate) fn run_plugin_list(
     let mut plugins = Vec::with_capacity(plugin_names.len());
     for name in plugin_names {
         let plugin_dir = plugins_dir.join(&name);
-        let lower = name.to_ascii_lowercase();
+        let lower = plugin_name_key(&name);
         let disabled_in_cfg = config_disabled.contains(&lower);
         let manifest_disabled = is_plugin_manifest_disabled(&plugin_dir);
         let state = if name.eq_ignore_ascii_case("agy-lazy") {
@@ -1812,5 +1854,41 @@ mod tests {
             read_skill_frontmatter_name_fast(&test_skill).as_deref(),
             Some("real-name")
         );
+
+        // RC16 polish checks: control chars (\t, \x1b, \x7f), YAML comments/escaped quotes,
+        // and non-destructive external_meta merge.
+        for ctrl in ["a\tb", "a\x1bb", "a\x7fb"] {
+            assert_eq!(
+                validate_plugin_target_arg(ctrl, "plugin target")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ConfigInvalid
+            );
+        }
+        assert_eq!(strip_yaml_value("# comment only"), "");
+        assert_eq!(strip_yaml_value("'it''s-a-skill'"), "it's-a-skill");
+
+        let mut local_meta = BTreeMap::new();
+        local_meta.insert(
+            "official-plug".to_string(),
+            PluginExternalMeta {
+                marketplace: Some("antigravity-plugins-official".to_string()),
+                enabled: Some(true),
+            },
+        );
+        let mut remote_meta = BTreeMap::new();
+        remote_meta.insert(
+            "official-plug".to_string(),
+            PluginExternalMeta {
+                marketplace: None,
+                enabled: None,
+            },
+        );
+        merge_external_meta_nondestructive(&mut local_meta, remote_meta);
+        assert_eq!(
+            local_meta["official-plug"].marketplace.as_deref(),
+            Some("antigravity-plugins-official")
+        );
+        assert_eq!(local_meta["official-plug"].enabled, Some(true));
     }
 }

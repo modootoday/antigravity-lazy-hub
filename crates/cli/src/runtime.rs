@@ -1039,6 +1039,10 @@ fn resolve_vault_file(snapshot_dir: &Path, vault_rel_path: &str) -> Option<PathB
     if vault_rel_path.is_empty() || vault_rel_path.contains('\0') || vault_rel_path.contains(':') {
         return None;
     }
+    let norm = vault_rel_path.replace('\\', "/");
+    if !norm.starts_with("vault/blobs/") {
+        return None;
+    }
     let rel = Path::new(vault_rel_path);
     if rel.is_absolute() {
         return None;
@@ -1337,6 +1341,13 @@ mod tests {
         let evil_sha = sha256_hex(evil_bytes);
         fs::write(outside_dir.join("SKILL.md"), evil_bytes).unwrap();
 
+        let legacy_dir = snapshot_dir.join("vault").join("skills").join("legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_bytes =
+            b"---\nname: legacy-skill\ndescription: Pre-rc9 legacy copy.\n---\n\n# Legacy\n";
+        let legacy_sha = sha256_hex(legacy_bytes);
+        fs::write(legacy_dir.join("SKILL.md"), legacy_bytes).unwrap();
+
         let now = Utc::now();
         let manifest = SnapshotManifest {
             version: SNAPSHOT_MANIFEST_VERSION,
@@ -1371,6 +1382,13 @@ mod tests {
                     vault_rel_path: "../outside/SKILL.md".to_string(),
                     sha256: evil_sha.clone(),
                     size_bytes: evil_bytes.len() as u64,
+                    backed_up_at: now,
+                },
+                VaultSnapshotEntry {
+                    relative_path: "skills/legacy/SKILL.md".to_string(),
+                    vault_rel_path: "vault/skills/legacy/SKILL.md".to_string(),
+                    sha256: legacy_sha.clone(),
+                    size_bytes: legacy_bytes.len() as u64,
                     backed_up_at: now,
                 },
             ],
@@ -1429,6 +1447,15 @@ mod tests {
                     vault_rel_path: "../outside".to_string(),
                     file_count: 1,
                     sha256: evil_sha,
+                },
+                VaultedSkillEntry {
+                    dir_name: "legacy".to_string(),
+                    name: "legacy-skill".to_string(),
+                    description: "Pre-rc9 legacy copy.".to_string(),
+                    source_rel_path: "skills/legacy".to_string(),
+                    vault_rel_path: "vault/skills/legacy".to_string(),
+                    file_count: 1,
+                    sha256: legacy_sha,
                 },
             ],
             vaulted_links: vec![],
