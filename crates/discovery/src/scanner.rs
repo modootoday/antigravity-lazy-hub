@@ -1,11 +1,12 @@
 use crate::cache::{cache_scope_for_source, current_unix_ms, CacheLookup, SchemaCache};
 use crate::capabilities::{
-    is_plugin_manifest_disabled, read_disabled_plugins_from_config,
+    is_plugin_manifest_disabled, is_symlink_or_reparse_point, read_disabled_plugins_from_config,
     strip_partial_auth_overlay_entries_json, PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
-    parse_mcp_config_detailed, parse_plugins_manifest, parse_skills_manifest, ManifestFilter,
+    normalize_manifest_path, parse_mcp_config_detailed, parse_plugins_manifest,
+    parse_skills_manifest, ManifestFilter,
 };
 use agy_lazy_contracts::{
     AgyLazyError, CatalogDiscoveryPort, DiscoveryBundle, DiscoveryConfig, ManagedInventory,
@@ -13,9 +14,14 @@ use agy_lazy_contracts::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+const MAX_SKILL_WALK_DEPTH: usize = 6;
+const EXECUTABLE_SCRIPT_EXTENSIONS: &[&str] = &[
+    "py", "sh", "ps1", "cmd", "bat", "mjs", "js", "ts", "rb", "exe",
+];
 
 /// Configuration for `AntigravityDiscovery`.
 #[derive(Debug, Clone)]
@@ -100,8 +106,13 @@ impl AntigravityDiscovery {
         for dir_str in &self.options.config.extra_skill_dirs {
             let dir = PathBuf::from(dir_str);
             if dir.is_dir() {
-                let skills =
-                    scan_skill_dir_or_root(&dir, "extra", None, &ManifestFilter::default())?;
+                let skills = scan_skill_dir_or_root(
+                    &dir,
+                    "extra",
+                    None,
+                    &ManifestFilter::default(),
+                    "extra",
+                )?;
                 for skill in skills {
                     if seen_skills.insert(skill.id.clone()) {
                         bundle.skills.push(skill);
@@ -197,18 +208,51 @@ impl AntigravityDiscovery {
         // 2. Direct scope skills/
         let skills_dir = scope_dir.join("skills");
         if skills_dir.is_dir() {
-            for skill in scan_skills_parent(&skills_dir, scope_label, None, &skills_filter)? {
+            for skill in
+                scan_skills_parent(&skills_dir, scope_label, None, &skills_filter, "skills")?
+            {
                 if seen_skills.insert(skill.id.clone()) {
                     bundle.skills.push(skill);
                 }
             }
         }
 
-        // Extra skill paths declared in skills.json
+        // Extra skill paths declared in skills.json (paths without scoped rules, plus non-standard scoped_rules)
+        let mut scanned_extra_skill_paths: BTreeSet<String> = BTreeSet::new();
         for rel_or_abs in &skills_filter.paths {
+            let norm = normalize_manifest_path(rel_or_abs);
+            if norm == "skills" || !scanned_extra_skill_paths.insert(norm.clone()) {
+                continue;
+            }
             let target = resolve_declared_path(scope_dir, rel_or_abs);
             if target.is_dir() {
-                for skill in scan_skill_dir_or_root(&target, scope_label, None, &skills_filter)? {
+                for skill in
+                    scan_skill_dir_or_root(&target, scope_label, None, &skills_filter, &norm)?
+                {
+                    if seen_skills.insert(skill.id.clone()) {
+                        bundle.skills.push(skill);
+                    }
+                }
+            }
+        }
+        for rule in &skills_filter.scoped_rules {
+            let is_plugin_skills =
+                rule.base_path.starts_with("plugins/") && rule.base_path.ends_with("/skills");
+            if rule.base_path == "skills"
+                || is_plugin_skills
+                || !scanned_extra_skill_paths.insert(rule.base_path.clone())
+            {
+                continue;
+            }
+            let target = resolve_declared_path(scope_dir, &rule.base_path);
+            if target.is_dir() {
+                for skill in scan_skill_dir_or_root(
+                    &target,
+                    scope_label,
+                    None,
+                    &skills_filter,
+                    &rule.base_path,
+                )? {
                     if seen_skills.insert(skill.id.clone()) {
                         bundle.skills.push(skill);
                     }
@@ -219,15 +263,25 @@ impl AntigravityDiscovery {
         // 3. Scope plugins/
         let config_disabled = read_disabled_plugins_from_config(scope_dir);
         let mut plugin_roots: Vec<PathBuf> = Vec::new();
+        let mut seen_plugin_roots: BTreeSet<PathBuf> = BTreeSet::new();
         let plugins_dir = scope_dir.join("plugins");
         if plugins_dir.is_dir() {
             for entry in sorted_subdirectories(&plugins_dir)? {
-                plugin_roots.push(entry);
+                if seen_plugin_roots.insert(entry.clone()) {
+                    plugin_roots.push(entry);
+                }
             }
         }
         for rel_or_abs in &plugins_filter.paths {
+            let norm = normalize_manifest_path(rel_or_abs);
+            if norm == "plugins" {
+                continue;
+            }
             let target = resolve_declared_path(scope_dir, rel_or_abs);
-            if target.is_dir() {
+            if target == plugins_dir {
+                continue;
+            }
+            if target.is_dir() && seen_plugin_roots.insert(target.clone()) {
                 plugin_roots.push(target);
             }
         }
@@ -236,7 +290,7 @@ impl AntigravityDiscovery {
             let Some(plugin_name) = plugin_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !plugins_filter.allows(plugin_name, None) {
+            if !plugins_filter.allows_for_path("plugins", plugin_name, None) {
                 continue;
             }
             if config_disabled.iter().any(|d| {
@@ -250,11 +304,13 @@ impl AntigravityDiscovery {
 
             let plugin_skills_dir = plugin_dir.join("skills");
             if plugin_skills_dir.is_dir() {
+                let plugin_skills_base = format!("plugins/{plugin_name}/skills");
                 for skill in scan_skills_parent(
                     &plugin_skills_dir,
                     &plugin_source,
                     Some(plugin_name),
                     &skills_filter,
+                    &plugin_skills_base,
                 )? {
                     if seen_skills.insert(skill.id.clone()) {
                         bundle.skills.push(skill);
@@ -453,11 +509,12 @@ fn scan_skill_dir_or_root(
     source: &str,
     plugin_name: Option<&str>,
     filter: &ManifestFilter,
+    base_path: &str,
 ) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
     if dir.join("SKILL.md").is_file() {
         match load_skill_from_dir(dir, source, plugin_name) {
             Ok(skill) => {
-                if filter.allows(&skill.name, Some(&skill.id)) {
+                if filter.allows_for_path(base_path, &skill.name, Some(&skill.id)) {
                     return Ok(vec![skill]);
                 }
                 return Ok(Vec::new());
@@ -472,7 +529,7 @@ fn scan_skill_dir_or_root(
             }
         }
     }
-    scan_skills_parent(dir, source, plugin_name, filter)
+    scan_skills_parent(dir, source, plugin_name, filter, base_path)
 }
 
 fn scan_skills_parent(
@@ -480,6 +537,7 @@ fn scan_skills_parent(
     source: &str,
     plugin_name: Option<&str>,
     filter: &ManifestFilter,
+    base_path: &str,
 ) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
     let mut skills = Vec::new();
     // Support flat-root plugin skills directory (e.g. `plugins/android-cli-plugin/skills/SKILL.md`)
@@ -487,7 +545,7 @@ fn scan_skills_parent(
     if parent_dir.join("SKILL.md").is_file() {
         match load_skill_from_dir(parent_dir, source, plugin_name) {
             Ok(skill) => {
-                if filter.allows(&skill.name, Some(&skill.id)) {
+                if filter.allows_for_path(base_path, &skill.name, Some(&skill.id)) {
                     skills.push(skill);
                 }
             }
@@ -504,9 +562,15 @@ fn scan_skills_parent(
         if !subdir.join("SKILL.md").is_file() {
             continue;
         }
+        let folder_name = subdir.file_name().and_then(|n| n.to_str());
         match load_skill_from_dir(&subdir, source, plugin_name) {
             Ok(skill) => {
-                if filter.allows(&skill.name, Some(&skill.id)) {
+                let allowed_by_name =
+                    filter.allows_for_path(base_path, &skill.name, Some(&skill.id));
+                let allowed_by_folder = folder_name.is_some_and(|f| {
+                    f != skill.name && filter.allows_for_path(base_path, f, Some(&skill.id))
+                });
+                if allowed_by_name || allowed_by_folder {
                     skills.push(skill);
                 }
             }
@@ -570,13 +634,14 @@ fn load_skill_from_dir(
 }
 
 fn list_references(skill_dir: &Path) -> Result<Vec<String>, AgyLazyError> {
-    let refs_dir = skill_dir.join("references");
-    if !refs_dir.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(skill_dir) else {
+        return Ok(Vec::new());
+    };
+    if !root_meta.file_type().is_dir() || is_symlink_or_reparse_point(&root_meta) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut visited = HashSet::new();
-    collect_files_recursive(&refs_dir, skill_dir, &mut visited, &mut out)?;
+    collect_files_recursive(skill_dir, skill_dir, 0, &mut out)?;
     out.sort();
     Ok(out)
 }
@@ -584,13 +649,9 @@ fn list_references(skill_dir: &Path) -> Result<Vec<String>, AgyLazyError> {
 fn collect_files_recursive(
     current: &Path,
     skill_root: &Path,
-    visited: &mut HashSet<PathBuf>,
+    current_depth: usize,
     out: &mut Vec<String>,
 ) -> Result<(), AgyLazyError> {
-    let canonical = fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
-    if !visited.insert(canonical) {
-        return Ok(());
-    }
     let entries = fs::read_dir(current)
         .map_err(|err| parse_err(format!("failed to read '{}': {err}", current.display())))?;
     for entry_res in entries {
@@ -598,9 +659,29 @@ fn collect_files_recursive(
             parse_err(format!("failed to iterate '{}': {err}", current.display()))
         })?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_files_recursive(&path, skill_root, visited, out)?;
-        } else if path.is_file() {
+        let entry_depth = current_depth + 1;
+        if entry_depth > MAX_SKILL_WALK_DEPTH {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.file_type().is_dir() {
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if entry_depth < MAX_SKILL_WALK_DEPTH {
+                collect_files_recursive(&path, skill_root, entry_depth, out)?;
+            }
+        } else if meta.file_type().is_file() {
+            if name_str.eq_ignore_ascii_case("SKILL.md") {
+                continue;
+            }
             if let Ok(rel) = path.strip_prefix(skill_root) {
                 let normalized = rel
                     .components()
@@ -614,21 +695,80 @@ fn collect_files_recursive(
     Ok(())
 }
 
+/// Returns `true` if `skill_dir` contains any regular file under a `scripts/` path segment
+/// (case-insensitive) or with an executable script extension (`.py`, `.sh`, `.ps1`, `.cmd`,
+/// `.bat`, `.mjs`, `.js`, `.ts`, `.rb`, `.exe`), skipping symlinks/reparse points and hidden
+/// directories up to max depth 6.
+pub fn dir_has_executable_scripts(skill_dir: &Path) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(skill_dir) else {
+        return false;
+    };
+    if !root_meta.file_type().is_dir() || is_symlink_or_reparse_point(&root_meta) {
+        return false;
+    }
+    walk_has_executable_scripts(skill_dir, 0, false)
+}
+
+fn walk_has_executable_scripts(current: &Path, current_depth: usize, in_scripts_dir: bool) -> bool {
+    let Ok(entries) = fs::read_dir(current) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let entry_depth = current_depth + 1;
+        if entry_depth > MAX_SKILL_WALK_DEPTH {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.file_type().is_dir() {
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let child_in_scripts = in_scripts_dir || name_str.eq_ignore_ascii_case("scripts");
+            if entry_depth < MAX_SKILL_WALK_DEPTH
+                && walk_has_executable_scripts(&path, entry_depth, child_in_scripts)
+            {
+                return true;
+            }
+        } else if meta.file_type().is_file() {
+            if in_scripts_dir {
+                return true;
+            }
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if EXECUTABLE_SCRIPT_EXTENSIONS
+                    .iter()
+                    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn sorted_subdirectories(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
     let mut dirs = Vec::new();
-    let mut visited = HashSet::new();
     let entries = fs::read_dir(parent)
         .map_err(|err| parse_err(format!("failed to read '{}': {err}", parent.display())))?;
     for entry_res in entries {
         let entry = entry_res
             .map_err(|err| parse_err(format!("failed to iterate '{}': {err}", parent.display())))?;
         let path = entry.path();
-        if path.is_dir() {
-            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if visited.insert(canonical) {
-                dirs.push(path);
-            }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || is_symlink_or_reparse_point(&meta) {
+            continue;
         }
+        dirs.push(path);
     }
     dirs.sort();
     Ok(dirs)

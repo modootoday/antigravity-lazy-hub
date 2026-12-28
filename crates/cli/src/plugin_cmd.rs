@@ -740,7 +740,10 @@ pub(crate) fn run_plugin_status_fast(
 
     // Direct skills (matches `sync` / `dry_run_sync`: vaults all discovered direct skills).
     let new_vault_skills: Vec<String> = if config.adapter.protection.vault_direct_skills {
-        discover_direct_skill_dirs(&config_root)
+        discover_direct_skill_dirs(
+            &config_root,
+            config.adapter.protection.protect_executable_skills,
+        )
     } else {
         Vec::new()
     };
@@ -758,6 +761,7 @@ pub(crate) fn run_plugin_status_fast(
             &config_root,
             &active_candidates,
             &config.adapter.protection.vault_plugin_skills_exclude,
+            config.adapter.protection.protect_executable_skills,
         )
         .into_iter()
         .filter(|t| !disabling_lower.contains(&plugin_name_key(&t.plugin_name)))
@@ -995,7 +999,10 @@ async fn absorb_after_plugin_change(
     let mut indexed = false;
     let mut failed_servers = Vec::new();
     if !no_index {
-        let summary = commands::run_index(&app, None, false, None, config_root.as_deref()).await?;
+        let allowed =
+            commands::compute_sync_index_allowed_servers(&app, scope, config_root.clone())?;
+        let summary =
+            commands::run_index(&app, None, false, Some(&allowed), config_root.as_deref()).await?;
         indexed = true;
         failed_servers = summary.failed_servers;
         app = AppRuntime::load_with_overrides(workspace, explicit_config, None, global_override)?;

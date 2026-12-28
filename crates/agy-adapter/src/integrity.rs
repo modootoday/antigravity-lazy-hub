@@ -39,14 +39,14 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Returns a platform-appropriate dedup/lookup key for relative paths.
-/// Case-insensitive on Windows (NTFS); case-preserving on POSIX.
+/// Case-insensitive on Windows and macOS; case-preserving on Linux.
 pub(crate) fn path_map_key(path: &str) -> String {
     let norm = path.replace('\\', "/");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         norm.to_ascii_lowercase()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         norm
     }
@@ -107,7 +107,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
     for entry in &manifest.entries {
         validate_safe_relative_path(&entry.relative_path, "relative_path")?;
 
-        let norm_rel = entry.relative_path.replace('\\', "/").to_ascii_lowercase();
+        let norm_rel = path_map_key(&entry.relative_path);
         if !seen_rel.insert(norm_rel) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -120,7 +120,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
 
         if let Some(backup) = entry.backup_file.as_deref() {
             validate_safe_backup_filename(backup)?;
-            let norm_backup = backup.to_ascii_lowercase();
+            let norm_backup = path_map_key(backup);
             if !seen_backups.insert(norm_backup) {
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
@@ -146,12 +146,12 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
             ));
         }
 
-        let norm_dst = path_map_key(&vault_entry.vault_rel_path);
-        if !norm_dst.starts_with("vault/blobs/") {
+        let expected_vault_rel = format!("vault/blobs/{}", vault_entry.sha256);
+        if vault_entry.vault_rel_path != expected_vault_rel {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
-                    "vault_entries.vault_rel_path must be content-addressed under 'vault/blobs/': '{}'",
+                    "vault_entries.vault_rel_path '{}' must match content-addressed path '{expected_vault_rel}'",
                     vault_entry.vault_rel_path
                 ),
             ));
@@ -163,7 +163,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         link.validate()?;
         reject_normalized_device_prefix(&link.relative_path, "vault_links.relative_path")?;
         reject_normalized_device_prefix(&link.target_path, "vault_links.target_path")?;
-        let norm_link = link.relative_path.replace('\\', "/").to_ascii_lowercase();
+        let norm_link = path_map_key(&link.relative_path);
         if !seen_vault_links.insert(norm_link.clone()) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -174,10 +174,10 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
             ));
         }
         let link_prefix = format!("{norm_link}/");
-        if seen_vault_rel.iter().any(|v| {
-            let vl = v.to_ascii_lowercase();
-            vl == norm_link || vl.starts_with(&link_prefix)
-        }) {
+        if seen_vault_rel
+            .iter()
+            .any(|v| v == &norm_link || v.starts_with(&link_prefix))
+        {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(

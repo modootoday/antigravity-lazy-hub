@@ -317,6 +317,7 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
             id: "mcp:gh:pr".to_string(),
             include_examples: false,
             max_chars: 4096,
+            resource: None,
         })
         .expect("inspect without examples");
     assert!(!without_examples.truncated);
@@ -332,6 +333,7 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
             id: "mcp:gh:pr".to_string(),
             include_examples: true,
             max_chars: 4096,
+            resource: None,
         })
         .expect("inspect with examples");
     assert!(with_examples.input_schema.unwrap().contains_key("examples"));
@@ -342,6 +344,7 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
             id: "mcp:gh:pr".to_string(),
             include_examples: true,
             max_chars: 256,
+            resource: None,
         })
         .expect("inspect truncated");
     assert!(truncated.truncated);
@@ -368,6 +371,7 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
             id: "skill:huge".to_string(),
             include_examples: false,
             max_chars: 256,
+            resource: None,
         })
         .expect("inspect skill");
     assert!(skill_out.truncated);
@@ -382,6 +386,7 @@ fn inspect_honors_include_examples_and_max_chars_truncation() {
             id: "missing".to_string(),
             include_examples: false,
             max_chars: 512,
+            resource: None,
         })
         .is_none());
 }

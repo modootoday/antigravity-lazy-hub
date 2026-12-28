@@ -16,6 +16,8 @@ pub enum ErrorCode {
     RouterConcurrencyLimit,
     #[serde(rename = "AGY_LAZY_ROUTER_TRANSPORT_ERROR")]
     RouterTransportError,
+    #[serde(rename = "AGY_LAZY_ROUTER_TOOL_ERROR")]
+    RouterToolError,
     #[serde(rename = "AGY_LAZY_POLICY_DENIED")]
     PolicyDenied,
     #[serde(rename = "AGY_LAZY_POLICY_SANDBOX_ERROR")]
@@ -35,12 +37,13 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::RouterNotFound,
         Self::RouterTimeout,
         Self::RouterSpawnFailed,
         Self::RouterConcurrencyLimit,
         Self::RouterTransportError,
+        Self::RouterToolError,
         Self::PolicyDenied,
         Self::PolicySandboxError,
         Self::SchemaInvalid,
@@ -58,6 +61,7 @@ impl ErrorCode {
             Self::RouterSpawnFailed => "AGY_LAZY_ROUTER_SPAWN_FAILED",
             Self::RouterConcurrencyLimit => "AGY_LAZY_ROUTER_CONCURRENCY_LIMIT",
             Self::RouterTransportError => "AGY_LAZY_ROUTER_TRANSPORT_ERROR",
+            Self::RouterToolError => "AGY_LAZY_ROUTER_TOOL_ERROR",
             Self::PolicyDenied => "AGY_LAZY_POLICY_DENIED",
             Self::PolicySandboxError => "AGY_LAZY_POLICY_SANDBOX_ERROR",
             Self::SchemaInvalid => "AGY_LAZY_SCHEMA_INVALID",

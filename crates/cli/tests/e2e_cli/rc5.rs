@@ -46,12 +46,28 @@ fn cmd_with_fake_home(workspace: &Path, config_path: Option<&Path>, fake_home: &
     let mut cmd = Command::new(AGY_LAZY_BIN);
     cmd.env("HOME", fake_home)
         .env("USERPROFILE", fake_home)
+        .env(
+            "AGY_LAZY_TRUST_FILE",
+            fake_home.join(".agy-lazy-trust.json"),
+        )
         .arg("--workspace")
         .arg(workspace);
     if let Some(cfg) = config_path {
         cmd.arg("--config").arg(cfg);
     }
     cmd
+}
+
+fn trust_workspace_with_fake_home(workspace: &Path, fake_home: &Path) {
+    let out = cmd_with_fake_home(workspace, None, fake_home)
+        .arg("trust")
+        .output()
+        .expect("trust workspace with fake home");
+    assert!(
+        out.status.success(),
+        "trust workspace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn spawn_serve(workspace: &Path, config_path: Option<&Path>, fake_home: &Path) -> McpSession {
@@ -615,6 +631,7 @@ fn test_lazy_find_include_schema_synonyms_typo_and_latency() {
     let spawn_log = workspace.join("find_bench_spawns.log");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::create_dir_all(&cache_dir).unwrap();
+    trust_workspace_with_fake_home(&workspace, &fake_home);
 
     let server = write_rc5_mock_server_config(&agents_dir, "bench-srv", &spawn_log);
     let mut tools = Vec::with_capacity(205);
@@ -859,6 +876,7 @@ fn test_output_guard_lua_pipeline_and_sandbox_rejection() {
     let spawn_log = workspace.join("rc5_call_spawns.log");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::create_dir_all(&cache_dir).unwrap();
+    trust_workspace_with_fake_home(&workspace, &fake_home);
 
     let server = write_rc5_mock_server_config(&agents_dir, "rc5-mock", &spawn_log);
     let tools = vec![

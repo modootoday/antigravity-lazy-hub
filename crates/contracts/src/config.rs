@@ -265,6 +265,8 @@ pub struct AdapterProtectionConfig {
     pub vault_links: bool,
     #[serde(default = "default_true")]
     pub vault_plugin_skills: bool,
+    #[serde(default = "default_true")]
+    pub protect_executable_skills: bool,
     #[serde(default)]
     pub vault_plugin_skills_exclude: Vec<String>,
     #[serde(default = "default_true")]
@@ -289,6 +291,7 @@ impl Default for AdapterProtectionConfig {
             vault_direct_skills: true,
             vault_links: true,
             vault_plugin_skills: true,
+            protect_executable_skills: true,
             vault_plugin_skills_exclude: Vec::new(),
             demote_plugin_rules: true,
             demote_plugin_rules_exclude: Vec::new(),

@@ -2,7 +2,7 @@ use crate::frontmatter::parse_err;
 use agy_lazy_contracts::{AgyLazyError, McpServerConfig, McpTransportKind};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Parsed MCP server entry along with whether it carries OAuth/managed MCP markers.
@@ -10,6 +10,14 @@ use std::path::Path;
 pub struct ParsedMcpServer {
     pub config: McpServerConfig,
     pub oauth_managed: bool,
+}
+
+/// Scoped filter rule parsed from an `entries[]` object in `skills.json` or `plugins.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestScopedRule {
+    pub base_path: String,
+    pub include_only: Option<Vec<String>>,
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Filter rules parsed from `skills.json` or `plugins.json`.
@@ -20,16 +28,22 @@ pub struct ManifestFilter {
     pub include_only: Option<Vec<String>>,
     pub exclude: Vec<String>,
     pub paths: Vec<String>,
+    pub scoped_rules: Vec<ManifestScopedRule>,
+    pub disabled_paths: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-struct RawManifestEntry {
+pub struct RawManifestEntry {
     #[serde(default)]
-    name: Option<String>,
+    pub name: Option<String>,
     #[serde(default)]
-    path: Option<String>,
+    pub path: Option<String>,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub include_only: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -46,10 +60,29 @@ struct RawManifestFilter {
     entries: Vec<RawManifestEntry>,
 }
 
+pub(crate) fn normalize_manifest_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let without_dot = replaced.strip_prefix("./").unwrap_or(&replaced);
+    let trimmed = without_dot.trim_end_matches('/');
+    if trimmed.is_empty() {
+        ".".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn entry_matches_list(list: &[String], name: &str, id: Option<&str>) -> bool {
+    list.iter()
+        .any(|item| item == name || id.is_some_and(|full_id| item == full_id))
+}
+
 impl From<RawManifestFilter> for ManifestFilter {
     fn from(raw: RawManifestFilter) -> Self {
+        let mut include_only = raw.include_only;
         let mut exclude = raw.exclude;
         let mut paths = raw.paths;
+        let mut scoped_rules: Vec<ManifestScopedRule> = Vec::new();
+        let mut disabled_paths: BTreeSet<String> = BTreeSet::new();
 
         for entry in raw.entries {
             let name = entry
@@ -70,7 +103,43 @@ impl From<RawManifestFilter> for ManifestFilter {
                     }
                 }
                 if let Some(p) = path {
-                    paths.retain(|existing| existing != p);
+                    let norm_p = normalize_manifest_path(p);
+                    paths.retain(|existing| {
+                        existing != p && normalize_manifest_path(existing) != norm_p
+                    });
+                    scoped_rules.retain(|rule| rule.base_path != norm_p);
+                    disabled_paths.insert(norm_p);
+                }
+                continue;
+            }
+
+            if entry.include_only.is_some() || entry.exclude.is_some() {
+                if let Some(p) = path {
+                    scoped_rules.push(ManifestScopedRule {
+                        base_path: normalize_manifest_path(p),
+                        include_only: entry.include_only,
+                        exclude: entry.exclude,
+                    });
+                } else {
+                    if let Some(entry_excl) = entry.exclude {
+                        for item in entry_excl {
+                            if !exclude.iter().any(|e| e == &item) {
+                                exclude.push(item);
+                            }
+                        }
+                    }
+                    if let Some(entry_only) = entry.include_only {
+                        match include_only {
+                            Some(ref mut existing) => {
+                                for item in entry_only {
+                                    if !existing.iter().any(|e| e == &item) {
+                                        existing.push(item);
+                                    }
+                                }
+                            }
+                            None => include_only = Some(entry_only),
+                        }
+                    }
                 }
             } else if let Some(p) = path {
                 if !paths.iter().any(|existing| existing == p) {
@@ -81,15 +150,18 @@ impl From<RawManifestFilter> for ManifestFilter {
 
         Self {
             enabled: raw.enabled,
-            include_only: raw.include_only,
+            include_only,
             exclude,
             paths,
+            scoped_rules,
+            disabled_paths,
         }
     }
 }
 
 impl ManifestFilter {
-    /// Returns `true` when an entry matching `name` (or optional canonical `id`) is permitted.
+    /// Returns `true` when an entry matching `name` (or optional canonical `id`) is permitted
+    /// by top-level rules.
     ///
     /// Precedence:
     /// 1. `enabled == Some(false)` denies all entries in this scope.
@@ -99,15 +171,46 @@ impl ManifestFilter {
         if self.enabled == Some(false) {
             return false;
         }
-        let matches = |list: &[String]| {
-            list.iter()
-                .any(|item| item == name || id.is_some_and(|full_id| item == full_id))
-        };
-        if matches(&self.exclude) {
+        if entry_matches_list(&self.exclude, name, id) {
             return false;
         }
         if let Some(ref only) = self.include_only {
-            return matches(only);
+            return entry_matches_list(only, name, id);
+        }
+        true
+    }
+
+    /// Returns `true` when an entry under `base_path` matching `name` (or optional canonical `id`)
+    /// is permitted by both top-level rules and any scoped `entries[]` rules for `base_path`.
+    pub fn allows_for_path(&self, base_path: &str, name: &str, id: Option<&str>) -> bool {
+        if !self.allows(name, id) {
+            return false;
+        }
+        let norm_base = normalize_manifest_path(base_path);
+        if self.disabled_paths.contains(&norm_base) {
+            return false;
+        }
+        let matching: Vec<&ManifestScopedRule> = self
+            .scoped_rules
+            .iter()
+            .filter(|rule| rule.base_path == norm_base)
+            .collect();
+        if matching.is_empty() {
+            return true;
+        }
+        for rule in &matching {
+            if let Some(ref excl) = rule.exclude {
+                if entry_matches_list(excl, name, id) {
+                    return false;
+                }
+            }
+        }
+        if matching.iter().any(|rule| rule.include_only.is_some()) {
+            return matching.iter().any(|rule| {
+                rule.include_only
+                    .as_ref()
+                    .is_some_and(|only| entry_matches_list(only, name, id))
+            });
         }
         true
     }

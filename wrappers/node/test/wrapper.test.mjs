@@ -17,7 +17,11 @@ import {
   buildReleaseAsset,
   resolveTarget,
 } from "../lib/platform.mjs";
-import { installStagedBinary } from "../bin/agy-lazy.mjs";
+import {
+  ensureBinary,
+  installStagedBinary,
+  isTrustedRegularStat,
+} from "../bin/agy-lazy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const nodeWrapperRoot = path.resolve(__dirname, "..");
@@ -316,4 +320,143 @@ test("installStagedBinary handles normal rename, race-identical SHA-256, and rac
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("wrapper ensureBinary rejects/re-downloads tampered cached binary and symlink cached binary", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-wrapper-cache-"));
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(nodeWrapperRoot, "package.json"), "utf8"),
+    );
+    const targetInfo = resolveTarget({
+      platform: process.platform,
+      arch: process.arch,
+    });
+    const asset = buildReleaseAsset(pkg.version, targetInfo);
+    const stageDir = path.join(tmpDir, "stage");
+    const innerDir = path.join(stageDir, asset.extractDirName);
+    await fsp.mkdir(innerDir, { recursive: true });
+    const payload = "wrapper-verified-binary";
+    await fsp.writeFile(path.join(innerDir, targetInfo.binaryName), payload);
+
+    const archivePath = path.join(tmpDir, asset.archiveName);
+    const tarArgs = targetInfo.isWindows
+      ? ["-a", "-cf", archivePath, "-C", stageDir, asset.extractDirName]
+      : ["-czf", archivePath, "-C", stageDir, asset.extractDirName];
+    const tarRes = spawnSync("tar", tarArgs, { encoding: "utf8" });
+    assert.equal(tarRes.status, 0, tarRes.stderr || tarRes.stdout);
+
+    const archiveBytes = await fsp.readFile(archivePath);
+    const sumsText = `${sha256Buffer(archiveBytes)}  ${asset.archiveName}\n`;
+    let fetches = 0;
+    const fetchImpl = async (url) => {
+      fetches += 1;
+      if (url === asset.checksumsUrl) {
+        return new Response(sumsText, { status: 200 });
+      }
+      if (url === asset.archiveUrl) {
+        return new Response(archiveBytes, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const cacheEnv =
+      process.platform === "win32"
+        ? { LOCALAPPDATA: path.join(tmpDir, "local") }
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg") };
+    const cacheBase =
+      process.platform === "win32"
+        ? path.join(cacheEnv.LOCALAPPDATA, "agy-lazy", "cache")
+        : process.platform === "darwin"
+          ? path.join(os.homedir(), "Library", "Caches", "agy-lazy")
+          : path.join(cacheEnv.XDG_CACHE_HOME, "agy-lazy");
+    const cachedBin = path.join(
+      cacheBase,
+      asset.tag,
+      targetInfo.target,
+      targetInfo.binaryName,
+    );
+    await fsp.mkdir(path.dirname(cachedBin), { recursive: true });
+    await fsp.writeFile(cachedBin, "tampered-bytes");
+    await fsp.writeFile(`${cachedBin}.sha256`, `${"b".repeat(64)}\n`);
+
+    const resolved1 = await ensureBinary({
+      env: cacheEnv,
+      version: pkg.version,
+      fetchImpl,
+    });
+    assert.equal(resolved1, cachedBin);
+    assert.equal(fetches, 2);
+    assert.equal(await fsp.readFile(cachedBin, "utf8"), payload);
+    assert.equal(
+      (await fsp.readFile(`${cachedBin}.sha256`, "utf8")).trim(),
+      sha256Buffer(Buffer.from(payload)),
+    );
+
+    // Cache hit does not re-fetch
+    const resolved2 = await ensureBinary({
+      env: cacheEnv,
+      version: pkg.version,
+      fetchImpl,
+    });
+    assert.equal(resolved2, cachedBin);
+    assert.equal(fetches, 2);
+
+    // Symlink cached binary is removed without touching target & re-downloaded
+    const targetFile = path.join(tmpDir, "target.bin");
+    await fsp.writeFile(targetFile, "untouched");
+    await fsp.rm(cachedBin, { force: true });
+    let symlinkCreated = false;
+    try {
+      await fsp.symlink(targetFile, cachedBin);
+      symlinkCreated = true;
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "ENOTSUP") {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      const resolved3 = await ensureBinary({
+        env: cacheEnv,
+        version: pkg.version,
+        fetchImpl,
+      });
+      assert.equal(resolved3, cachedBin);
+      assert.equal(fetches, 4);
+      assert.equal((await fsp.lstat(cachedBin)).isSymbolicLink(), false);
+      assert.equal(await fsp.readFile(targetFile, "utf8"), "untouched");
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("wrapper isTrustedRegularStat(stat, platform) checks 0o022 mode bits regardless of host OS", () => {
+  const regularClean = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100755,
+  };
+  const regularGroupWritable = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100775,
+  };
+  const regularWorldWritable = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100757,
+  };
+  const symlinkStat = {
+    isSymbolicLink: () => true,
+    isFile: () => false,
+    mode: 0o120755,
+  };
+
+  assert.equal(isTrustedRegularStat(regularClean, "linux"), true);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "linux"), false);
+  assert.equal(isTrustedRegularStat(regularWorldWritable, "linux"), false);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "darwin"), false);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "win32"), true);
+  assert.equal(isTrustedRegularStat(symlinkStat, "linux"), false);
 });

@@ -9,6 +9,7 @@
  * Uses ONLY Node.js built-in modules (zero npm dependencies).
  */
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,15 +17,69 @@ import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 3500;
 const MAX_DETAIL_CHARS = 200;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isTrustedRegularFile(filePath, platform = process.platform) {
+  const stat = fs.lstatSync(filePath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return false;
+  }
+  if (process.platform !== "win32" && platform !== "win32" && (stat.mode & 0o022) !== 0) {
+    return false;
+  }
+  return true;
+}
+
+function isTrustedCachedBinary(candidate, platform = process.platform) {
+  try {
+    if (!isTrustedRegularFile(candidate, platform)) {
+      return false;
+    }
+    if (platform !== "win32") {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+
+    const sidecarPath = `${candidate}.sha256`;
+    if (!isTrustedRegularFile(sidecarPath, platform)) {
+      return false;
+    }
+
+    const expectedHex = fs.readFileSync(sidecarPath, "utf8").trim();
+    if (!SHA256_HEX_RE.test(expectedHex)) {
+      return false;
+    }
+
+    const actualDigest = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(candidate))
+      .digest();
+    const expectedDigest = Buffer.from(expectedHex, "hex");
+    if (actualDigest.length !== 32 || expectedDigest.length !== 32) {
+      return false;
+    }
+    return crypto.timingSafeEqual(actualDigest, expectedDigest);
+  } catch {
+    return false;
+  }
+}
 
 function isExecutableFile(filePath, platform = process.platform) {
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
+    const linkStat = fs.lstatSync(filePath);
+    if (!linkStat.isFile() && !linkStat.isSymbolicLink()) {
+      return false;
+    }
+    const targetStat = linkStat.isSymbolicLink()
+      ? fs.statSync(filePath)
+      : linkStat;
+    if (!targetStat.isFile()) {
       return false;
     }
     if (platform === "win32") {
       return true;
+    }
+    if (process.platform !== "win32" && platform !== "win32" && (targetStat.mode & 0o022) !== 0) {
+      return false;
     }
     fs.accessSync(filePath, fs.constants.X_OK);
     return true;
@@ -132,7 +187,7 @@ export function findCachedLauncherBinary(env, platform, homeDir) {
         continue;
       }
       const candidate = path.join(versionDir, targetEntry.name, exeName);
-      if (isExecutableFile(candidate, platform)) {
+      if (isTrustedCachedBinary(candidate, platform)) {
         return candidate;
       }
     }

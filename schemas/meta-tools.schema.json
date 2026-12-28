@@ -135,6 +135,11 @@
           "minimum": 256,
           "maximum": 32768,
           "default": 8192
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional relative companion file path (e.g. references/guide.md, flows/design.md) inside a skill."
         }
       }
     },

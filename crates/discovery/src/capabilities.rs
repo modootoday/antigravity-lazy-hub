@@ -248,7 +248,7 @@ pub fn scan_plugin_capabilities(
             let Ok(meta) = fs::symlink_metadata(&mcp_path) else {
                 continue;
             };
-            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             match fs::read_to_string(&mcp_path) {
@@ -292,7 +292,7 @@ pub fn scan_plugin_capabilities(
             let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
                 continue;
             };
-            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             let Ok(raw) = fs::read_to_string(&manifest_path) else {
@@ -345,7 +345,11 @@ pub fn scan_plugin_capabilities(
 }
 
 /// Returns sorted plain directory names directly under `<config_root>/skills/` that contain `SKILL.md`.
-pub fn discover_direct_skill_dirs(config_root: &Path) -> Vec<String> {
+/// When `protect_executable_skills` is `true`, skill directories containing executable scripts are excluded.
+pub fn discover_direct_skill_dirs(
+    config_root: &Path,
+    protect_executable_skills: bool,
+) -> Vec<String> {
     let skills_dir = config_root.join("skills");
     let Ok(entries) = fs::read_dir(&skills_dir) else {
         return Vec::new();
@@ -353,10 +357,11 @@ pub fn discover_direct_skill_dirs(config_root: &Path) -> Vec<String> {
 
     let mut dirs = Vec::new();
     for entry in entries.flatten() {
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        if !meta.file_type().is_dir() || is_symlink_or_reparse_point(&meta) {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -365,9 +370,16 @@ pub fn discover_direct_skill_dirs(config_root: &Path) -> Vec<String> {
         if !is_plain_dir_name(&name) {
             continue;
         }
-        if entry.path().join("SKILL.md").is_file() {
-            dirs.push(name);
+        let skill_md = path.join("SKILL.md");
+        if !fs::symlink_metadata(&skill_md)
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
+        {
+            continue;
         }
+        if protect_executable_skills && crate::scanner::dir_has_executable_scripts(&path) {
+            continue;
+        }
+        dirs.push(name);
     }
     dirs.sort();
     dirs
@@ -527,7 +539,7 @@ fn extract_mcp_auth_provider_types(
     }
 }
 
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -596,13 +608,30 @@ fn dir_is_non_empty(path: &Path) -> bool {
 }
 
 fn count_plugin_skills(skills_dir: &Path) -> usize {
-    let mut count = usize::from(skills_dir.join("SKILL.md").is_file());
+    let Ok(skills_meta) = fs::symlink_metadata(skills_dir) else {
+        return 0;
+    };
+    if !skills_meta.file_type().is_dir() || is_symlink_or_reparse_point(&skills_meta) {
+        return 0;
+    }
+    let mut count = usize::from(
+        fs::symlink_metadata(skills_dir.join("SKILL.md"))
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file()),
+    );
     let Ok(entries) = fs::read_dir(skills_dir) else {
         return count;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && path.join("SKILL.md").is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
+        if fs::symlink_metadata(path.join("SKILL.md"))
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
+        {
             count += 1;
         }
     }
@@ -617,26 +646,16 @@ fn sorted_child_dirs(parent: &Path) -> Result<Vec<PathBuf>, AgyLazyError> {
         let entry = entry_res
             .map_err(|err| parse_err(format!("failed to iterate '{}': {err}", parent.display())))?;
         let path = entry.path();
-        if path.is_dir() {
-            dirs.push(path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || is_symlink_or_reparse_point(&meta) {
+            continue;
         }
+        dirs.push(path);
     }
     dirs.sort();
     Ok(dirs)
-}
-
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
 }
 
 fn is_plain_dir_name(name: &str) -> bool {
@@ -652,10 +671,12 @@ fn is_plain_dir_name(name: &str) -> bool {
 /// Discovers non-symlink skill targets inside enabled candidate plugins for surgical
 /// sub-plugin skill vaulting (`plugins/<P>/skills/<dir>/SKILL.md` or flat-root
 /// `plugins/<P>/skills/SKILL.md`). Never emits targets for `"agy-lazy"` or excluded plugins.
+/// When `protect_executable_skills` is `true`, skill directories containing executable scripts are skipped.
 pub fn discover_plugin_skill_vault_targets(
     config_root: &Path,
     candidate_plugins: &[String],
     exclude_plugins: &[String],
+    protect_executable_skills: bool,
 ) -> Vec<PluginSkillVaultTarget> {
     let excluded: BTreeSet<String> = exclude_plugins
         .iter()
@@ -678,26 +699,30 @@ pub fn discover_plugin_skill_vault_targets(
         let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
         let skills_dir = plugin_dir.join("skills");
         let Ok(skills_meta) = fs::symlink_metadata(&skills_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&skills_meta) || !skills_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&skills_meta) || !skills_meta.file_type().is_dir() {
             continue;
         }
 
         // Flat-root plugin skills directory (e.g. `android-cli-plugin/skills/SKILL.md`).
         let flat_skill_md = skills_dir.join("SKILL.md");
         if fs::symlink_metadata(&flat_skill_md)
-            .is_ok_and(|m| !is_reparse_or_symlink(&m) && m.file_type().is_file())
+            .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
         {
-            targets.push(PluginSkillVaultTarget {
-                plugin_name: plugin_name.to_string(),
-                skill_dir: None,
-            });
+            if !(protect_executable_skills
+                && crate::scanner::dir_has_executable_scripts(&skills_dir))
+            {
+                targets.push(PluginSkillVaultTarget {
+                    plugin_name: plugin_name.to_string(),
+                    skill_dir: None,
+                });
+            }
             continue;
         }
 
@@ -716,13 +741,18 @@ pub fn discover_plugin_skill_vault_targets(
             let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
                 continue;
             };
-            if is_reparse_or_symlink(&child_meta) || !child_meta.file_type().is_dir() {
+            if is_symlink_or_reparse_point(&child_meta) || !child_meta.file_type().is_dir() {
                 continue;
             }
             let child_skill_md = child_path.join("SKILL.md");
             if fs::symlink_metadata(&child_skill_md)
-                .is_ok_and(|m| !is_reparse_or_symlink(&m) && m.file_type().is_file())
+                .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
             {
+                if protect_executable_skills
+                    && crate::scanner::dir_has_executable_scripts(&child_path)
+                {
+                    continue;
+                }
                 targets.push(PluginSkillVaultTarget {
                     plugin_name: plugin_name.to_string(),
                     skill_dir: Some(skill_dir.to_string()),
@@ -754,14 +784,14 @@ pub fn measure_plugin_rules_bytes(
         let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
         let rules_dir = plugin_dir.join("rules");
         let Ok(meta) = fs::symlink_metadata(&rules_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
             continue;
         }
         let mut count = 0usize;
@@ -792,14 +822,14 @@ pub fn measure_plugin_rules_files(
         let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
         let rules_dir = plugin_dir.join("rules");
         let Ok(rules_meta) = fs::symlink_metadata(&rules_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&rules_meta) || !rules_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&rules_meta) || !rules_meta.file_type().is_dir() {
             continue;
         }
         let mut files = BTreeMap::new();
@@ -825,7 +855,7 @@ fn collect_rule_file_bytes_recursive(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if is_reparse_or_symlink(&meta) {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
         }
         if meta.file_type().is_dir() {
@@ -984,7 +1014,7 @@ fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if is_reparse_or_symlink(&meta) {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
         }
         if meta.file_type().is_dir() {
@@ -1034,14 +1064,14 @@ pub fn discover_plugin_rule_demote_targets(
         let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
         let rules_dir = plugin_dir.join("rules");
         let Ok(rules_meta) = fs::symlink_metadata(&rules_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&rules_meta) || !rules_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&rules_meta) || !rules_meta.file_type().is_dir() {
             continue;
         }
         collect_demotable_rules_recursive(&rules_dir, config_root, plugin_name, &mut targets);
@@ -1066,7 +1096,7 @@ fn collect_demotable_rules_recursive(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if is_reparse_or_symlink(&meta) {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
         }
         if meta.file_type().is_dir() {
@@ -1144,7 +1174,7 @@ pub fn discover_plugin_mcp_proxy_targets(
         let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
             continue;
         };
-        if is_reparse_or_symlink(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
             continue;
         }
         // Extra safety check: skip if auth.json or remote_auth.json exists directly on disk.
@@ -1168,7 +1198,7 @@ pub fn discover_plugin_mcp_proxy_targets(
             let Ok(meta) = fs::symlink_metadata(&mcp_file) else {
                 continue;
             };
-            if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             let raw = match fs::read_to_string(&mcp_file) {

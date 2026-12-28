@@ -38,7 +38,8 @@ pub use meta_tools::{
 };
 pub use ports::{
     AdapterProjectionPort, CatalogDiscoveryPort, CatalogIndexPort, DiscoveryBundle, IndexSummary,
-    McpCallOutcome, McpTransportPort, PolicyEnginePort, TelemetryEvent, TelemetrySinkPort,
+    McpCallOutcome, McpTransportPort, NoopSkillResourcePort, PolicyEnginePort, SkillResourcePort,
+    TelemetryEvent, TelemetrySinkPort,
 };
 pub use snapshot::{
     validate_snapshot_id, ManagedInventory, PluginCapabilitySummary, PluginMcpProxyTarget,

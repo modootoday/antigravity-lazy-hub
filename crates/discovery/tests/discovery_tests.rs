@@ -430,7 +430,10 @@ fn scans_plugin_capabilities_marketplace_and_direct_skill_dirs() {
     fs::create_dir_all(root.join("skills/not-a-skill")).unwrap();
     write_file(&root.join("skills/README.md"), "ignore me");
 
-    assert_eq!(discover_direct_skill_dirs(root), vec!["alpha", "zeta"]);
+    assert_eq!(
+        discover_direct_skill_dirs(root, true),
+        vec!["alpha", "zeta"]
+    );
 }
 
 #[test]
@@ -1254,7 +1257,7 @@ fn discover_direct_skill_links_includes_live_and_dangling_links() {
         vec!["a-dangling", "z-live"]
     );
     assert_eq!(
-        discover_direct_skill_dirs(&config_root),
+        discover_direct_skill_dirs(&config_root, true),
         vec!["regular-skill"]
     );
 }
@@ -1629,7 +1632,7 @@ fn discover_plugin_skill_vault_targets_handles_nested_and_flat_root_and_exclusio
         "keep-me".to_string(),
     ];
     let targets =
-        discover_plugin_skill_vault_targets(&global, &candidates, &["keep-me".to_string()]);
+        discover_plugin_skill_vault_targets(&global, &candidates, &["keep-me".to_string()], true);
     assert_eq!(targets.len(), 3);
     assert_eq!(targets[0].plugin_name, "android-cli");
     assert_eq!(targets[0].skill_dir, None);
@@ -2045,6 +2048,7 @@ fn manifest_filter_parses_entries_objects() {
     assert!(manifest.allows("ok-skill", None));
     assert!(!manifest.allows("off-skill", None));
     assert!(manifest.allows("other-skill", None));
+    assert!(!manifest.allows_for_path("./extra/off-skill", "anything", None));
     assert_eq!(
         manifest.paths,
         vec![
@@ -2052,6 +2056,19 @@ fn manifest_filter_parses_entries_objects() {
             "./extra/implicit-on".to_string()
         ]
     );
+
+    // Path-only `enabled: false` (with no `name` and no other `scoped_rules`) must still
+    // deny via `allows_for_path`.
+    let path_only_off = parse_skills_manifest(
+        r#"{
+          "entries": [
+            { "path": "plugins/beta/skills", "enabled": false }
+          ]
+        }"#,
+    )
+    .expect("parse path-only disabled entry");
+    assert!(!path_only_off.allows_for_path("plugins/beta/skills", "b1", None));
+    assert!(path_only_off.allows_for_path("plugins/alpha/skills", "a1", None));
 }
 
 #[test]
@@ -2093,4 +2110,213 @@ fn scan_plugin_capabilities_scans_all_mcp_config_candidates() {
     assert!(multi
         .auth_providers
         .contains(&"google_credentials".to_string()));
+}
+
+#[tokio::test]
+async fn manifest_entries_include_only_round_trips_without_fake_plugins_dir() {
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+
+    write_file(
+        &global.join("skills/keep-direct/SKILL.md"),
+        "---\nname: keep-direct\ndescription: keep\n---\nbody\n",
+    );
+    write_file(
+        &global.join("skills/drop-direct/SKILL.md"),
+        "---\nname: drop-direct\ndescription: drop\n---\nbody\n",
+    );
+    write_file(
+        &global.join("plugins/alpha/skills/a1/SKILL.md"),
+        "---\nname: a1\ndescription: a1\n---\nbody\n",
+    );
+    write_file(
+        &global.join("plugins/alpha/skills/a2/SKILL.md"),
+        "---\nname: a2\ndescription: a2\n---\nbody\n",
+    );
+    write_file(
+        &global.join("plugins/beta/skills/b1/SKILL.md"),
+        "---\nname: b1\ndescription: b1\n---\nbody\n",
+    );
+    // Even if `plugins/SKILL.md` or `plugins/skills/fake/SKILL.md` existed, `"plugins"` must
+    // never be treated as a plugin directory itself.
+    write_file(
+        &global.join("plugins/skills/fake/SKILL.md"),
+        "---\nname: fake\ndescription: fake\n---\nbody\n",
+    );
+
+    let skills_json = r#"{
+        "entries": [
+            { "path": "skills", "include_only": ["keep-direct"] },
+            { "path": "plugins/alpha/skills", "include_only": ["a1"] }
+        ]
+    }"#;
+    let plugins_json = r#"{
+        "entries": [
+            { "path": "plugins", "include_only": ["alpha"] }
+        ]
+    }"#;
+    write_file(&global.join("skills.json"), skills_json);
+    write_file(&global.join("plugins.json"), plugins_json);
+
+    let parsed_skills = parse_skills_manifest(skills_json).unwrap();
+    assert_eq!(parsed_skills.scoped_rules.len(), 2);
+    assert!(parsed_skills.allows_for_path("skills", "keep-direct", None));
+    assert!(!parsed_skills.allows_for_path("skills", "drop-direct", None));
+    assert!(parsed_skills.allows_for_path("plugins/alpha/skills", "a1", None));
+    assert!(!parsed_skills.allows_for_path("plugins/alpha/skills", "a2", None));
+
+    let parsed_plugins = parse_plugins_manifest(plugins_json).unwrap();
+    assert_eq!(parsed_plugins.scoped_rules.len(), 1);
+    assert!(parsed_plugins.allows_for_path("plugins", "alpha", None));
+    assert!(!parsed_plugins.allows_for_path("plugins", "beta", None));
+
+    let cfg = DiscoveryConfig {
+        include_workspace: false,
+        ..Default::default()
+    };
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: cfg,
+        workspace_start_dir: None,
+        global_config_dir: Some(global.clone()),
+        cache_dir: None,
+        global_cache_dir: None,
+        now_unix_sec: None,
+    });
+    let bundle = discovery.discover().await.unwrap();
+    let ids: Vec<&str> = bundle.skills.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["skill:keep-direct", "skill:alpha:a1"]);
+    assert!(!ids.iter().any(|id| id.contains("plugins")));
+}
+
+#[tokio::test]
+async fn list_references_collects_flows_scripts_references_assets_and_respects_depth_and_vcs() {
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+    let skill_dir = global.join("skills/rich-skill");
+
+    write_file(
+        &skill_dir.join("SKILL.md"),
+        "---\nname: rich-skill\ndescription: Rich\n---\nbody\n",
+    );
+    write_file(&skill_dir.join("flows/main.yaml"), "steps: []\n");
+    write_file(&skill_dir.join("scripts/run.py"), "print('hi')\n");
+    write_file(&skill_dir.join("references/guide.md"), "# Guide\n");
+    write_file(&skill_dir.join("assets/logo.svg"), "<svg/>\n");
+    write_file(&skill_dir.join(".git/config"), "[core]\n");
+    // Depth 6 (`a/b/c/d/e/ok.txt` has 6 components from skill_dir) included; depth 7 skipped.
+    write_file(&skill_dir.join("a/b/c/d/e/ok.txt"), "ok");
+    write_file(&skill_dir.join("a/b/c/d/e/f/too_deep.txt"), "deep");
+
+    let cfg = DiscoveryConfig {
+        include_workspace: false,
+        ..Default::default()
+    };
+    let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+        config: cfg,
+        workspace_start_dir: None,
+        global_config_dir: Some(global),
+        cache_dir: None,
+        global_cache_dir: None,
+        now_unix_sec: None,
+    });
+    let bundle = discovery.discover().await.unwrap();
+    let skill = bundle
+        .skills
+        .iter()
+        .find(|s| s.id == "skill:rich-skill")
+        .expect("rich-skill present");
+    assert_eq!(
+        skill.references,
+        vec![
+            "a/b/c/d/e/ok.txt".to_string(),
+            "assets/logo.svg".to_string(),
+            "flows/main.yaml".to_string(),
+            "references/guide.md".to_string(),
+            "scripts/run.py".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn dir_has_executable_scripts_and_protect_executable_skills() {
+    use agy_lazy_discovery::{dir_has_executable_scripts, discover_plugin_skill_vault_targets};
+
+    let tmp = TempDir::new().unwrap();
+    let global = tmp.path().join("global");
+
+    // 1. Pure markdown skill -> not executable
+    write_file(
+        &global.join("skills/docs-only/SKILL.md"),
+        "---\nname: docs-only\n---\n",
+    );
+    write_file(&global.join("skills/docs-only/references/doc.md"), "# Doc");
+    write_file(
+        &global.join("skills/docs-only/.git/hooks/pre-commit.sh"),
+        "#!/bin/sh",
+    );
+    assert!(!dir_has_executable_scripts(
+        &global.join("skills/docs-only")
+    ));
+
+    // 2. Skill with extensionless file under `Scripts/` (case-insensitive)
+    write_file(
+        &global.join("skills/has-scripts-dir/SKILL.md"),
+        "---\nname: has-scripts-dir\n---\n",
+    );
+    write_file(
+        &global.join("skills/has-scripts-dir/Scripts/runner"),
+        "#!/bin/sh",
+    );
+    assert!(dir_has_executable_scripts(
+        &global.join("skills/has-scripts-dir")
+    ));
+
+    // 3. Skill with `.PS1` outside `scripts/`
+    write_file(
+        &global.join("skills/has-ps1/SKILL.md"),
+        "---\nname: has-ps1\n---\n",
+    );
+    write_file(
+        &global.join("skills/has-ps1/tools/deploy.PS1"),
+        "Write-Host ok",
+    );
+    assert!(dir_has_executable_scripts(&global.join("skills/has-ps1")));
+
+    // `discover_direct_skill_dirs` respects `protect_executable_skills`
+    assert_eq!(
+        discover_direct_skill_dirs(&global, true),
+        vec!["docs-only".to_string()]
+    );
+    assert_eq!(
+        discover_direct_skill_dirs(&global, false),
+        vec![
+            "docs-only".to_string(),
+            "has-ps1".to_string(),
+            "has-scripts-dir".to_string(),
+        ]
+    );
+
+    // `discover_plugin_skill_vault_targets` respects `protect_executable_skills`
+    write_file(
+        &global.join("plugins/p/skills/exec-skill/SKILL.md"),
+        "---\nname: exec-skill\n---\n",
+    );
+    write_file(
+        &global.join("plugins/p/skills/exec-skill/bin/tool.mjs"),
+        "console.log(1)",
+    );
+    write_file(
+        &global.join("plugins/p/skills/pure-skill/SKILL.md"),
+        "---\nname: pure-skill\n---\n",
+    );
+    let candidates = vec!["p".to_string()];
+    let protected_targets = discover_plugin_skill_vault_targets(&global, &candidates, &[], true);
+    assert_eq!(protected_targets.len(), 1);
+    assert_eq!(
+        protected_targets[0].skill_dir.as_deref(),
+        Some("pure-skill")
+    );
+
+    let unprotected_targets = discover_plugin_skill_vault_targets(&global, &candidates, &[], false);
+    assert_eq!(unprotected_targets.len(), 2);
 }

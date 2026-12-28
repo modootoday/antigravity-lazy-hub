@@ -66,7 +66,8 @@ pub fn meta_tool_definitions() -> Vec<McpToolDefinition> {
                 "properties": {
                     "id": {"type": "string"},
                     "include_examples": {"type": "boolean"},
-                    "max_chars": {"maximum": 32768, "type": "integer"}
+                    "max_chars": {"maximum": 32768, "type": "integer"},
+                    "resource": {"type": "string"}
                 },
                 "required": ["id"],
                 "type": "object"
@@ -153,10 +154,10 @@ mod tests {
             "meta-tool definitions must serialize identically to recursively ASCII-sorted JSON"
         );
 
-        let expected = r#"[{"description":"Search skills/tools.","inputSchema":{"additionalProperties":false,"properties":{"cursor":{"type":"string"},"include_schema":{"type":"boolean"},"kind":{"enum":["all","skill","mcp_tool"]},"limit":{"maximum":20,"type":"integer"},"query":{"type":"string"},"source":{"type":"string"}},"required":["query"],"type":"object"},"name":"lazy_find"},{"description":"Inspect skill/tool schema.","inputSchema":{"additionalProperties":false,"properties":{"id":{"type":"string"},"include_examples":{"type":"boolean"},"max_chars":{"maximum":32768,"type":"integer"}},"required":["id"],"type":"object"},"name":"lazy_inspect"},{"description":"Run tool/skill or Lua pipeline.","inputSchema":{"additionalProperties":false,"properties":{"arguments":{"type":"object"},"cwd":{"type":"string"},"id":{"type":"string"},"max_result_chars":{"maximum":65536,"type":"integer"},"pipeline":{"type":"string"},"select":{"items":{"type":"string"},"type":"array"},"timeout_ms":{"maximum":300000,"type":"integer"}},"type":"object"},"name":"lazy_call"}]"#;
+        let expected = r#"[{"description":"Search skills/tools.","inputSchema":{"additionalProperties":false,"properties":{"cursor":{"type":"string"},"include_schema":{"type":"boolean"},"kind":{"enum":["all","skill","mcp_tool"]},"limit":{"maximum":20,"type":"integer"},"query":{"type":"string"},"source":{"type":"string"}},"required":["query"],"type":"object"},"name":"lazy_find"},{"description":"Inspect skill/tool schema.","inputSchema":{"additionalProperties":false,"properties":{"id":{"type":"string"},"include_examples":{"type":"boolean"},"max_chars":{"maximum":32768,"type":"integer"},"resource":{"type":"string"}},"required":["id"],"type":"object"},"name":"lazy_inspect"},{"description":"Run tool/skill or Lua pipeline.","inputSchema":{"additionalProperties":false,"properties":{"arguments":{"type":"object"},"cwd":{"type":"string"},"id":{"type":"string"},"max_result_chars":{"maximum":65536,"type":"integer"},"pipeline":{"type":"string"},"select":{"items":{"type":"string"},"type":"array"},"timeout_ms":{"maximum":300000,"type":"integer"}},"type":"object"},"name":"lazy_call"}]"#;
         assert_eq!(serialized, expected);
-        assert_eq!(serialized.len(), 1030);
-        assert_eq!(estimate_tokens_conservative(&serialized), 295);
+        assert_eq!(serialized.len(), 1059);
+        assert_eq!(estimate_tokens_conservative(&serialized), 303);
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod commands;
 mod mcp_server;
 mod plugin_cmd;
 mod runtime;
+mod trust;
 
 use agy_lazy_contracts::{
     AgyLazyError, ErrorCode, LazyFindKind, ProjectionScope, DEFAULT_CALL_TIMEOUT_MS,
@@ -144,6 +145,9 @@ enum Command {
         include_examples: bool,
         #[arg(long, default_value_t = DEFAULT_INSPECT_MAX_CHARS)]
         max_chars: usize,
+        /// Optional relative companion resource path inside the skill directory (e.g. `references/checklist.md`).
+        #[arg(long)]
+        resource: Option<String>,
     },
 
     /// Execute a skill, MCP tool, or sandboxed Lua pipeline via `lazy_call`.
@@ -232,6 +236,16 @@ enum Command {
     Plugin {
         #[command(subcommand)]
         action: PluginCommand,
+    },
+
+    /// Manage trusted workspaces for automatic workspace-local MCP, extra discovery, and Lua policy loading.
+    Trust {
+        /// Revoke trust for the target workspace.
+        #[arg(long, conflicts_with = "list")]
+        revoke: bool,
+        /// List all currently trusted workspaces.
+        #[arg(long, conflicts_with = "revoke")]
+        list: bool,
     },
 }
 
@@ -467,12 +481,14 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 global_override.clone(),
             )?;
             if index {
-                // Pass None so all discovered non-self servers (including active plugin MCPs
-                // like `arks`, `gemini-api-docs`, `developer-knowledge`, `knowledge`, `ledger`)
-                // are indexed consistently with standalone `agy-lazy index`, while respecting
-                // `--config-root` override and the persistent circuit breaker.
+                let allowed = commands::compute_sync_index_allowed_servers(
+                    &app,
+                    scope.into(),
+                    config_root.clone(),
+                )?;
                 let summary =
-                    commands::run_index(&app, None, false, None, config_root.as_deref()).await?;
+                    commands::run_index(&app, None, false, Some(&allowed), config_root.as_deref())
+                        .await?;
                 tracing::info!(
                     probed_servers = summary.probed_servers,
                     skipped_fresh = summary.skipped_fresh,
@@ -535,9 +551,10 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             id,
             include_examples,
             max_chars,
+            resource,
         } => {
             let app = runtime::AppRuntime::load(workspace, cli.config)?;
-            let output = commands::run_inspect(&app, id, include_examples, max_chars)?;
+            let output = commands::run_inspect(&app, id, include_examples, max_chars, resource)?;
             commands::write_json_stdout(&output)
         }
         Command::Call {
@@ -638,6 +655,35 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                     "doctor reported one or more failed checks",
                 ))
             }
+        }
+        Command::Trust { revoke, list } => {
+            let trust_file = trust::resolve_trust_file_path(&workspace);
+            let report = if list {
+                let trusted_workspaces = trust::list_trusted_workspaces(&trust_file)?;
+                trust::TrustCommandReport {
+                    action: "list".to_string(),
+                    trust_file: trust_file.display().to_string(),
+                    workspace: None,
+                    trusted_workspaces,
+                }
+            } else if revoke {
+                let trusted_workspaces = trust::revoke_workspace(&workspace, &trust_file)?;
+                trust::TrustCommandReport {
+                    action: "revoke".to_string(),
+                    trust_file: trust_file.display().to_string(),
+                    workspace: Some(trust::canonical_trust_key(&workspace)),
+                    trusted_workspaces,
+                }
+            } else {
+                let trusted_workspaces = trust::trust_workspace(&workspace, &trust_file)?;
+                trust::TrustCommandReport {
+                    action: "trust".to_string(),
+                    trust_file: trust_file.display().to_string(),
+                    workspace: Some(trust::canonical_trust_key(&workspace)),
+                    trusted_workspaces,
+                }
+            };
+            commands::write_json_stdout(&report)
         }
         Command::Plugin { action } => match action {
             PluginCommand::Install {

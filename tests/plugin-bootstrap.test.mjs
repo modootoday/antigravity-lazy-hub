@@ -12,10 +12,13 @@ import {
   RELEASE_BASE_URL,
   binaryMatchesVersion,
   buildReleaseAsset,
+  ensureBinary,
   fetchHttpsWithManualRedirects,
   findOnPath,
   getCacheDir,
   installStagedBinary,
+  isTrustedRegularStat,
+  loadHmrModule,
   parseSha256Sums,
   releasePluginRootCwd,
   resolveTarget,
@@ -58,7 +61,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.1.2");
+  assert.equal(plugin.version, "0.2.0");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -478,7 +481,7 @@ test("binaryMatchesVersion validates exact stdout match, mismatch, and missing b
 test("installStagedBinary handles normal rename, lock races with SHA-256 verification, and fail-closed errors", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-swap-"));
   try {
-    // Normal rename
+    // Normal rename writes <dest>.sha256 sidecar
     const stagedOk = path.join(tmpDir, "ok.tmp");
     const targetOk = path.join(tmpDir, "ok.bin");
     await fsp.writeFile(stagedOk, "fresh-binary-bytes");
@@ -486,8 +489,12 @@ test("installStagedBinary handles normal rename, lock races with SHA-256 verific
     assert.equal(okResult, targetOk);
     assert.equal(await fsp.readFile(targetOk, "utf8"), "fresh-binary-bytes");
     assert.equal(fs.existsSync(stagedOk), false);
+    assert.equal(
+      (await fsp.readFile(`${targetOk}.sha256`, "utf8")).trim(),
+      sha256Buffer(Buffer.from("fresh-binary-bytes")),
+    );
 
-    // Simulated lock codes with identical existing file succeed and clean staged file
+    // Simulated lock codes with identical existing file succeed, write missing sidecar, and clean staged file
     for (const code of ["EPERM", "EEXIST", "EBUSY"]) {
       const staged = path.join(tmpDir, `race-${code}.tmp`);
       const target = path.join(tmpDir, `race-${code}.bin`);
@@ -501,6 +508,10 @@ test("installStagedBinary handles normal rename, lock races with SHA-256 verific
       });
       assert.equal(res, target);
       assert.equal(fs.existsSync(staged), false);
+      assert.equal(
+        (await fsp.readFile(`${target}.sha256`, "utf8")).trim(),
+        sha256Buffer(Buffer.from("identical-bytes")),
+      );
     }
 
     // Simulated lock with mismatched SHA-256 fails closed
@@ -1055,6 +1066,7 @@ test("HMR 3-layer loader self-reloads agy-lazy-hmr.mjs live and rolls back on sy
     const loaderPromise = runFixedLoader({
       args: ["serve"],
       hmrModulePath: tmpHmrPath,
+      hmrAllowedDir: tmpDir,
       resolveBinary: async () => serverScript,
       spawnChild: (bin) =>
         spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"] }),
@@ -2335,7 +2347,9 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(winTarget), { recursive: true });
     await fsp.mkdir(path.dirname(winOldRc), { recursive: true });
     await fsp.writeFile(winTarget, "fake");
+    await fsp.writeFile(`${winTarget}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
     await fsp.writeFile(winOldRc, "fake");
+    await fsp.writeFile(`${winOldRc}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
     assert.equal(
       findCachedLauncherBinary({ LOCALAPPDATA: localAppData }, "win32", tmpDir),
       winTarget,
@@ -2355,6 +2369,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(macBin), { recursive: true });
     await fsp.writeFile(macBin, "#!/bin/sh\n");
     await fsp.chmod(macBin, 0o755);
+    await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
     assert.equal(findCachedLauncherBinary({}, "darwin", macHome), macBin);
 
     // Linux 2-level cache: $XDG_CACHE_HOME/agy-lazy/<tag>/<target>/agy-lazy
@@ -2369,6 +2384,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(linuxBin), { recursive: true });
     await fsp.writeFile(linuxBin, "#!/bin/sh\n");
     await fsp.chmod(linuxBin, 0o755);
+    await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
     assert.equal(
       findCachedLauncherBinary({ XDG_CACHE_HOME: xdgCache }, "linux", tmpDir),
       linuxBin,
@@ -2522,4 +2538,454 @@ test("HMR handleUnexpectedExit respawns again if replacement child crashes durin
     }
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+async function buildMockReleaseFetch({
+  version = "0.1.2",
+  payloadText = "verified-release-binary-bytes",
+  workDir,
+}) {
+  const targetInfo = resolveTarget({
+    platform: process.platform,
+    arch: process.arch,
+  });
+  const asset = buildReleaseAsset(version, targetInfo);
+  const stageDir = path.join(workDir, "release-stage");
+  const innerDir = path.join(stageDir, asset.extractDirName);
+  await fsp.mkdir(innerDir, { recursive: true });
+  const binSrc = path.join(innerDir, targetInfo.binaryName);
+  await fsp.writeFile(binSrc, payloadText);
+
+  const archivePath = path.join(workDir, asset.archiveName);
+  const tarArgs = targetInfo.isWindows
+    ? ["-a", "-cf", archivePath, "-C", stageDir, asset.extractDirName]
+    : ["-czf", archivePath, "-C", stageDir, asset.extractDirName];
+  const tarRes = spawnSync("tar", tarArgs, { encoding: "utf8" });
+  assert.equal(tarRes.status, 0, tarRes.stderr || tarRes.stdout);
+
+  const archiveBytes = await fsp.readFile(archivePath);
+  const sumsText = `${sha256Buffer(archiveBytes)}  ${asset.archiveName}\n`;
+  let fetchCount = 0;
+
+  const fetchImpl = async (url) => {
+    fetchCount += 1;
+    if (url === asset.checksumsUrl) {
+      return new Response(sumsText, { status: 200 });
+    }
+    if (url === asset.archiveUrl) {
+      return new Response(archiveBytes, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  return {
+    targetInfo,
+    asset,
+    expectedBinaryDigest: sha256Buffer(Buffer.from(payloadText)),
+    fetchImpl,
+    getFetchCount: () => fetchCount,
+  };
+}
+
+test("ensureBinary fails closed when plugin.json version is unreadable even if PATH has binary", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-ensure-nover-"));
+  try {
+    const pathDir = path.join(tmpDir, "bin");
+    await fsp.mkdir(pathDir, { recursive: true });
+    const binName = process.platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
+    const fakeBin = path.join(pathDir, binName);
+    await fsp.writeFile(fakeBin, "unverified-path-binary");
+    if (process.platform !== "win32") {
+      await fsp.chmod(fakeBin, 0o755);
+    }
+
+    const badManifest = path.join(tmpDir, "corrupt-plugin.json");
+    await fsp.writeFile(badManifest, "{not-valid-json");
+
+    await assert.rejects(
+      () =>
+        ensureBinary({
+          env: { PATH: pathDir },
+          manifestCandidates: [
+            path.join(tmpDir, "missing-plugin.json"),
+            badManifest,
+          ],
+        }),
+      /Missing or invalid plugin\.json manifest/,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ensureBinary rejects/re-downloads tampered cached binary and rejects symlink cached binary", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-ensure-cache-"));
+  try {
+    const release = await buildMockReleaseFetch({
+      version: "0.1.2",
+      payloadText: "clean-verified-binary-payload",
+      workDir: tmpDir,
+    });
+    const cacheEnv =
+      process.platform === "win32"
+        ? { LOCALAPPDATA: path.join(tmpDir, "local") }
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg") };
+    const cacheRoot = getCacheDir({ env: cacheEnv, platform: process.platform });
+    const cachedBin = path.join(
+      cacheRoot,
+      release.asset.tag,
+      release.targetInfo.target,
+      release.targetInfo.binaryName,
+    );
+    await fsp.mkdir(path.dirname(cachedBin), { recursive: true });
+
+    // 1. Tampered cached binary (sidecar mismatches actual bytes) -> removed & re-downloaded
+    await fsp.writeFile(cachedBin, "tampered-binary-bytes");
+    await fsp.writeFile(`${cachedBin}.sha256`, `${"a".repeat(64)}\n`);
+
+    const resolved1 = await ensureBinary({
+      env: cacheEnv,
+      version: "0.1.2",
+      fetchImpl: release.fetchImpl,
+    });
+    assert.equal(resolved1, cachedBin);
+    assert.equal(release.getFetchCount(), 2);
+    assert.equal(
+      await fsp.readFile(cachedBin, "utf8"),
+      "clean-verified-binary-payload",
+    );
+    assert.equal(
+      (await fsp.readFile(`${cachedBin}.sha256`, "utf8")).trim(),
+      release.expectedBinaryDigest,
+    );
+
+    // Second call with valid sidecar uses cache without downloading
+    const resolved2 = await ensureBinary({
+      env: cacheEnv,
+      version: "0.1.2",
+      fetchImpl: release.fetchImpl,
+    });
+    assert.equal(resolved2, cachedBin);
+    assert.equal(release.getFetchCount(), 2);
+
+    // 2. Symlink cached binary -> unlinked without touching target & re-downloaded
+    const externalTarget = path.join(tmpDir, "external-target.bin");
+    await fsp.writeFile(externalTarget, "keep-external-target-intact");
+    await fsp.rm(cachedBin, { force: true });
+    let symlinkCreated = false;
+    try {
+      await fsp.symlink(externalTarget, cachedBin);
+      symlinkCreated = true;
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "ENOTSUP") {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      const resolved3 = await ensureBinary({
+        env: cacheEnv,
+        version: "0.1.2",
+        fetchImpl: release.fetchImpl,
+      });
+      assert.equal(resolved3, cachedBin);
+      assert.equal(release.getFetchCount(), 4);
+      assert.equal(
+        (await fsp.lstat(cachedBin)).isSymbolicLink(),
+        false,
+        "cached binary must not remain a symlink",
+      );
+      assert.equal(
+        await fsp.readFile(externalTarget, "utf8"),
+        "keep-external-target-intact",
+      );
+    }
+
+    // 3. POSIX group/world-writable cached binary -> rejected & re-downloaded
+    if (process.platform !== "win32") {
+      await fsp.chmod(cachedBin, 0o777);
+      const countBefore = release.getFetchCount();
+      await ensureBinary({
+        env: cacheEnv,
+        version: "0.1.2",
+        fetchImpl: release.fetchImpl,
+      });
+      assert.equal(release.getFetchCount(), countBefore + 2);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("loadHmrModule rejects symlink and out-of-scripts HMR modules", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-sec-"));
+  try {
+    const scriptsDir = path.join(tmpDir, "scripts");
+    const siblingEvilDir = path.join(tmpDir, "scripts-evil");
+    await fsp.mkdir(scriptsDir, { recursive: true });
+    await fsp.mkdir(siblingEvilDir, { recursive: true });
+
+    const validModule = path.join(scriptsDir, "valid-hmr.mjs");
+    const outsideModule = path.join(siblingEvilDir, "evil-hmr.mjs");
+    const symlinkModule = path.join(scriptsDir, "link-hmr.mjs");
+    const validSrc = "export async function runHmrSession() { return { action: 'exit', code: 0 }; }\n";
+    await fsp.writeFile(validModule, validSrc);
+    await fsp.writeFile(outsideModule, validSrc);
+
+    // Sibling prefix trap (scripts-evil vs scripts) must be rejected
+    await assert.rejects(
+      () => loadHmrModule(outsideModule, 1, { allowedDir: scriptsDir }),
+      /outside scripts directory/i,
+    );
+
+    // Default allowedDir rejects modules in os.tmpdir()
+    await assert.rejects(
+      () => loadHmrModule(validModule, 1),
+      /outside scripts directory/i,
+    );
+
+    // Valid module inside allowedDir loads cleanly
+    const loaded = await loadHmrModule(validModule, 1, { allowedDir: scriptsDir });
+    assert.equal(typeof loaded.mod.runHmrSession, "function");
+
+    // Symlink inside scriptsDir must be rejected
+    let symlinkCreated = false;
+    try {
+      await fsp.symlink(validModule, symlinkModule);
+      symlinkCreated = true;
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "ENOTSUP") {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      await assert.rejects(
+        () => loadHmrModule(symlinkModule, 1, { allowedDir: scriptsDir }),
+        /Refusing symlink HMR module/,
+      );
+    }
+
+    // POSIX group/world-writable HMR module must be rejected
+    if (process.platform !== "win32") {
+      await fsp.chmod(validModule, 0o666);
+      await assert.rejects(
+        () => loadHmrModule(validModule, 2, { allowedDir: scriptsDir }),
+        /Refusing group\/world-writable HMR module/,
+      );
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("findOnPath rejects broken symlinks and accepts valid symlinks", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-path-sym-"));
+  try {
+    const brokenDir = path.join(tmpDir, "broken");
+    const goodDir = path.join(tmpDir, "good");
+    const targetDir = path.join(tmpDir, "target");
+    await fsp.mkdir(brokenDir, { recursive: true });
+    await fsp.mkdir(goodDir, { recursive: true });
+    await fsp.mkdir(targetDir, { recursive: true });
+
+    const binaryName =
+      process.platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
+    const realTarget = path.join(targetDir, binaryName);
+    await fsp.writeFile(realTarget, "binary");
+    if (process.platform !== "win32") {
+      await fsp.chmod(realTarget, 0o755);
+    }
+
+    const brokenLink = path.join(brokenDir, binaryName);
+    const goodLink = path.join(goodDir, binaryName);
+    let symlinksOk = false;
+    try {
+      await fsp.symlink(path.join(tmpDir, "nonexistent"), brokenLink);
+      await fsp.symlink(realTarget, goodLink);
+      symlinksOk = true;
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "ENOTSUP") {
+        throw err;
+      }
+    }
+
+    if (symlinksOk) {
+      const delimiter = process.platform === "win32" ? ";" : ":";
+      const found = findOnPath({
+        env: { PATH: [brokenDir, goodDir].join(delimiter) },
+        platform: process.platform,
+      });
+      assert.equal(found, goodLink);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("rules/AGENTS.md stays under 1200 bytes and documents lazy_inspect resource companion loading", async () => {
+  const raw = await fsp.readFile(path.join(repoRoot, "rules", "AGENTS.md"));
+  assert.ok(raw.length < 1200, `rules/AGENTS.md is ${raw.length} bytes (>= 1200)`);
+  const text = raw.toString("utf8");
+  assert.match(text, /lazy_inspect/);
+  assert.match(text, /resource/);
+  assert.match(text, /resources\/read/);
+});
+
+test("loader and installer scripts avoid predictable PID temp filenames", async () => {
+  const mcpSrc = await fsp.readFile(launcherPath, "utf8");
+  const wrapperSrc = await fsp.readFile(
+    path.join(repoRoot, "wrappers", "node", "bin", "agy-lazy.mjs"),
+    "utf8",
+  );
+  const installShSrc = await fsp.readFile(
+    path.join(repoRoot, "wrappers", "shell", "install.sh"),
+    "utf8",
+  );
+  assert.doesNotMatch(mcpSrc, /\.tmp-\$\{process\.pid\}/);
+  assert.doesNotMatch(wrapperSrc, /\.tmp-\$\{process\.pid\}/);
+  assert.doesNotMatch(installShSrc, /\.\$\$/);
+  assert.match(installShSrc, /mktemp\s+"\$\{INSTALL_DIR\}\/\.agy-lazy\.new\.X+"/);
+  assert.match(installShSrc, /mktemp\s+"\$\{dst_parent\}\/\.agy-lazy-upd\.X+"/);
+});
+
+test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or with mismatched digest", async () => {
+  const { findCachedLauncherBinary, resolveBinaryPath } = await import(
+    "../scripts/agy-lazy-session-hook.mjs"
+  );
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hook-sec-"));
+  try {
+    const isWin = process.platform === "win32";
+    const exeName = isWin ? "agy-lazy.exe" : "agy-lazy";
+    const targetTriple = isWin ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl";
+    const cacheEnv = isWin
+      ? { LOCALAPPDATA: path.join(tmpDir, "local") }
+      : process.platform === "darwin"
+        ? {}
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg") };
+    const cacheRoot = isWin
+      ? path.join(cacheEnv.LOCALAPPDATA, "agy-lazy", "cache")
+      : process.platform === "darwin"
+        ? path.join(tmpDir, "Library", "Caches", "agy-lazy")
+        : path.join(cacheEnv.XDG_CACHE_HOME, "agy-lazy");
+
+    // 1. Missing .sha256 sidecar -> rejected
+    const missingSidecarBin = path.join(cacheRoot, "v0.1.3", targetTriple, exeName);
+    await fsp.mkdir(path.dirname(missingSidecarBin), { recursive: true });
+    await fsp.writeFile(missingSidecarBin, "unverified-binary");
+    if (!isWin) {
+      await fsp.chmod(missingSidecarBin, 0o755);
+    }
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+      null,
+    );
+    assert.equal(
+      resolveBinaryPath({ ...cacheEnv, PATH: "" }, process.platform, tmpDir),
+      null,
+    );
+
+    // 2. Mismatched .sha256 digest -> rejected
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${"0".repeat(64)}\n`);
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+      null,
+    );
+
+    // 3. Uppercase 64-hex .sha256 -> rejected (requires lowercase 64-hex)
+    const upperDigest = sha256Buffer(Buffer.from("unverified-binary")).toUpperCase();
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${upperDigest}\n`);
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+      null,
+    );
+
+    // 4. Valid older version v0.1.2 is selected when v0.1.3 sidecar is untrusted
+    const validOldBin = path.join(cacheRoot, "v0.1.2", targetTriple, exeName);
+    await fsp.mkdir(path.dirname(validOldBin), { recursive: true });
+    await fsp.writeFile(validOldBin, "trusted-v0.1.2");
+    if (!isWin) {
+      await fsp.chmod(validOldBin, 0o755);
+    }
+    await fsp.writeFile(
+      `${validOldBin}.sha256`,
+      `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+    );
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+      validOldBin,
+    );
+
+    // 5. Symlinked cached binary -> rejected
+    const symlinkDir = path.join(cacheRoot, "v0.1.4", targetTriple);
+    await fsp.mkdir(symlinkDir, { recursive: true });
+    const symlinkBin = path.join(symlinkDir, exeName);
+    let symlinkCreated = false;
+    try {
+      await fsp.symlink(validOldBin, symlinkBin);
+      symlinkCreated = true;
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "ENOTSUP") {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      await fsp.writeFile(
+        `${symlinkBin}.sha256`,
+        `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+      );
+      assert.equal(
+        findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+        validOldBin,
+      );
+    }
+
+    // 6. POSIX group/world-writable binary -> rejected on POSIX hosts
+    if (!isWin) {
+      await fsp.chmod(validOldBin, 0o777);
+      assert.equal(
+        findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+        null,
+      );
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("install.sh enforces --proto '=https' and --proto-redir '=https' on curl downloads", async () => {
+  const installShSrc = await fsp.readFile(
+    path.join(repoRoot, "wrappers", "shell", "install.sh"),
+    "utf8",
+  );
+  assert.match(installShSrc, /curl\b[^\n]*--proto '=https'/);
+  assert.match(installShSrc, /curl\b[^\n]*--proto-redir '=https'/);
+});
+
+test("isTrustedRegularStat(stat, platform) checks 0o022 mode bits regardless of host OS", () => {
+  const regularClean = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100755,
+  };
+  const regularGroupWritable = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100775,
+  };
+  const regularWorldWritable = {
+    isSymbolicLink: () => false,
+    isFile: () => true,
+    mode: 0o100757,
+  };
+  const symlinkStat = {
+    isSymbolicLink: () => true,
+    isFile: () => false,
+    mode: 0o120755,
+  };
+
+  assert.equal(isTrustedRegularStat(regularClean, "linux"), true);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "linux"), false);
+  assert.equal(isTrustedRegularStat(regularWorldWritable, "linux"), false);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "darwin"), false);
+  assert.equal(isTrustedRegularStat(regularGroupWritable, "win32"), true);
+  assert.equal(isTrustedRegularStat(symlinkStat, "linux"), false);
 });

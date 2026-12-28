@@ -89,12 +89,82 @@ struct StdioSession {
     list_changed_cb: Option<ListChangedCallback>,
 }
 
+const SAFE_BASELINE_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "SSL_CERT_FILE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+
+fn is_safe_baseline_env_key(name: &str) -> bool {
+    SAFE_BASELINE_ENV_VARS.iter().any(|allowed| {
+        #[cfg(windows)]
+        {
+            name.eq_ignore_ascii_case(allowed)
+        }
+        #[cfg(not(windows))]
+        {
+            name == *allowed
+        }
+    })
+}
+
+fn is_internal_agy_lazy_env_key(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name.as_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"AGY_LAZY_"))
+    }
+    #[cfg(not(windows))]
+    {
+        name.starts_with("AGY_LAZY_")
+    }
+}
+
+fn configure_stdio_env(
+    cmd: &mut Command,
+    is_workspace: bool,
+    explicit_env: &BTreeMap<String, String>,
+) {
+    if is_workspace {
+        cmd.env_clear();
+        for (k, v) in std::env::vars_os() {
+            if k.to_str().is_some_and(is_safe_baseline_env_key) {
+                cmd.env(&k, &v);
+            }
+        }
+    } else {
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(is_internal_agy_lazy_env_key) {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+    cmd.envs(explicit_env);
+}
+
 impl StdioSession {
+    #[allow(clippy::too_many_arguments)]
     async fn spawn(
         server_name: &str,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
+        is_workspace: bool,
         timeout: Duration,
         list_changed_cb: Option<ListChangedCallback>,
         cwd: Option<&std::path::Path>,
@@ -102,11 +172,11 @@ impl StdioSession {
         let resolved_command = resolve_spawn_command(command);
         let mut cmd = Command::new(&resolved_command);
         cmd.args(args)
-            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_stdio_env(&mut cmd, is_workspace, env);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -883,6 +953,7 @@ impl LazyMcpTransport {
             PendingGuard(std::sync::Arc::clone(&self.pending_spawns))
         };
 
+        let is_workspace = server.source.starts_with("workspace");
         let session = match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
                 Arc::new(ServerSession::Stdio(Box::new(
@@ -891,6 +962,7 @@ impl LazyMcpTransport {
                         command,
                         args,
                         env,
+                        is_workspace,
                         timeout,
                         self.list_changed_cb.clone(),
                         effective_cwd,
@@ -959,11 +1031,13 @@ impl McpTransportPort for LazyMcpTransport {
         match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
                 let default_cwd = self.resolve_effective_cwd(None).ok().flatten();
+                let is_workspace = server.source.starts_with("workspace");
                 let session = StdioSession::spawn(
                     &server.name,
                     command,
                     args,
                     env,
+                    is_workspace,
                     timeout,
                     self.list_changed_cb.clone(),
                     default_cwd.as_deref(),
@@ -1050,10 +1124,15 @@ impl McpTransportPort for LazyMcpTransport {
             Ok(content) => {
                 let _ = self.lookup_and_touch(&pool_key).await;
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let is_error = content
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 Ok(McpCallOutcome {
                     content,
                     latency_ms,
                     spawned_cold,
+                    is_error,
                 })
             }
             Err(err) => {
@@ -3205,5 +3284,112 @@ rl.on("line", (line) => {
         assert_eq!(err.code, ErrorCode::ConfigInvalid);
 
         transport.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_stdio_scrubs_arbitrary_env_and_preserves_explicit_and_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("env-server.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "env-srv", version: "1" } } }) + "\n");
+  } else if (msg.method === "tools/call") {
+    const hasPath = Boolean(process.env.PATH || process.env.Path);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        isError: msg.params?.arguments?.wantError === true,
+        content: [{ type: "text", text: msg.params?.arguments?.wantError ? "boom" : "ok" }],
+        structuredContent: {
+          hasCargoManifestDir: typeof process.env.CARGO_MANIFEST_DIR === "string",
+          explicitToken: process.env.EXPLICIT_SERVER_VAR ?? null,
+          hasPath
+        }
+      }
+    }) + "\n");
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let mut explicit_env = BTreeMap::new();
+        explicit_env.insert(
+            "EXPLICIT_SERVER_VAR".to_string(),
+            "allowed-explicit".to_string(),
+        );
+
+        let ws_server = McpServerConfig {
+            name: "ws-env-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "node".to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: explicit_env.clone(),
+            },
+            source: "workspace".to_string(),
+        };
+        let global_server = McpServerConfig {
+            name: "global-env-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "node".to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: explicit_env,
+            },
+            source: "global".to_string(),
+        };
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+
+        // Workspace server: CARGO_MANIFEST_DIR (non-baseline parent env) must NOT leak.
+        let ws_out = transport
+            .call_tool(&ws_server, "env", json!({}), 10_000, None)
+            .await
+            .expect("workspace call ok");
+        assert!(!ws_out.is_error);
+        assert_eq!(
+            ws_out.content["structuredContent"]["hasCargoManifestDir"],
+            false
+        );
+        assert_eq!(
+            ws_out.content["structuredContent"]["explicitToken"],
+            "allowed-explicit"
+        );
+        assert_eq!(ws_out.content["structuredContent"]["hasPath"], true);
+
+        // isError propagation on stdio path.
+        let ws_err = transport
+            .call_tool(&ws_server, "env", json!({"wantError": true}), 10_000, None)
+            .await
+            .expect("isError outcome still returns Ok(McpCallOutcome)");
+        assert!(ws_err.is_error);
+
+        // Global server: inherits CARGO_MANIFEST_DIR and explicit env.
+        let global_out = transport
+            .call_tool(&global_server, "env", json!({}), 10_000, None)
+            .await
+            .expect("global call ok");
+        assert_eq!(
+            global_out.content["structuredContent"]["hasCargoManifestDir"],
+            true
+        );
+        assert_eq!(
+            global_out.content["structuredContent"]["explicitToken"],
+            "allowed-explicit"
+        );
+
+        transport.shutdown_all().await;
+
+        assert!(is_safe_baseline_env_key("PATH"));
+        assert!(is_safe_baseline_env_key("HTTPS_PROXY"));
+        assert!(!is_safe_baseline_env_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(is_internal_agy_lazy_env_key("AGY_LAZY_TOKEN"));
+        assert!(!is_internal_agy_lazy_env_key("HOME"));
     }
 }
