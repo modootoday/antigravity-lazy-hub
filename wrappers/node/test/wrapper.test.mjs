@@ -384,7 +384,15 @@ test("wrapper ensureBinary rejects/re-downloads tampered cached binary and symli
     const tarArgs = targetInfo.isWindows
       ? ["-a", "-cf", archivePath, "-C", stageDir, asset.extractDirName]
       : ["-czf", archivePath, "-C", stageDir, asset.extractDirName];
-    const tarRes = spawnSync("tar", tarArgs, { encoding: "utf8" });
+    const tarBin =
+      process.platform === "win32"
+        ? path.join(
+            process.env.SystemRoot || "C:\\Windows",
+            "System32",
+            "tar.exe",
+          )
+        : "tar";
+    const tarRes = spawnSync(tarBin, tarArgs, { encoding: "utf8" });
     assert.equal(tarRes.status, 0, tarRes.stderr || tarRes.stdout);
 
     const archiveBytes = await fsp.readFile(archivePath);

@@ -2607,7 +2607,15 @@ async function buildMockReleaseFetch({
   const tarArgs = targetInfo.isWindows
     ? ["-a", "-cf", archivePath, "-C", stageDir, asset.extractDirName]
     : ["-czf", archivePath, "-C", stageDir, asset.extractDirName];
-  const tarRes = spawnSync("tar", tarArgs, { encoding: "utf8" });
+  const tarBin =
+    process.platform === "win32"
+      ? path.join(
+          process.env.SystemRoot || "C:\\Windows",
+          "System32",
+          "tar.exe",
+        )
+      : "tar";
+  const tarRes = spawnSync(tarBin, tarArgs, { encoding: "utf8" });
   assert.equal(tarRes.status, 0, tarRes.stderr || tarRes.stdout);
 
   const archiveBytes = await fsp.readFile(archivePath);
@@ -3598,8 +3606,16 @@ test("install.ps1 supports -AddToPath, ARM64 mapping, -BaseUrl HTTPS validation,
     await fsp.writeFile(path.join(stageDir, "agy-lazy.exe"), "offline-ps1-binary");
 
     const archivePath = path.join(tmpDir, archiveName);
+    const tarBin =
+      process.platform === "win32"
+        ? path.join(
+            process.env.SystemRoot || "C:\\Windows",
+            "System32",
+            "tar.exe",
+          )
+        : "tar";
     const tarRes = spawnSync(
-      "tar",
+      tarBin,
       ["-a", "-cf", archivePath, "-C", stageRoot, dirName],
       { encoding: "utf8" },
     );

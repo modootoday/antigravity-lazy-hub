@@ -1035,8 +1035,13 @@ async function extractArchive(archivePath, outDir, targetInfo) {
 
   if (targetInfo.isWindows) {
     await inspectZipArchive(archivePath);
+    const winTar = path.join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "tar.exe",
+    );
     try {
-      await runCommand("tar", ["-xf", archivePath, "-C", outDir]);
+      await runCommand(winTar, ["-xf", archivePath, "-C", outDir]);
       return;
     } catch {
       await runCommand(
@@ -1045,7 +1050,7 @@ async function extractArchive(archivePath, outDir, targetInfo) {
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          "Expand-Archive -LiteralPath $env:AGY_LAZY_ZIP_PATH -DestinationPath $env:AGY_LAZY_EXTRACT_DIR -Force",
+          "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_LAZY_ZIP_PATH, $env:AGY_LAZY_EXTRACT_DIR)",
         ],
         {
           env: {
