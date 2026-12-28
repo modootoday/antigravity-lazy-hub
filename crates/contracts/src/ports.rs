@@ -99,6 +99,7 @@ pub trait McpTransportPort: Send + Sync {
         tool_name: &str,
         arguments: Value,
         timeout_ms: u64,
+        cwd: Option<&std::path::Path>,
     ) -> Result<McpCallOutcome, AgyLazyError>;
 
     async fn shutdown_idle(&self) -> usize;

@@ -153,6 +153,9 @@ enum Command {
         /// JSON object string of arguments passed to the skill or MCP tool.
         #[arg(long, default_value = "{}")]
         args: String,
+        /// Optional working directory for workspace-scoped stdio MCP servers.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
         /// Sandboxed Lua 5.4 pipeline script (mutually exclusive with `id`).
         #[arg(long, conflicts_with = "id")]
         pipeline: Option<String>,
@@ -540,6 +543,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
         Command::Call {
             id,
             args,
+            cwd,
             pipeline,
             select,
             max_result_chars,
@@ -555,6 +559,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 &app,
                 id,
                 &args,
+                cwd.map(|p| p.display().to_string()),
                 pipeline,
                 select_opt,
                 max_result_chars,

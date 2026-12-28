@@ -4,8 +4,9 @@ use crate::integrity::{
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::projection::{
-    merge_disabled_mcp_servers, reconcile_global_config_baseline, render_demoted_rule_markdown,
-    render_projected_file, render_proxied_plugin_mcp_config, validate_disable_plugins,
+    merge_disabled_mcp_servers, reconcile_global_config_baseline, render_catalog_index_markdown,
+    render_demoted_rule_markdown, render_projected_file, render_proxied_plugin_mcp_config,
+    validate_disable_plugins,
 };
 use crate::protection::{evaluate_protection, extract_source_plugin};
 use crate::vault::{
@@ -1077,6 +1078,66 @@ impl AdapterProjectionPort for AntigravityAdapter {
                         backup_file: Some(backup_file),
                         backed_up_at: now,
                     });
+                }
+            }
+        }
+
+        // Auto-generate compact `always_on` catalog index rule inside `plugins/agy-lazy/rules/`
+        // so the LLM knows which domains exist behind `lazy_find` with minimal token overhead.
+        if plan.scope == ProjectionScope::Global {
+            let self_plugin_dir = self.config_root.join("plugins").join("agy-lazy");
+            if let Ok(meta) = fs::symlink_metadata(&self_plugin_dir) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                    let rel_path = "plugins/agy-lazy/rules/catalog-index.md".to_string();
+                    let key = path_map_key(&rel_path);
+                    if !covered_keys.contains(&key) {
+                        verify_no_symlink_ancestors(&self.config_root, &rel_path)?;
+                        let target_path = resolve_contained_path(&self.config_root, &rel_path)?;
+                        let keep_names: BTreeSet<String> = effective_keep_servers
+                            .iter()
+                            .map(|s| s.name.clone())
+                            .collect();
+                        let catalog_bytes = render_catalog_index_markdown(plan, &keep_names);
+                        covered_keys.insert(key.clone());
+                        projections.push((target_path.clone(), catalog_bytes));
+                        if let Some(preserved) = active_resync
+                            .as_ref()
+                            .and_then(|resync| resync.entries_by_key.get(&key))
+                        {
+                            entries.push(preserved.clone());
+                        } else if target_path.is_file() {
+                            let original_bytes = fs::read(&target_path).map_err(|err| {
+                                AgyLazyError::new(
+                                    ErrorCode::AdapterIoError,
+                                    format!(
+                                        "failed to read existing catalog index '{}': {err}",
+                                        target_path.display()
+                                    ),
+                                )
+                            })?;
+                            let digest = sha256_hex(&original_bytes);
+                            let backup_file =
+                                make_backup_filename(&checkpoint_id, next_backup_idx, &rel_path);
+                            let backup_path =
+                                resolve_contained_path(&self.snapshot_dir, &backup_file)?;
+                            pending_backups.push((backup_path, original_bytes));
+                            entries.push(SnapshotEntry {
+                                relative_path: rel_path,
+                                original_exists: true,
+                                sha256: Some(digest),
+                                backup_file: Some(backup_file),
+                                backed_up_at: now,
+                            });
+                        } else {
+                            entries.push(SnapshotEntry {
+                                relative_path: rel_path,
+                                original_exists: false,
+                                sha256: None,
+                                backup_file: None,
+                                backed_up_at: now,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -4504,5 +4565,100 @@ mod tests {
         adapter
             .verify_snapshot_integrity()
             .expect("integrity still green after prune");
+    }
+
+    #[test]
+    fn global_sync_writes_catalog_index_idempotently_caps_size_and_restore_removes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_root = tmp.path().join("global");
+        fs::create_dir_all(config_root.join("plugins").join("agy-lazy")).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let adapter = AntigravityAdapter::new_with_scope(
+            config_root.clone(),
+            &AdapterConfig::default(),
+            ProjectionScope::Global,
+        );
+        let mut skills = Vec::new();
+        for i in 0..200 {
+            skills.push(agy_lazy_contracts::SkillDescriptor {
+                id: format!("skill:plug-{i:03}:skill-{i:03}"),
+                name: format!("skill-{i:03}"),
+                source: format!("global:plugin:plug-{i:03}"),
+                summary: "summary".to_string(),
+                description: "description".to_string(),
+                body: "body".to_string(),
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 10,
+            });
+        }
+        let mut plan = ProjectionPlan {
+            scope: ProjectionScope::Global,
+            pinned_items: vec![],
+            pinned_servers: vec![],
+            disable_plugins: vec![],
+            meta_server: meta_server(),
+            inventory: ManagedInventory {
+                schema_version: agy_lazy_contracts::INVENTORY_SCHEMA_VERSION,
+                created_at: Utc::now(),
+                scope: ProjectionScope::Global,
+                baseline_static_tokens: 0,
+                servers: vec![McpServerConfig {
+                    name: "arks".to_string(),
+                    transport: agy_lazy_contracts::McpTransportKind::Stdio {
+                        command: "arks".to_string(),
+                        args: vec!["mcp".to_string()],
+                        env: BTreeMap::new(),
+                    },
+                    source: "global:plugin:arks".to_string(),
+                }],
+                skills,
+                disabled_plugins: vec![],
+                vaulted_skills: vec![],
+                vaulted_links: vec![],
+            },
+            protection: Default::default(),
+            plugin_capabilities: vec![],
+            protected_plugins: vec![],
+            whitelisted_servers: vec![],
+            vault_skill_dirs: vec![],
+            vault_plugin_skill_targets: vec![],
+            demote_plugin_rule_targets: vec![],
+            proxy_plugin_mcp_targets: vec![],
+            vault_link_dirs: vec![],
+        };
+        let m1 = adapter.sync(&plan).expect("first sync ok");
+        let idx_path = config_root
+            .join("plugins")
+            .join("agy-lazy")
+            .join("rules")
+            .join("catalog-index.md");
+        assert!(idx_path.is_file(), "catalog-index.md must be created");
+        let text = fs::read_to_string(&idx_path).unwrap();
+        assert!(text.contains("trigger: always_on"));
+        assert!(text.contains("arks"));
+        assert!(
+            text.chars().count() <= 2200,
+            "catalog-index.md exceeded 2200 chars: {}",
+            text.chars().count()
+        );
+        assert!(m1.entries.iter().any(|e| e.relative_path
+            == "plugins/agy-lazy/rules/catalog-index.md"
+            && !e.original_exists));
+
+        // Second sync must stay idempotent and preserve the original entry.
+        plan.inventory.created_at = Utc::now();
+        let m2 = adapter.sync(&plan).expect("second sync ok");
+        let text2 = fs::read_to_string(&idx_path).unwrap();
+        assert_eq!(text, text2);
+        assert!(m2.entries.iter().any(|e| e.relative_path
+            == "plugins/agy-lazy/rules/catalog-index.md"
+            && !e.original_exists));
+
+        // Restore must cleanly delete the generated catalog-index.md.
+        adapter.restore().expect("restore ok");
+        assert!(!idx_path.exists(), "restore must delete catalog-index.md");
     }
 }

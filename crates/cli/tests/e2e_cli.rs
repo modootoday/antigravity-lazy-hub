@@ -1621,7 +1621,12 @@ promote_after_searches = 3
         String::from_utf8_lossy(&sync_out.stderr)
     );
     let manifest: Value = serde_json::from_slice(&sync_out.stdout).expect("manifest JSON");
-    assert_eq!(manifest["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["entries"].as_array().unwrap().len(), 5);
+    assert!(manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["relative_path"] == "plugins/agy-lazy/rules/catalog-index.md"));
 
     // Verify official projections & non-destructive global config.json merge.
     let proj_mcp: Value =

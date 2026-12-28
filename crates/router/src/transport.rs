@@ -42,6 +42,7 @@ pub struct LazyMcpTransport {
     pending_spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     oauth_broker: Option<Arc<OAuthBroker>>,
     list_changed_cb: Option<ListChangedCallback>,
+    default_cwd: std::sync::RwLock<Option<std::path::PathBuf>>,
 }
 
 struct PoolEntry {
@@ -96,6 +97,7 @@ impl StdioSession {
         env: &BTreeMap<String, String>,
         timeout: Duration,
         list_changed_cb: Option<ListChangedCallback>,
+        cwd: Option<&std::path::Path>,
     ) -> Result<Self, AgyLazyError> {
         let resolved_command = resolve_spawn_command(command);
         let mut cmd = Command::new(&resolved_command);
@@ -105,6 +107,9 @@ impl StdioSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             AgyLazyError::new(
@@ -732,7 +737,73 @@ impl LazyMcpTransport {
             pending_spawns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oauth_broker: None,
             list_changed_cb: None,
+            default_cwd: std::sync::RwLock::new(None),
         })
+    }
+
+    pub fn with_default_cwd(self, cwd: Option<std::path::PathBuf>) -> Self {
+        if let Ok(mut guard) = self.default_cwd.write() {
+            *guard = cwd;
+        }
+        self
+    }
+
+    pub fn set_default_cwd(&self, cwd: Option<std::path::PathBuf>) {
+        if let Ok(mut guard) = self.default_cwd.write() {
+            *guard = cwd;
+        }
+    }
+
+    fn resolve_effective_cwd(
+        &self,
+        override_cwd: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, AgyLazyError> {
+        if let Some(dir) = override_cwd {
+            let raw = dir.to_string_lossy();
+            if raw.trim().is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    "cwd must be a non-empty valid directory path without control characters",
+                ));
+            }
+            if !dir.is_dir() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "cwd '{}' does not exist or is not a directory",
+                        dir.display()
+                    ),
+                ));
+            }
+            let canon = std::fs::canonicalize(dir).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("failed to canonicalize cwd '{}': {err}", dir.display()),
+                )
+            })?;
+            return Ok(Some(strip_windows_verbatim_prefix(&canon)));
+        }
+        let fallback = self
+            .default_cwd
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|p| p.is_dir());
+        Ok(fallback.map(|p| {
+            std::fs::canonicalize(&p)
+                .map(|c| strip_windows_verbatim_prefix(&c))
+                .unwrap_or(p)
+        }))
+    }
+
+    fn pool_key_for(server: &McpServerConfig, effective_cwd: Option<&std::path::Path>) -> String {
+        match (&server.transport, effective_cwd) {
+            (McpTransportKind::Stdio { .. }, Some(dir)) => {
+                let norm = normalize_cwd_key(dir);
+                format!("{}@{norm}", server.name)
+            }
+            _ => server.name.clone(),
+        }
     }
 
     pub fn with_oauth_broker(mut self, broker: Arc<OAuthBroker>) -> Self {
@@ -762,16 +833,18 @@ impl LazyMcpTransport {
         &self,
         server: &McpServerConfig,
         timeout: Duration,
-    ) -> Result<(Arc<ServerSession>, bool), AgyLazyError> {
-        if let Some(session) = self.lookup_and_touch(&server.name).await {
-            return Ok((session, false));
+        effective_cwd: Option<&std::path::Path>,
+    ) -> Result<(Arc<ServerSession>, bool, String), AgyLazyError> {
+        let pool_key = Self::pool_key_for(server, effective_cwd);
+        if let Some(session) = self.lookup_and_touch(&pool_key).await {
+            return Ok((session, false, pool_key));
         }
 
-        let lock = self.spawn_lock_for(&server.name).await;
+        let lock = self.spawn_lock_for(&pool_key).await;
         let _guard = lock.lock().await;
 
-        if let Some(session) = self.lookup_and_touch(&server.name).await {
-            return Ok((session, false));
+        if let Some(session) = self.lookup_and_touch(&pool_key).await {
+            return Ok((session, false, pool_key));
         }
 
         let max_servers = self.config.max_concurrent_servers as usize;
@@ -820,6 +893,7 @@ impl LazyMcpTransport {
                         env,
                         timeout,
                         self.list_changed_cb.clone(),
+                        effective_cwd,
                     )
                     .await?,
                 )))
@@ -842,14 +916,14 @@ impl LazyMcpTransport {
 
         let mut pool = self.pool.lock().await;
         pool.insert(
-            server.name.clone(),
+            pool_key.clone(),
             PoolEntry {
                 session: session.clone(),
                 last_used: Instant::now(),
             },
         );
         drop(_pending_guard);
-        Ok((session, true))
+        Ok((session, true, pool_key))
     }
 
     async fn lookup_and_touch(&self, server_name: &str) -> Option<Arc<ServerSession>> {
@@ -884,6 +958,7 @@ impl McpTransportPort for LazyMcpTransport {
 
         match &server.transport {
             McpTransportKind::Stdio { command, args, env } => {
+                let default_cwd = self.resolve_effective_cwd(None).ok().flatten();
                 let session = StdioSession::spawn(
                     &server.name,
                     command,
@@ -891,6 +966,7 @@ impl McpTransportPort for LazyMcpTransport {
                     env,
                     timeout,
                     self.list_changed_cb.clone(),
+                    default_cwd.as_deref(),
                 )
                 .await?;
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -945,6 +1021,7 @@ impl McpTransportPort for LazyMcpTransport {
         tool_name: &str,
         arguments: Value,
         timeout_ms: u64,
+        cwd: Option<&std::path::Path>,
     ) -> Result<McpCallOutcome, AgyLazyError> {
         let start = Instant::now();
         let eff_ms = if timeout_ms > 0 {
@@ -953,8 +1030,14 @@ impl McpTransportPort for LazyMcpTransport {
             self.config.call_timeout_ms
         };
         let timeout = Duration::from_millis(eff_ms);
+        let effective_cwd = match &server.transport {
+            McpTransportKind::Stdio { .. } => self.resolve_effective_cwd(cwd)?,
+            McpTransportKind::StreamableHttp { .. } => None,
+        };
 
-        let (session, spawned_cold) = self.get_or_spawn(server, timeout).await?;
+        let (session, spawned_cold, pool_key) = self
+            .get_or_spawn(server, timeout, effective_cwd.as_deref())
+            .await?;
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Err(AgyLazyError::new(
@@ -965,7 +1048,7 @@ impl McpTransportPort for LazyMcpTransport {
 
         match session.call_tool(tool_name, arguments, remaining).await {
             Ok(content) => {
-                let _ = self.lookup_and_touch(&server.name).await;
+                let _ = self.lookup_and_touch(&pool_key).await;
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(McpCallOutcome {
                     content,
@@ -994,7 +1077,7 @@ impl McpTransportPort for LazyMcpTransport {
                     && matches!(server.transport, McpTransportKind::Stdio { .. }))
                     || is_http_session_expired
                 {
-                    self.evict_server(&server.name).await;
+                    self.evict_server(&pool_key).await;
                 }
                 Err(err)
             }
@@ -1582,6 +1665,31 @@ fn process_sse_event_block(
     dispatch_sse_event_lines(&data_lines, expected_id, server_name, list_changed_cb)
 }
 
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_cwd_key(path: &std::path::Path) -> String {
+    let norm = strip_windows_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
 /// Parses an MCP Streamable HTTP SSE (`text/event-stream`) body and returns
 /// the JSON-RPC response matching `expected_id`.
 #[cfg(test)]
@@ -1837,14 +1945,14 @@ data: \"result\":{\"ok\":true}}\n\
         };
 
         let first = transport
-            .call_tool(&server, "sum", json!({"a": 1}), 5_000)
+            .call_tool(&server, "sum", json!({"a": 1}), 5_000, None)
             .await
             .expect("first call");
         assert!(first.spawned_cold);
         assert_eq!(first.content["args"]["a"], 1);
 
         let second = transport
-            .call_tool(&server, "sum", json!({"a": 2}), 5_000)
+            .call_tool(&server, "sum", json!({"a": 2}), 5_000, None)
             .await
             .expect("second call");
         assert!(!second.spawned_cold);
@@ -1892,13 +2000,13 @@ data: \"result\":{\"ok\":true}}\n\
         };
 
         let out = transport
-            .call_tool(&sse_server, "ping", json!({"x": true}), 5_000)
+            .call_tool(&sse_server, "ping", json!({"x": true}), 5_000, None)
             .await
             .expect("sse call ok");
         assert_eq!(out.content["args"]["x"], true);
 
         let capped = transport
-            .call_tool(&slow_server, "wait", json!({}), 5_000)
+            .call_tool(&slow_server, "wait", json!({}), 5_000, None)
             .await
             .expect_err("should reject at concurrency limit");
         assert_eq!(capped.code, ErrorCode::RouterConcurrencyLimit);
@@ -1908,7 +2016,7 @@ data: \"result\":{\"ok\":true}}\n\
         assert_eq!(transport.active_count().await, 0);
 
         let timed_out = transport
-            .call_tool(&slow_server, "wait", json!({}), 100)
+            .call_tool(&slow_server, "wait", json!({}), 100, None)
             .await
             .expect_err("should time out");
         assert_eq!(timed_out.code, ErrorCode::RouterTimeout);
@@ -1982,14 +2090,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         };
 
         let first = transport
-            .call_tool(&server, "hello", json!({}), 10_000)
+            .call_tool(&server, "hello", json!({}), 10_000, None)
             .await
             .expect("cold stdio call");
         assert!(first.spawned_cold);
         assert_eq!(first.content["ok"], true);
 
         let second = transport
-            .call_tool(&server, "hello", json!({}), 10_000)
+            .call_tool(&server, "hello", json!({}), 10_000, None)
             .await
             .expect("warm stdio call");
         assert!(!second.spawned_cold);
@@ -2587,7 +2695,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             source: "test".to_string(),
         };
         let err = transport
-            .call_tool(&unauth, "ping", json!({}), 5_000)
+            .call_tool(&unauth, "ping", json!({}), 5_000, None)
             .await
             .expect_err("401 must fail");
         assert!(err.message.contains("401"));
@@ -2605,7 +2713,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             source: "test".to_string(),
         };
         let out = transport
-            .call_tool(&authed, "ping", json!({}), 5_000)
+            .call_tool(&authed, "ping", json!({}), 5_000, None)
             .await
             .expect("authed call ok");
         assert_eq!(out.content["ok"], true);
@@ -2733,7 +2841,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         };
 
         let out = transport
-            .call_tool(&server, "crab", json!({}), 5_000)
+            .call_tool(&server, "crab", json!({}), 5_000, None)
             .await
             .expect("chunked utf-8 SSE call ok");
         assert_eq!(out.content["emoji"], "🦀");
@@ -2879,7 +2987,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         };
 
         let err = transport
-            .call_tool(&server, "bad_params", json!({}), 10_000)
+            .call_tool(&server, "bad_params", json!({}), 10_000, None)
             .await
             .expect_err("jsonrpc -32602 should return error");
         assert_eq!(err.code, ErrorCode::RouterTransportError);
@@ -2895,7 +3003,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(transport.active_count().await, 1);
 
         let ok = transport
-            .call_tool(&server, "good", json!({}), 10_000)
+            .call_tool(&server, "good", json!({}), 10_000, None)
             .await
             .expect("warm follow-up call should succeed");
         assert!(!ok.spawned_cold);
@@ -2999,7 +3107,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         };
 
         let err = transport
-            .call_tool(&server, "ping", json!({}), 5_000)
+            .call_tool(&server, "ping", json!({}), 5_000, None)
             .await
             .expect_err("expired session should return 404 error");
         assert_eq!(err.code, ErrorCode::RouterTransportError);
@@ -3012,12 +3120,90 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert_eq!(transport.active_count().await, 0);
 
         let ok = transport
-            .call_tool(&server, "ping", json!({}), 5_000)
+            .call_tool(&server, "ping", json!({}), 5_000, None)
             .await
             .expect("next call should re-initialize cleanly");
         assert!(ok.spawned_cold);
         assert_eq!(ok.content["session"], "sess-2");
         assert_eq!(init_count.load(Ordering::SeqCst), 2);
+        transport.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_spawns_with_explicit_cwd_and_isolates_pool_per_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("repo-a");
+        let dir_b = tmp.path().join("repo-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let script = tmp.path().join("cwd-server.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "cwd-srv", version: "1" } } }) + "\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: process.cwd() }], structuredContent: { cwd: process.cwd() } } }) + "\n");
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let server = McpServerConfig {
+            name: "cwd-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "node".to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+
+        let out_a = transport
+            .call_tool(&server, "pwd", json!({}), 10_000, Some(&dir_a))
+            .await
+            .expect("call in dir_a");
+        assert!(out_a.spawned_cold);
+        let got_a = out_a.content["structuredContent"]["cwd"].as_str().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(got_a).unwrap(),
+            std::fs::canonicalize(&dir_a).unwrap()
+        );
+
+        let out_b = transport
+            .call_tool(&server, "pwd", json!({}), 10_000, Some(&dir_b))
+            .await
+            .expect("call in dir_b");
+        assert!(
+            out_b.spawned_cold,
+            "distinct cwd must spawn isolated session"
+        );
+        let got_b = out_b.content["structuredContent"]["cwd"].as_str().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(got_b).unwrap(),
+            std::fs::canonicalize(&dir_b).unwrap()
+        );
+        assert_eq!(transport.active_count().await, 2);
+
+        let out_a_warm = transport
+            .call_tool(&server, "pwd", json!({}), 10_000, Some(&dir_a))
+            .await
+            .expect("warm call in dir_a");
+        assert!(!out_a_warm.spawned_cold);
+
+        let missing = tmp.path().join("does-not-exist");
+        let err = transport
+            .call_tool(&server, "pwd", json!({}), 5_000, Some(&missing))
+            .await
+            .expect_err("missing cwd must fail closed");
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+
         transport.shutdown_all().await;
     }
 }

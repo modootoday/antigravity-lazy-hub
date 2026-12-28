@@ -305,6 +305,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let call_in = LazyCallInput {
         id: Some("skill:spec-gate".to_string()),
         arguments: Some(args.clone()),
+        cwd: None,
         pipeline: None,
         select: Some(vec!["items[].id".to_string()]),
         max_result_chars: Some(8192),
@@ -321,6 +322,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let pipeline_in = LazyCallInput {
         id: None,
         arguments: None,
+        cwd: None,
         pipeline: Some("return call('mcp:github:list_prs', {})".to_string()),
         select: Some(vec!["title".to_string()]),
         max_result_chars: Some(4096),
@@ -336,6 +338,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let bad_both = LazyCallInput {
         id: Some("skill:spec-gate".to_string()),
         arguments: Some(args.clone()),
+        cwd: None,
         pipeline: Some("return 1".to_string()),
         select: None,
         max_result_chars: None,
@@ -354,6 +357,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let bad_partial = LazyCallInput {
         id: Some("skill:spec-gate".to_string()),
         arguments: None,
+        cwd: None,
         pipeline: None,
         select: None,
         max_result_chars: None,
@@ -372,6 +376,7 @@ fn meta_tools_dtos_match_draft_2020_12_schema() {
     let bad_empty = LazyCallInput {
         id: None,
         arguments: None,
+        cwd: None,
         pipeline: None,
         select: None,
         max_result_chars: None,

@@ -532,10 +532,12 @@ pub fn run_inspect(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_call(
     app: &AppRuntime,
     id: Option<String>,
     args_json: &str,
+    cwd: Option<String>,
     pipeline: Option<String>,
     select: Option<Vec<String>>,
     max_result_chars: Option<usize>,
@@ -545,6 +547,7 @@ pub async fn run_call(
         (None, Some(script)) => LazyCallInput {
             id: None,
             arguments: None,
+            cwd,
             pipeline: Some(script),
             select,
             max_result_chars,
@@ -569,6 +572,7 @@ pub async fn run_call(
             LazyCallInput {
                 id: Some(call_id),
                 arguments: Some(arguments),
+                cwd,
                 pipeline: None,
                 select,
                 max_result_chars,
