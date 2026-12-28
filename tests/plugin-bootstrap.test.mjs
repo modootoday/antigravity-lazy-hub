@@ -2410,12 +2410,14 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
   try {
     // Windows 2-level cache: %LOCALAPPDATA%\agy-lazy\cache\<tag>\<target>\agy-lazy.exe
     const localAppData = path.join(tmpDir, "LocalAppData");
+    const winTriple =
+      process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
     const winTarget = path.join(
       localAppData,
       "agy-lazy",
       "cache",
       "v0.1.2",
-      "x86_64-pc-windows-msvc",
+      winTriple,
       "agy-lazy.exe",
     );
     const winOldRc = path.join(
@@ -2423,7 +2425,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
       "agy-lazy",
       "cache",
       "v0.1.2-rc.9",
-      "x86_64-pc-windows-msvc",
+      winTriple,
       "agy-lazy.exe",
     );
     await fsp.mkdir(path.dirname(winTarget), { recursive: true });
@@ -2948,7 +2950,17 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
   try {
     const isWin = process.platform === "win32";
     const exeName = isWin ? "agy-lazy.exe" : "agy-lazy";
-    const targetTriple = isWin ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl";
+    const targetTriple = isWin
+      ? process.arch === "arm64"
+        ? "aarch64-pc-windows-msvc"
+        : "x86_64-pc-windows-msvc"
+      : process.platform === "darwin"
+        ? process.arch === "arm64"
+          ? "aarch64-apple-darwin"
+          : "x86_64-apple-darwin"
+        : process.arch === "arm64"
+          ? "aarch64-unknown-linux-musl"
+          : "x86_64-unknown-linux-musl";
     const cacheEnv = isWin
       ? { LOCALAPPDATA: path.join(tmpDir, "local") }
       : process.platform === "darwin"
@@ -3291,10 +3303,16 @@ test("session-hook prefers v<pluginVersion> cached binary over newer SemVer tag 
     const isWin = process.platform === "win32";
     const exeName = isWin ? "agy-lazy.exe" : "agy-lazy";
     const targetTriple = isWin
-      ? "x86_64-pc-windows-msvc"
+      ? process.arch === "arm64"
+        ? "aarch64-pc-windows-msvc"
+        : "x86_64-pc-windows-msvc"
       : process.platform === "darwin"
-        ? "aarch64-apple-darwin"
-        : "x86_64-unknown-linux-musl";
+        ? process.arch === "arm64"
+          ? "aarch64-apple-darwin"
+          : "x86_64-apple-darwin"
+        : process.arch === "arm64"
+          ? "aarch64-unknown-linux-musl"
+          : "x86_64-unknown-linux-musl";
     const cacheEnv = isWin
       ? { LOCALAPPDATA: path.join(tmpDir, "local"), PATH: "" }
       : process.platform === "darwin"
@@ -4867,6 +4885,16 @@ test("M18: already-exited child in createWorkerState marks retired synchronously
         liveReceived.push(chunk.toString("utf8"));
         return true;
       },
+      end() {
+        PassThrough.prototype.end.call(this);
+        setImmediate(() => {
+          if (liveChild.exitCode === null && liveChild.signalCode === null) {
+            liveChild.exitCode = 0;
+            liveChild.emit("exit", 0, null);
+          }
+        });
+        return this;
+      },
     }),
     stdout: new PassThrough(),
     kill() {
@@ -5431,22 +5459,27 @@ test("L21: runHmrSession checks isShuttingDown before re-adopting state.activeCh
       this.emit("exit", 0, null);
     },
   });
-  const res = await runHmrSession({
-    args: ["serve"],
-    isShuttingDown: () => true,
-    pollIntervalMs: 0,
-    inventoryPaths: [],
-    manifestCandidates: [],
-    env: {},
-    state: {
-      activeChild: fakeChild,
-      activeBinaryPath: "mock-bin",
-      pendingQueue: [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })],
-    },
-  });
-  assert.deepEqual(res, { action: "exit", code: 0 });
-  assert.equal(flushed, 0);
-  assert.equal(killed, true);
+  const keepAlive = setTimeout(() => {}, 2000);
+  try {
+    const res = await runHmrSession({
+      args: ["serve"],
+      isShuttingDown: () => true,
+      pollIntervalMs: 0,
+      inventoryPaths: [],
+      manifestCandidates: [],
+      env: {},
+      state: {
+        activeChild: fakeChild,
+        activeBinaryPath: "mock-bin",
+        pendingQueue: [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })],
+      },
+    });
+    assert.deepEqual(res, { action: "exit", code: 0 });
+    assert.equal(flushed, 0);
+    assert.equal(killed, true);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test("L22: session-hook gates Path fallback on win32, filters target triples to host OS/arch, and strips C1 controls", async () => {
