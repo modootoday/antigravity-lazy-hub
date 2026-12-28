@@ -20,9 +20,7 @@ use std::process::Command;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-#[cfg(windows)]
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-#[cfg(windows)]
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 /// Validated, pre-read plan for vaulting a single direct `skills/<dir_name>/` directory.
