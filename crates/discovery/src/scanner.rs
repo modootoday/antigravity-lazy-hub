@@ -1,6 +1,7 @@
 use crate::cache::{cache_scope_for_source, current_unix_ms, CacheLookup, SchemaCache};
 use crate::capabilities::{
-    is_plugin_manifest_disabled, read_disabled_plugins_from_config, PLUGIN_MCP_CONFIG_CANDIDATES,
+    is_plugin_manifest_disabled, read_disabled_plugins_from_config,
+    strip_partial_auth_overlay_entries_json, PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 use crate::frontmatter::{parse_err, parse_skill_markdown};
 use crate::manifest::{
@@ -264,7 +265,7 @@ impl AntigravityDiscovery {
                         Ok(raw) => {
                             let effective_raw = if *rel == "com.google.antigravity/mcp_config.json"
                             {
-                                strip_partial_auth_overlay_entries(&raw)
+                                strip_partial_auth_overlay_entries_json(&raw)
                             } else {
                                 raw
                             };
@@ -682,30 +683,4 @@ fn compact_summary(raw: &str, max_chars: usize) -> String {
 fn default_global_config_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".gemini").join("config"))
-}
-
-fn strip_partial_auth_overlay_entries(raw: &str) -> String {
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return raw.to_string();
-    };
-    let Some(servers) = val
-        .get_mut("mcpServers")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return raw.to_string();
-    };
-    servers.retain(|_, spec| {
-        let Some(obj) = spec.as_object() else {
-            return true;
-        };
-        let has_endpoint =
-            obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl");
-        let has_auth_provider = obj.get("authProviderType").is_some_and(|v| match v {
-            serde_json::Value::Null => false,
-            serde_json::Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        });
-        has_endpoint || !has_auth_provider
-    });
-    serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
 }

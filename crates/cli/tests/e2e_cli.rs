@@ -2502,10 +2502,11 @@ fn test_plugin_cli_symmetric_lifecycle_and_drift_status() {
 
     let root_str = global_root.to_string_lossy().into_owned();
 
-    // 1. Before sync: plugin status reports drift on `alpha`.
+    // 1. Before sync: plugin status reports drift on `alpha` WITHOUT spawning `agy`!
     let st_before = Command::new(AGY_LAZY_BIN)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
+        .env("AGY_BIN", tmp.path().join("nonexistent-agy-bin"))
         .arg("--workspace")
         .arg(&workspace)
         .args([
@@ -2677,6 +2678,46 @@ fn test_plugin_cli_symmetric_lifecycle_and_drift_status() {
         "expected PolicyDenied: {}",
         String::from_utf8_lossy(&dis_self.stderr)
     );
+
+    let dis_self_path = Command::new(AGY_LAZY_BIN)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["plugin", "disable", "./plugins/agy-lazy"])
+        .output()
+        .expect("plugin disable ./plugins/agy-lazy");
+    assert!(!dis_self_path.status.success());
+    assert!(
+        String::from_utf8_lossy(&dis_self_path.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied for path form: {}",
+        String::from_utf8_lossy(&dis_self_path.stderr)
+    );
+
+    // 6. Uninstalling `alpha` prunes ghost vaulted skills from active snapshot & inventory.
+    let uninst_alpha = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_BIN", &mock_bin)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "plugin",
+            "uninstall",
+            "alpha",
+            "--scope",
+            "global",
+            "--config-root",
+            &root_str,
+        ])
+        .output()
+        .expect("plugin uninstall alpha");
+    assert!(
+        uninst_alpha.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninst_alpha.stderr)
+    );
+    let uninst_json: Value = serde_json::from_slice(&uninst_alpha.stdout).unwrap();
+    assert_eq!(uninst_json["pruned"], json!(true));
 }
 
 fn load_schema(filename: &str) -> Value {

@@ -176,6 +176,203 @@ impl AntigravityAdapter {
         ))
     }
 
+    /// Removes persisted state for an uninstalled plugin from active `snapshot.json`,
+    /// `inventory.json`, and live `config.json` (only if `plugins.<name>.enabled == false`).
+    /// Preserves immutable `history/` snapshots and content-addressed `vault/blobs/`.
+    pub fn prune_plugin(&self, plugin_name: &str) -> Result<bool, AgyLazyError> {
+        let trimmed = plugin_name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['/', '\\'])
+            || trimmed.contains("..")
+            || trimmed == "."
+        {
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterSnapshotInvalid,
+                format!("invalid plugin name for prune: '{plugin_name}'"),
+            ));
+        }
+        if trimmed.eq_ignore_ascii_case("agy-lazy") {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                "self-plugin 'agy-lazy' must never be pruned",
+            ));
+        }
+
+        let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
+        let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
+        let has_manifest = manifest_path.is_file();
+        let has_inventory = inventory_path.is_file();
+        if !has_manifest && !has_inventory {
+            return Ok(false);
+        }
+
+        let matches_plugin_rel = |rel: &str| -> bool {
+            let norm = rel.replace('\\', "/");
+            if let Some(rest) = norm.strip_prefix("plugins/") {
+                let first = rest.split('/').next().unwrap_or("");
+                if cfg!(windows) {
+                    first.eq_ignore_ascii_case(trimmed)
+                } else {
+                    first == trimmed
+                }
+            } else {
+                false
+            }
+        };
+        let matches_plugin_name = |name: &str| -> bool {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(trimmed)
+            } else {
+                name == trimmed
+            }
+        };
+        let matches_plugin_source = |source: &str| -> bool {
+            if let Some((_, pname)) = source.rsplit_once(":plugin:") {
+                matches_plugin_name(pname)
+            } else {
+                false
+            }
+        };
+
+        let mut changed = false;
+        if has_manifest {
+            verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
+            let bytes = fs::read(&manifest_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "failed to read snapshot manifest '{}': {err}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            let mut manifest: SnapshotManifest = serde_json::from_slice(&bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("malformed snapshot manifest: {err}"),
+                )
+            })?;
+            validate_manifest_strict(&manifest)?;
+
+            let before_entries = manifest.entries.len();
+            let before_vault = manifest.vault_entries.len();
+            manifest
+                .entries
+                .retain(|e| !matches_plugin_rel(&e.relative_path));
+            manifest
+                .vault_entries
+                .retain(|ve| !matches_plugin_rel(&ve.relative_path));
+            if manifest.entries.len() != before_entries
+                || manifest.vault_entries.len() != before_vault
+            {
+                manifest.updated_at = Utc::now();
+                let updated = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!("failed to serialize pruned snapshot manifest: {err}"),
+                    )
+                })?;
+                atomic_write_bytes(&manifest_path, &updated)?;
+                changed = true;
+            }
+        }
+
+        let mut was_disabled_in_inventory = false;
+        if has_inventory {
+            verify_no_symlink_ancestors(&self.snapshot_dir, INVENTORY_FILENAME)?;
+            let bytes = fs::read(&inventory_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "failed to read managed inventory '{}': {err}",
+                        inventory_path.display()
+                    ),
+                )
+            })?;
+            let mut inv: ManagedInventory = serde_json::from_slice(&bytes).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!("malformed managed inventory: {err}"),
+                )
+            })?;
+            validate_inventory_strict(&inv)?;
+
+            let before_vaulted = inv.vaulted_skills.len();
+            let before_servers = inv.servers.len();
+            let before_skills = inv.skills.len();
+            let before_disabled = inv.disabled_plugins.len();
+
+            inv.vaulted_skills
+                .retain(|vs| !matches_plugin_rel(&vs.source_rel_path));
+            inv.servers.retain(|s| !matches_plugin_source(&s.source));
+            inv.skills.retain(|s| !matches_plugin_source(&s.source));
+            inv.disabled_plugins.retain(|p| {
+                let drop = matches_plugin_name(p);
+                if drop {
+                    was_disabled_in_inventory = true;
+                }
+                !drop
+            });
+
+            if inv.vaulted_skills.len() != before_vaulted
+                || inv.servers.len() != before_servers
+                || inv.skills.len() != before_skills
+                || inv.disabled_plugins.len() != before_disabled
+            {
+                let updated = serde_json::to_vec_pretty(&inv).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!("failed to serialize pruned managed inventory: {err}"),
+                    )
+                })?;
+                atomic_write_bytes(&inventory_path, &updated)?;
+                changed = true;
+            }
+        }
+
+        if was_disabled_in_inventory {
+            let config_path = self.config_root.join("config.json");
+            if config_path.is_file() {
+                verify_no_symlink_ancestors(&self.config_root, "config.json")?;
+                if let Ok(raw) = fs::read(&config_path) {
+                    if let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        let mut removed = false;
+                        if let Some(plugins_obj) = root
+                            .get_mut("plugins")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            let key_to_remove = plugins_obj
+                                .iter()
+                                .find(|(k, v)| {
+                                    matches_plugin_name(k)
+                                        && v.get("enabled").and_then(serde_json::Value::as_bool)
+                                            == Some(false)
+                                })
+                                .map(|(k, _)| k.clone());
+                            if let Some(k) = key_to_remove {
+                                plugins_obj.remove(&k);
+                                removed = true;
+                            }
+                        }
+                        if removed {
+                            let mut out = serde_json::to_vec_pretty(&root).map_err(|err| {
+                                AgyLazyError::new(
+                                    ErrorCode::AdapterIoError,
+                                    format!("failed to serialize pruned config.json: {err}"),
+                                )
+                            })?;
+                            out.push(b'\n');
+                            atomic_write_bytes(&config_path, &out)?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(changed)
+    }
+
     fn validate_target_files(&self) -> Result<(), AgyLazyError> {
         let mut seen = HashSet::new();
         for rel in &self.target_files {
@@ -4186,5 +4383,114 @@ mod tests {
         assert!(parsed["mcpServers"].get("disabled-srv").is_some());
         assert!(parsed["mcpServers"].get("kept-srv").is_some());
         assert_eq!(parsed["extraKey"], 42);
+    }
+
+    #[test]
+    fn prune_plugin_clears_ghost_state_and_keeps_other_plugins_and_integrity() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/gone/skills/s1")).unwrap();
+        fs::create_dir_all(config_root.join("plugins/gone/rules")).unwrap();
+        fs::create_dir_all(config_root.join("plugins/keep/skills/k1")).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(
+            config_root.join("plugins/gone/skills/s1/SKILL.md"),
+            "---\nname: s1\ndescription: Gone skill\n---\n# Gone\n",
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("plugins/gone/rules/r1.md"),
+            "# Gone rule\n",
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("plugins/keep/skills/k1/SKILL.md"),
+            "---\nname: k1\ndescription: Keep skill\n---\n# Keep\n",
+        )
+        .unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.servers = vec![
+            McpServerConfig {
+                name: "gone-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "gone".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:gone".to_string(),
+            },
+            McpServerConfig {
+                name: "keep-srv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "keep".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:keep".to_string(),
+            },
+        ];
+        inv.skills = vec![
+            SkillDescriptor {
+                id: "skill:gone:s1".to_string(),
+                name: "s1".to_string(),
+                source: "global:plugin:gone".to_string(),
+                summary: "gone".to_string(),
+                description: "gone".to_string(),
+                body: "# Gone".to_string(),
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 10,
+            },
+            SkillDescriptor {
+                id: "skill:keep:k1".to_string(),
+                name: "k1".to_string(),
+                source: "global:plugin:keep".to_string(),
+                summary: "keep".to_string(),
+                description: "keep".to_string(),
+                body: "# Keep".to_string(),
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 10,
+            },
+        ];
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec!["gone".to_string()],
+            meta_server(),
+            inv,
+        );
+        plan.vault_plugin_skill_targets = vec![agy_lazy_contracts::PluginSkillVaultTarget {
+            plugin_name: "keep".to_string(),
+            skill_dir: Some("k1".to_string()),
+        }];
+        plan.demote_plugin_rule_targets = vec![agy_lazy_contracts::PluginRuleDemoteTarget {
+            plugin_name: "gone".to_string(),
+            rel_path: "plugins/gone/rules/r1.md".to_string(),
+        }];
+        adapter.sync(&plan).expect("sync ok");
+
+        assert!(adapter.prune_plugin("agy-lazy").is_err());
+        assert!(adapter.prune_plugin("gone").expect("prune ok"));
+
+        let inv_after = adapter.load_inventory().unwrap().unwrap();
+        assert!(!inv_after.disabled_plugins.iter().any(|p| p == "gone"));
+        assert!(!inv_after.servers.iter().any(|s| s.name == "gone-srv"));
+        assert!(inv_after.servers.iter().any(|s| s.name == "keep-srv"));
+        assert!(!inv_after.skills.iter().any(|s| s.name == "s1"));
+        assert!(inv_after.skills.iter().any(|s| s.name == "k1"));
+
+        let cfg: Value =
+            serde_json::from_slice(&fs::read(config_root.join("config.json")).unwrap()).unwrap();
+        assert!(cfg["plugins"].get("gone").is_none());
+
+        adapter
+            .verify_snapshot_integrity()
+            .expect("integrity still green after prune");
     }
 }

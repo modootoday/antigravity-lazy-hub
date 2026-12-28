@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 3500;
+const MAX_DETAIL_CHARS = 200;
 
 function isExecutableFile(filePath, platform = process.platform) {
   try {
@@ -44,7 +45,7 @@ export function findOnPath(
   const sep = platform === "win32" ? ";" : ":";
   const candidates =
     platform === "win32" && !path.extname(binaryName)
-      ? [`${binaryName}.exe`, binaryName]
+      ? [`${binaryName}.exe`, `${binaryName}.cmd`, `${binaryName}.bat`, binaryName]
       : [binaryName];
 
   for (const rawEntry of pathValue.split(sep)) {
@@ -57,6 +58,35 @@ export function findOnPath(
       if (isExecutableFile(full, platform)) {
         return full;
       }
+    }
+  }
+  return null;
+}
+
+function findCachedLauncherBinary(env, platform, homeDir) {
+  const cacheRoot =
+    platform === "win32"
+      ? path.join(
+          env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+          "agy-lazy",
+          "cache",
+        )
+      : path.join(env.XDG_CACHE_HOME || path.join(homeDir, ".cache"), "agy-lazy");
+  const exeName = platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  entries.sort((a, b) => b.name.localeCompare(a.name));
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const candidate = path.join(cacheRoot, entry.name, exeName);
+    if (isExecutableFile(candidate, platform)) {
+      return candidate;
     }
   }
   return null;
@@ -87,19 +117,41 @@ export function resolveBinaryPath(
           "agy-lazy.exe",
         )
       : path.join(homeDir, ".local", "bin", "agy-lazy");
-  return isExecutableFile(fallback, platform) ? fallback : null;
+  if (isExecutableFile(fallback, platform)) {
+    return fallback;
+  }
+
+  return findCachedLauncherBinary(env, platform, homeDir);
+}
+
+export function sanitizeDetail(raw) {
+  const cleaned = String(raw ?? "")
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replaceAll("`", "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= MAX_DETAIL_CHARS) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, MAX_DETAIL_CHARS - 1)}…`;
 }
 
 function summarizeDrift(status) {
   if (typeof status.summary === "string" && status.summary.trim().length > 0) {
-    return status.summary.trim();
+    return sanitizeDetail(status.summary);
   }
   const parts = [];
   if (Array.isArray(status.unabsorbed_plugins) && status.unabsorbed_plugins.length > 0) {
     parts.push(`plugins: ${status.unabsorbed_plugins.join(", ")}`);
   }
+  if (Array.isArray(status.new_disable_plugins) && status.new_disable_plugins.length > 0) {
+    parts.push(`${status.new_disable_plugins.length} plugin(s) to disable`);
+  }
   if (Array.isArray(status.new_vault_skills) && status.new_vault_skills.length > 0) {
     parts.push(`${status.new_vault_skills.length} direct skill(s)`);
+  }
+  if (Array.isArray(status.new_demote_plugin_rules) && status.new_demote_plugin_rules.length > 0) {
+    parts.push(`${status.new_demote_plugin_rules.length} plugin rule(s)`);
   }
   if (Array.isArray(status.new_vault_links) && status.new_vault_links.length > 0) {
     parts.push(`${status.new_vault_links.length} skill link(s)`);
@@ -107,7 +159,22 @@ function summarizeDrift(status) {
   if (Array.isArray(status.new_proxy_servers) && status.new_proxy_servers.length > 0) {
     parts.push(`${status.new_proxy_servers.length} MCP server(s)`);
   }
-  return parts.length > 0 ? parts.join(", ") : "pending changes";
+  if (
+    Array.isArray(status.new_proxy_plugin_mcp_servers) &&
+    status.new_proxy_plugin_mcp_servers.length > 0
+  ) {
+    parts.push(`${status.new_proxy_plugin_mcp_servers.length} plugin MCP server(s)`);
+  }
+  if (
+    Array.isArray(status.new_unindexed_plugin_mcp_servers) &&
+    status.new_unindexed_plugin_mcp_servers.length > 0
+  ) {
+    parts.push(
+      `${status.new_unindexed_plugin_mcp_servers.length} unindexed plugin MCP server(s)`,
+    );
+  }
+  const joined = parts.length > 0 ? parts.join(", ") : "pending changes";
+  return sanitizeDetail(joined);
 }
 
 export function buildSessionStartOutput(status) {
@@ -172,14 +239,24 @@ export function runSessionHook({
   return buildSessionStartOutput(parsed);
 }
 
+function canonicalModulePath(p) {
+  try {
+    const resolved = fs.realpathSync(p);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  } catch {
+    const resolved = path.resolve(p);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+}
+
 const isMain = (() => {
   if (!process.argv[1]) {
     return false;
   }
   try {
     return (
-      path.resolve(process.argv[1]) ===
-      path.resolve(fileURLToPath(import.meta.url))
+      canonicalModulePath(process.argv[1]) ===
+      canonicalModulePath(fileURLToPath(import.meta.url))
     );
   } catch {
     return false;
@@ -187,6 +264,7 @@ const isMain = (() => {
 })();
 
 if (isMain) {
+  process.stdout.on("error", () => {});
   // Drain stdin non-blockingly so Antigravity's hook writer never hits EPIPE,
   // and unref it so an open stdin pipe never keeps the Node.js event loop alive.
   try {

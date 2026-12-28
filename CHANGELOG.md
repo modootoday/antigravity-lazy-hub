@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.14] - 2026-12-28
+
+Fourteenth prerelease candidate rewriting `plugin status` to a true zero-spawn, zero-hydration fast path (`< 100ms` vs `11.3s`) and resolving all findings from the final pre-GA delta audit.
+
+### Fixed
+- **Zero-Spawn Fast `plugin status` (`crates/cli/src/plugin_cmd.rs`, `crates/cli/src/main.rs`):** Removed `AppRuntime::load` (vault blob hydration, BM25F/TDWA vectors, Lua VM) and `agy plugin list --json` (`9.7s`) from `plugin status` and `plugin list`'s drift check; fixed server-name vs plugin-name key mismatch in `new_proxy_plugin_mcp_servers` / `unabsorbed_plugins`; respected pinned skills and servers to eliminate pre-sync false drift.
+- **`plugin uninstall` Ghost State Pruning (`crates/agy-adapter/src/adapter.rs`, `crates/cli/src/plugin_cmd.rs`):** Added `AntigravityAdapter::prune_plugin` so uninstalling an absorbed plugin removes its `entries`, `vault_entries`, `vaulted_skills`, `servers`, `skills`, `disabled_plugins`, and `config.json` disable flag while preserving `history/` and `vault/blobs/`.
+- **Self-Plugin & Async Plugin CLI Fixes (`crates/cli/src/plugin_cmd.rs`):** Enforced `is_self_plugin_target` in `plugin disable` (blocking path/URL forms), switched `absorb_after_plugin_change` / `run_plugin_import` to pure `async fn`, and surfaced `failed_servers` in `plugin install` / `import` JSON output.
+- **Multi-File Capability Scan (`crates/discovery/src/capabilities.rs`, `crates/discovery/src/scanner.rs`):** Scanned all 4 `PLUGIN_MCP_CONFIG_CANDIDATES` in `scan_plugin_capabilities` with shared `strip_partial_auth_overlay_entries_json` helper so `oauth_managed_servers` and `mcp_server_count` cover `.antigravity-plugin/mcp_config.json`, `mcp.json`, and `com.google.antigravity/mcp_config.json`.
+- **HMR Post-Swap Crash Recovery, Hook Hardening & Pool Guard (`scripts/agy-lazy-hmr.mjs`, `scripts/agy-lazy-session-hook.mjs`, `crates/router/src/transport.rs`):** Respawned `newState` if it crashes during post-swap cleanup and suppressed stale `list_changed` notifications; added `realpathSync` `isMain`, control-char/backtick sanitization, full drift fallback summary, Windows `.cmd`/`.bat` + launcher cache fallback, and stdout `EPIPE` guard in `agy-lazy-session-hook.mjs`; dropped `_pending_guard` immediately after `pool.insert` while holding the pool mutex.
+
 ## [0.1.0-rc.13] - 2026-12-28
 
 Thirteenth prerelease candidate fixing an open-stdin event-loop hang in the `SessionStart` drift hook discovered during live workstation verification.
