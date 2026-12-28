@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-28
+
+Patch release eliminating the last two `Expand-Archive` call sites in favor of single-parser `.NET` `[System.IO.Compression.ZipFile]::ExtractToDirectory`, hardening Windows zip entry inspection, and resolving relative offline archive paths before `.NET` calls (`[[change:agy-lazy/20261228115435]]`).
+
+### Fixed & Hardened
+- **Windows Zip Extraction (`crates/cli/src/upgrade.rs`, `wrappers/shell/install.ps1`):** Replaced both remaining `Expand-Archive` invocations with `[System.IO.Compression.ZipFile]::ExtractToDirectory` so Windows PowerShell 5.1 (inheriting PowerShell 7 `PSModulePath`) and PowerShell 7 extract reliably using the same `.NET` zip parser used for inspection.
+- **Zip Inspection & Policy Enforcement (`crates/cli/src/upgrade.rs`):** Added control-character, Unix symlink (`0xA000`), and Windows reparse-point (`0x400`) checks directly inside `list_script` (failing closed with `ErrorCode::PolicyDenied`), plus `to_absolute_path` normalization before `.NET` zip calls.
+- **Relative Offline Installer Paths & `PSModulePath` Safety (`wrappers/shell/install.ps1`):** Resolved `-ArchivePath` and `-Sha256SumsPath` via `(Resolve-Path -LiteralPath ...).ProviderPath` so relative paths work even when `[Environment]::CurrentDirectory` differs from PowerShell `$PWD`, and replaced `Get-FileHash` with `[System.Security.Cryptography.SHA256]::Create()` so Windows PowerShell 5.1 inheriting PowerShell 7 `PSModulePath` verifies SHA-256 without module-loading errors.
+- **Regression Tests (`crates/cli/src/upgrade.rs`, `tests/plugin-bootstrap.test.mjs`):** Added pure-Rust Windows ZIP unit tests (valid multi-entry, PS 5.1/pwsh 7 extraction, Zip-Slip/drive/ADS/control-char/symlink/reparse rejection) and a Windows PowerShell 5.1 relative offline `install.ps1` end-to-end test.
+
 ## [1.1.0] - 2026-12-28
 
 Immutable promotion of verified `v1.1.0-rc.1` (`4311200`, 8/8 targets, SPDX 2.3/NTIA `SBOM.spdx.json` with `230` packages / `550` relationships / `218` PURLs / `0` slash licenses, SLSA provenance, `windows-2025` & `macos-15` CI matrix green, and live workstation smoke check) with **zero production code changes** (`[[change:agy-lazy/20261228100052]]`).

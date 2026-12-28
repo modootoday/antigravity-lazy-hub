@@ -68,7 +68,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "1.1.0");
+  assert.equal(plugin.version, "1.1.1");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -4046,29 +4046,40 @@ test("HMR tracks failedWorkerFingerprint with backoff, skips spin, and swaps imm
       env: {},
     });
 
-    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    await h.waitForMessage((m) => m.id === 1);
-    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    let loaderSettled = false;
+    try {
+      h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    // Trigger broken update v2 -> rolls back once, then backs off (no 25ms spin).
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
-    bumpMtime(invPath, 3);
-    await h.waitForStderr((s) => s.includes("HMR rollback"));
-    const callsAfterRollback = resolveCalls;
-    await new Promise((r) => setTimeout(r, 180));
-    assert.equal(resolveCalls, callsAfterRollback, "must not spin on failedWorkerFingerprint");
+      // Trigger broken update v2 -> rolls back once, then backs off (no 25ms spin).
+      // Write and bump mtime synchronously so the poller cannot observe an intermediate mtime.
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+      bumpMtime(invPath, 3);
+      await h.waitForStderr((s) => s.includes("HMR rollback"));
+      const callsAfterRollback = resolveCalls;
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(resolveCalls, callsAfterRollback, "must not spin on failedWorkerFingerprint");
 
-    // New fingerprint v3 swaps immediately without waiting for backoff.
-    shouldFail = false;
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
-    bumpMtime(invPath, 6);
-    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
-    h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
-    const r2 = await h.waitForMessage((m) => m.id === 2);
-    assert.equal(r2.result.invTag, "v3");
+      // New fingerprint v3 swaps immediately without waiting for backoff.
+      shouldFail = false;
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
+      bumpMtime(invPath, 6);
+      await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+      h.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo" } });
+      const r2 = await h.waitForMessage((m) => m.id === 2);
+      assert.equal(r2.result.invTag, "v3");
 
-    h.stdin.end();
-    assert.equal(await loaderPromise, 0);
+      h.stdin.end();
+      const exitCode = await loaderPromise;
+      loaderSettled = true;
+      assert.equal(exitCode, 0);
+    } finally {
+      if (!loaderSettled) {
+        h.stdin.end();
+        await loaderPromise.catch(() => {});
+      }
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -4330,6 +4341,11 @@ test("install.ps1 and install.sh include v1.0.1 hardening guards", async () => {
   assert.match(ps1Src, /SendMessageTimeout/);
   assert.match(ps1Src, /AgyLazy\.NativeMethods/);
   assert.match(ps1Src, /ZipFile\]::OpenRead/);
+  assert.doesNotMatch(ps1Src, /\bExpand-Archive\b/);
+  assert.doesNotMatch(ps1Src, /\bGet-FileHash\b/);
+  assert.match(ps1Src, /ZipFile\]::ExtractToDirectory/);
+  assert.match(ps1Src, /Resolve-OfflineFileSystemPath -LiteralPath \$ArchivePath/);
+  assert.match(ps1Src, /Resolve-OfflineFileSystemPath -LiteralPath \$Sha256SumsPath/);
   assert.match(ps1Src, /ReparsePoint/);
   assert.match(ps1Src, /PROCESSOR_ARCHITEW6432/);
   assert.match(ps1Src, /\$tempDir = \$null\r?\ntry \{/);
@@ -4366,6 +4382,89 @@ test("install.ps1 and install.sh include v1.0.1 hardening guards", async () => {
     );
     assert.equal(syntaxCheck.status, 0, syntaxCheck.stderr || syntaxCheck.stdout);
     assert.match(syntaxCheck.stdout, /PARSE_OK/);
+  }
+});
+
+test("install.ps1 extracts relative offline archive via powershell.exe 5.1", async () => {
+  if (process.platform !== "win32") {
+    return;
+  }
+  const ps1Path = path.join(repoRoot, "wrappers", "shell", "install.ps1");
+  const pluginJson = JSON.parse(
+    await fsp.readFile(path.join(repoRoot, ".antigravity-plugin", "plugin.json"), "utf8"),
+  );
+  const version = pluginJson.version;
+  const winTarget =
+    process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+  const dirName = `agy-lazy-v${version}-${winTarget}`;
+  const archiveName = `${dirName}.zip`;
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-install-ps1-rel-"));
+  try {
+    const stageDir = path.join(tmpDir, "stage");
+    const pkgDir = path.join(stageDir, dirName);
+    const callerDir = path.join(tmpDir, "caller");
+    const relDir = path.join(callerDir, "offline");
+    const installDir = path.join(tmpDir, "install-bin");
+    await fsp.mkdir(pkgDir, { recursive: true });
+    await fsp.mkdir(relDir, { recursive: true });
+    const expectedBytes = Buffer.from("stub-agy-lazy-binary-v1.1.1");
+    await fsp.writeFile(path.join(pkgDir, "agy-lazy.exe"), expectedBytes);
+
+    const archiveAbs = path.join(relDir, archiveName);
+    const zipCreate = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:SRC, $env:DST)",
+      ],
+      { encoding: "utf8", env: { ...process.env, SRC: stageDir, DST: archiveAbs } },
+    );
+    assert.equal(zipCreate.status, 0, zipCreate.stderr || zipCreate.stdout);
+
+    const archiveBytes = await fsp.readFile(archiveAbs);
+    const digest = sha256Buffer(archiveBytes);
+    await fsp.writeFile(path.join(relDir, "SHA256SUMS"), `${digest}  ${archiveName}\n`);
+
+    // Launch powershell.exe with cwd=tmpDir, then Set-Location to callerDir so
+    // [Environment]::CurrentDirectory != $PWD while passing relative paths.
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      "Set-Location -LiteralPath $env:CALLER_DIR",
+      "& $env:PS1_PATH -Version $env:VER -ArchivePath $env:REL_ARCHIVE -Sha256SumsPath $env:REL_SUMS -InstallDir $env:INSTALL_DIR -NoPluginUpdate",
+    ].join("; ");
+    const testEnv = {
+      ...process.env,
+      CALLER_DIR: callerDir,
+      PS1_PATH: ps1Path,
+      VER: version,
+      REL_ARCHIVE: `offline\\${archiveName}`,
+      REL_SUMS: "offline\\SHA256SUMS",
+      INSTALL_DIR: installDir,
+    };
+    const pwshModPath = spawnSync(
+      "pwsh",
+      ["-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"],
+      { encoding: "utf8" },
+    );
+    if (pwshModPath.status === 0 && pwshModPath.stdout.trim()) {
+      testEnv.PSModulePath = pwshModPath.stdout.trim();
+    }
+    const run = spawnSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript],
+      {
+        cwd: tmpDir,
+        encoding: "utf8",
+        env: testEnv,
+      },
+    );
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const installedBytes = await fsp.readFile(path.join(installDir, "agy-lazy.exe"));
+    assert.deepEqual(installedBytes, expectedBytes);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -4409,30 +4508,41 @@ test("HMR applies failedWorkerFingerprint backoff when candidate binary path dif
       env: {},
     });
 
-    h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    await h.waitForMessage((m) => m.id === 1);
-    h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    let loaderSettled = false;
+    try {
+      h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      await h.waitForMessage((m) => m.id === 1);
+      h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    // Trigger update v2 where resolveBinary() returns a DIFFERENT path that fails handshake.
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v2" }));
-    bumpMtime(invPath, 3);
-    await h.waitForStderr((s) => s.includes("HMR rollback"));
-    const callsAfterRollback = resolveCalls;
-    await new Promise((r) => setTimeout(r, 180));
-    assert.equal(
-      resolveCalls,
-      callsAfterRollback,
-      "must apply backoff even when candidate binary path differs from activeBinaryPath",
-    );
+      // Trigger update v2 where resolveBinary() returns a DIFFERENT path that fails handshake.
+      // Write and bump mtime synchronously so the poller cannot observe an intermediate mtime.
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v2" }));
+      bumpMtime(invPath, 3);
+      await h.waitForStderr((s) => s.includes("HMR rollback"));
+      const callsAfterRollback = resolveCalls;
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(
+        resolveCalls,
+        callsAfterRollback,
+        "must apply backoff even when candidate binary path differs from activeBinaryPath",
+      );
 
-    // Next update v3 recovers immediately.
-    useBroken = false;
-    await fsp.writeFile(invPath, JSON.stringify({ tag: "v3" }));
-    bumpMtime(invPath, 6);
-    await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
+      // Next update v3 recovers immediately.
+      useBroken = false;
+      fs.writeFileSync(invPath, JSON.stringify({ tag: "v3" }));
+      bumpMtime(invPath, 6);
+      await h.waitForStderr((s) => s.includes("hot-swapped MCP worker"));
 
-    h.stdin.end();
-    assert.equal(await loaderPromise, 0);
+      h.stdin.end();
+      const exitCode = await loaderPromise;
+      loaderSettled = true;
+      assert.equal(exitCode, 0);
+    } finally {
+      if (!loaderSettled) {
+        h.stdin.end();
+        await loaderPromise.catch(() => {});
+      }
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

@@ -998,16 +998,80 @@ fn resolve_powershell_bin() -> &'static str {
 }
 
 #[cfg(windows)]
+fn to_absolute_path(path: &Path) -> Result<PathBuf, AgyLazyError> {
+    std::path::absolute(path).map_err(|err| {
+        AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to resolve absolute path for '{}': {err}",
+                path.display()
+            ),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn extract_zip_with_powershell(
+    ps_bin: &str,
+    archive_path: &Path,
+    extract_dir: &Path,
+) -> Result<(), AgyLazyError> {
+    let abs_archive = to_absolute_path(archive_path)?;
+    let abs_extract = to_absolute_path(extract_dir)?;
+    let extract_script = "$ErrorActionPreference = 'Stop'; \
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_LAZY_ZIP_PATH, $env:AGY_LAZY_DEST_DIR)";
+    let extract_out = Command::new(ps_bin)
+        .args(["-NoProfile", "-NonInteractive", "-Command", extract_script])
+        .env("AGY_LAZY_ZIP_PATH", &abs_archive)
+        .env("AGY_LAZY_DEST_DIR", &abs_extract)
+        .output()
+        .map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("failed to invoke {ps_bin} ZipFile::ExtractToDirectory: {err}"),
+            )
+        })?;
+    if !extract_out.status.success() {
+        let stderr = String::from_utf8_lossy(&extract_out.stderr);
+        let stdout = String::from_utf8_lossy(&extract_out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exit status {}", extract_out.status)
+        };
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!("zip extraction failed: {detail}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn list_and_extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(), AgyLazyError> {
+    let abs_archive = to_absolute_path(archive_path)?;
+    let abs_extract = to_absolute_path(extract_dir)?;
     let ps_bin = resolve_powershell_bin();
-    let list_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+    let list_script = "$ErrorActionPreference = 'Stop'; \
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
         Add-Type -AssemblyName System.IO.Compression.FileSystem; \
         $zip = [System.IO.Compression.ZipFile]::OpenRead($env:AGY_LAZY_ZIP_PATH); \
-        try { foreach ($entry in $zip.Entries) { Write-Output $entry.FullName } } \
-        finally { $zip.Dispose() }";
+        try { \
+            foreach ($entry in $zip.Entries) { \
+                $name = $entry.FullName; \
+                if ($name -match '[\\x00-\\x1f\\x7f-\\x9f]') { throw 'AGY_LAZY_POLICY_DENIED: archive entry contains control characters' }; \
+                if ((($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw \"AGY_LAZY_POLICY_DENIED: archive entry is a symlink: $name\" }; \
+                if (($entry.ExternalAttributes -band 0x400) -ne 0) { throw \"AGY_LAZY_POLICY_DENIED: archive entry is a reparse point: $name\" }; \
+                Write-Output $name \
+            } \
+        } finally { $zip.Dispose() }";
     let list_out = Command::new(ps_bin)
         .args(["-NoProfile", "-NonInteractive", "-Command", list_script])
-        .env("AGY_LAZY_ZIP_PATH", archive_path)
+        .env("AGY_LAZY_ZIP_PATH", &abs_archive)
         .output()
         .map_err(|err| {
             AgyLazyError::new(
@@ -1016,12 +1080,23 @@ fn list_and_extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(
             )
         })?;
     if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        let stdout = String::from_utf8_lossy(&list_out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("exit status {}", list_out.status)
+        };
+        let code = if detail.contains("AGY_LAZY_POLICY_DENIED:") {
+            ErrorCode::PolicyDenied
+        } else {
+            ErrorCode::AdapterIoError
+        };
         return Err(AgyLazyError::new(
-            ErrorCode::AdapterIoError,
-            format!(
-                "failed to inspect zip archive: {}",
-                String::from_utf8_lossy(&list_out.stderr).trim()
-            ),
+            code,
+            format!("failed to inspect zip archive: {detail}"),
         ));
     }
     let listing = String::from_utf8_lossy(&list_out.stdout);
@@ -1029,29 +1104,7 @@ fn list_and_extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(
         validate_archive_entry_path(entry)?;
     }
 
-    let extract_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-        Expand-Archive -LiteralPath $env:AGY_LAZY_ZIP_PATH -DestinationPath $env:AGY_LAZY_DEST_DIR -Force";
-    let extract_out = Command::new(ps_bin)
-        .args(["-NoProfile", "-NonInteractive", "-Command", extract_script])
-        .env("AGY_LAZY_ZIP_PATH", archive_path)
-        .env("AGY_LAZY_DEST_DIR", extract_dir)
-        .output()
-        .map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::AdapterIoError,
-                format!("failed to invoke {ps_bin} Expand-Archive: {err}"),
-            )
-        })?;
-    if !extract_out.status.success() {
-        return Err(AgyLazyError::new(
-            ErrorCode::AdapterIoError,
-            format!(
-                "Expand-Archive failed: {}",
-                String::from_utf8_lossy(&extract_out.stderr).trim()
-            ),
-        ));
-    }
-    Ok(())
+    extract_zip_with_powershell(ps_bin, &abs_archive, &abs_extract)
 }
 
 #[cfg(not(windows))]
@@ -2319,6 +2372,167 @@ mod tests {
             assert_eq!(rb_failures.len(), 1);
             assert!(fs::symlink_metadata(&link).is_ok());
             assert_eq!(fs::read(&target).unwrap(), b"real-bytes");
+        }
+    }
+
+    #[cfg(windows)]
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[cfg(windows)]
+    fn build_test_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data, external_attr) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_len = name_bytes.len() as u16;
+            let local_offset = out.len() as u32;
+
+            // Local file header (stored method 0, UTF-8 flag 0x0800)
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header (version made by Unix 3.x + 2.0)
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&external_attr.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_list_and_extract_archive_extracts_valid_multi_entry_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("valid.zip");
+        let extract_dir = tmp.path().join("extract");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let bytes = build_test_zip(&[
+            ("pkg/bin/agy-lazy.exe", b"stub-exe", 0x81ED_0000),
+            ("pkg/nested/deep.txt", b"hello-zip", 0x81A4_0000),
+        ]);
+        fs::write(&zip_path, bytes).unwrap();
+
+        list_and_extract_archive(&zip_path, &extract_dir).unwrap();
+        assert_eq!(
+            fs::read(extract_dir.join("pkg/bin/agy-lazy.exe")).unwrap(),
+            b"stub-exe"
+        );
+        assert_eq!(
+            fs::read(extract_dir.join("pkg/nested/deep.txt")).unwrap(),
+            b"hello-zip"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_extract_zip_with_powershell_works_on_ps51_and_pwsh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("shells.zip");
+        let bytes = build_test_zip(&[("sub/ok.txt", b"extracted", 0x81A4_0000)]);
+        fs::write(&zip_path, bytes).unwrap();
+
+        let ps51_out = tmp.path().join("out_ps51");
+        fs::create_dir_all(&ps51_out).unwrap();
+        extract_zip_with_powershell("powershell.exe", &zip_path, &ps51_out).unwrap();
+        assert_eq!(fs::read(ps51_out.join("sub/ok.txt")).unwrap(), b"extracted");
+
+        if Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "$true"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            let pwsh_out = tmp.path().join("out_pwsh");
+            fs::create_dir_all(&pwsh_out).unwrap();
+            extract_zip_with_powershell("pwsh", &zip_path, &pwsh_out).unwrap();
+            assert_eq!(fs::read(pwsh_out.join("sub/ok.txt")).unwrap(), b"extracted");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_list_and_extract_archive_rejects_malicious_entries() {
+        let cases: &[(&str, &str, u32)] = &[
+            ("zip_slip", "../escape.txt", 0x81A4_0000),
+            ("drive_qualified", "C:foo.txt", 0x81A4_0000),
+            ("ntfs_ads", "foo.txt:stream", 0x81A4_0000),
+            ("control_char", "bad\x07.txt", 0x81A4_0000),
+            ("unix_symlink", "pkg/link", 0xA1FF_0000),
+            ("windows_reparse_point", "pkg/junction", 0x0000_0400),
+        ];
+
+        for &(label, entry_name, external_attr) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let zip_path = tmp.path().join(format!("{label}.zip"));
+            let extract_dir = tmp.path().join("extract");
+            fs::create_dir_all(&extract_dir).unwrap();
+            let bytes = build_test_zip(&[(entry_name, b"evil", external_attr)]);
+            fs::write(&zip_path, bytes).unwrap();
+
+            let err = list_and_extract_archive(&zip_path, &extract_dir)
+                .expect_err(&format!("case '{label}' must fail closed"));
+            assert_eq!(
+                err.code,
+                ErrorCode::PolicyDenied,
+                "case '{label}' returned wrong code: {err:?}"
+            );
+            assert_eq!(
+                fs::read_dir(&extract_dir).unwrap().count(),
+                0,
+                "case '{label}' extracted unexpected files"
+            );
         }
     }
 }
