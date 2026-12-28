@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-28
+
+Gate 3 GA surface freeze release candidate. Public contracts are frozen for final verification prior to immutable promotion to `v1.0.0`.
+
+### Changed
+- **Public Surface Freeze (`[[change:agy-lazy/20261228065109]]`, `[[evidence:agy-lazy/20261228065109]]`):** Froze meta-tool (`lazy_find`, `lazy_inspect`, `lazy_call`), config/telemetry/optimization/snapshot/inventory/audit schemas, CLI commands, `AGY_LAZY_*` error codes, and Lua 5.4 sandbox API.
+- **Canonical Human Sign-Off:** Cleared `tags: [ai-drafted]` across all 17 canonical SoTs, ADRs, and plans (`tags: [two-person-pending]` retained on governance SoTs under solo-operator mode). Aligned `[[sot:agy-lazy/versioning-and-release]]` §5 to the 8-target matrix, SPDX 2.3 `SBOM.spdx.json`, and SLSA provenance attestations.
+- **Thin Wrapper Retention (`wrappers/node/`):** Retained `@modootoday/agy-lazy` as an active CI-tested zero-dependency ESM thin wrapper, updated its README for all 8 release targets and `AGY_LAZY_BASE_URL`, and documented optional npm OIDC Trusted Publishing.
+
 ## [0.4.0] - 2026-12-28
 
 Wave 3 release adding self-upgrade UX, plugin-vs-binary version-skew diagnostics, unified OS home precedence, ARM64/offline/proxy installer parity, and supply-chain hardening (SHA-pinned Actions, SPDX 2.3 SBOM, SLSA provenance).

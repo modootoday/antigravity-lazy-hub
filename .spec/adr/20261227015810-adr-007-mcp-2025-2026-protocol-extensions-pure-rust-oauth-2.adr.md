@@ -4,7 +4,6 @@ title: "ADR-007: MCP 2025/2026 Protocol Extensions, Pure-Rust OAuth 2.1 + PKCE B
 status: active
 created: 2026-12-27T01:58:10Z
 updated: 2026-12-27T01:59:24Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

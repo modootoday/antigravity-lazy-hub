@@ -4,7 +4,6 @@ title: "ADR-006: Hybrid Retrieval (BM25F + TDWA Pure-Rust Dense Vectors + RRF), 
 status: active
 created: 2026-12-27T01:58:09Z
 updated: 2026-12-27T01:59:23Z
-tags: [ai-drafted]
 decision_makers: [role:project-owner]
 ---
 

@@ -4,8 +4,8 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 
 - **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
 - **ADR count:** <!-- spec:count find type=adr -->9<!-- /spec:count -->
-- **Evidence count:** <!-- spec:count find type=evidence -->5<!-- /spec:count -->
-- **Change count:** <!-- spec:count find type=change -->10<!-- /spec:count -->
+- **Evidence count:** <!-- spec:count find type=evidence -->6<!-- /spec:count -->
+- **Change count:** <!-- spec:count find type=change -->11<!-- /spec:count -->
 - **Plan count:** <!-- spec:count find type=plan -->2<!-- /spec:count -->
 
 ## 1. Canonical Sources of Truth (`.spec/sot/`)
@@ -46,6 +46,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[evidence:agy-lazy/20261227004734]] | `v0.1.0-rc.3` Five Global Sync Defects & Live Verification |
 | [[evidence:agy-lazy/20261227013315]] | `v0.1.0-rc.4` Lock-Free Upgrades & HMR Loader Verification |
 | [[evidence:agy-lazy/20261227032357]] | `v0.1.0-rc.5` Phase 1–3 Optimization Benchmark |
+| [[evidence:agy-lazy/20261228065109]] | `v1.0.0-rc.1` Gate 3 GA Surface Freeze & Verification |
 | [[change:agy-lazy/20261226200416]] | `v0.1.0-rc.1` Initial Hybrid Core, Lua Sandbox, Adapter & Thin Wrappers |
 | [[change:agy-lazy/20261226233950]] | `v0.1.0-rc.2` Plugin Protection & Official Marketplace Whitelist |
 | [[change:agy-lazy/20261227004735]] | `v0.1.0-rc.3` Five Global Sync Defects Fixed |
@@ -56,6 +57,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[change:agy-lazy/20261227062517]] | `v0.1.0-rc.8` Sub-Plugin Skill Vaulting & Prompt Audit |
 | [[change:agy-lazy/20261227071000]] | `v0.1.0-rc.9` Hardening & Bug-Zero Fixes |
 | [[change:agy-lazy/20261227074100]] | `v0.1.0-rc.10` Plugin Rule Demotion & Sub-Plugin MCP Proxying |
+| [[change:agy-lazy/20261228065109]] | `v1.0.0-rc.1` GA Surface Freeze & Canonical Sign-Off |
 
 ## 4. Machine-Readable Contracts (`schemas/`)
 

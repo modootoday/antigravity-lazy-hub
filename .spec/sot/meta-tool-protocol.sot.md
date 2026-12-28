@@ -5,7 +5,6 @@ status: active
 created: 2026-12-26T19:09:20Z
 updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
-tags: [ai-drafted]
 verify: [manual]
 rel:
   governs: [schemas/meta-tools.schema.json, crates/contracts, crates/router]

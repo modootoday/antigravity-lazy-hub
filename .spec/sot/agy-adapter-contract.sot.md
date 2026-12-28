@@ -5,7 +5,6 @@ status: active
 created: 2026-12-26T19:09:20Z
 updated: 2026-12-27T02:00:00Z
 owners: [role:project-owner]
-tags: [ai-drafted]
 verify: [manual]
 rel:
   governs: [schemas/snapshot.schema.json, schemas/inventory.schema.json, crates/agy-adapter, crates/discovery, crates/registry, crates/cli, .antigravity-plugin, mcp_config.json, rules, scripts, assets, wrappers/node, wrappers/shell]
