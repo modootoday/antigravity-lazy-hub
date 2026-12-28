@@ -14,7 +14,8 @@ pub struct SkillFrontmatter {
 /// Handles both LF (`\n`) and CRLF (`\r\n`) line endings, quoted scalars (`'...'`, `"..."`),
 /// block scalars (`>`, `>-`, `>+`, `|`, `|-`, `|+`), and inline/block `tags` lists.
 pub fn parse_skill_markdown(content: &str) -> Result<SkillFrontmatter, AgyLazyError> {
-    let normalized = content.replace("\r\n", "\n");
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = stripped.replace("\r\n", "\n");
     let rest = normalized
         .strip_prefix("---\n")
         .ok_or_else(|| parse_err("SKILL.md must begin with a YAML frontmatter '---' delimiter"))?;
@@ -118,10 +119,38 @@ fn parse_scalar_or_block(
     if let Some(block_spec) = parse_block_indicator(trimmed) {
         return Ok(collect_block_scalar(block_spec, lines, idx));
     }
-    if trimmed.is_empty() {
-        return Ok(String::new());
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return parse_inline_scalar(trimmed);
     }
-    parse_inline_scalar(trimmed)
+    let first = strip_inline_comment(trimmed).trim();
+    let mut parts: Vec<String> = Vec::new();
+    if !first.is_empty() {
+        parts.push(first.to_string());
+    }
+    while *idx < lines.len() {
+        let line = lines[*idx];
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() {
+            let has_more_indented = lines[*idx + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.starts_with([' ', '\t']));
+            if has_more_indented {
+                *idx += 1;
+                continue;
+            }
+            break;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        let cleaned = strip_inline_comment(line_trimmed).trim();
+        if !cleaned.is_empty() {
+            parts.push(cleaned.to_string());
+        }
+        *idx += 1;
+    }
+    Ok(parts.join(" "))
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +339,34 @@ fn parse_double_quoted(rest: &str) -> Result<String, AgyLazyError> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     '/' => out.push('/'),
+                    '0' => out.push('\0'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            let h = chars.next().ok_or_else(|| {
+                                parse_err("truncated '\\uXXXX' escape in SKILL.md frontmatter")
+                            })?;
+                            hex.push(h);
+                        }
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(parse_err(format!(
+                                "invalid hex digits in '\\u{hex}' escape in SKILL.md frontmatter"
+                            )));
+                        }
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                            parse_err(format!(
+                                "invalid hex digits in '\\u{hex}' escape in SKILL.md frontmatter"
+                            ))
+                        })?;
+                        let decoded = char::from_u32(code).ok_or_else(|| {
+                            parse_err(format!(
+                                "invalid Unicode scalar value '\\u{hex}' in SKILL.md frontmatter"
+                            ))
+                        })?;
+                        out.push(decoded);
+                    }
                     other => {
                         return Err(parse_err(format!(
                             "unsupported escape '\\{other}' in SKILL.md frontmatter"
@@ -410,12 +467,52 @@ fn split_flow_items(inner: &str) -> Vec<&str> {
     parts
 }
 
+fn is_quote_start_boundary(bytes: &[u8], i: usize) -> bool {
+    i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'[' | b',')
+}
+
 fn strip_inline_comment(input: &str) -> &str {
     let bytes = input.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
-            return &input[..i];
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
         }
+        match b {
+            b'\\' if in_double => escaped = true,
+            b'\'' if !in_double => {
+                if in_single {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                } else if is_quote_start_boundary(bytes, i) {
+                    in_single = true;
+                }
+            }
+            b'"' if !in_single => {
+                if in_double {
+                    in_double = false;
+                } else if is_quote_start_boundary(bytes, i) {
+                    in_double = true;
+                }
+            }
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') =>
+            {
+                return &input[..i];
+            }
+            _ => {}
+        }
+        i += 1;
     }
     input
 }
@@ -426,4 +523,54 @@ fn leading_spaces(line: &str) -> usize {
 
 pub(crate) fn parse_err(message: impl Into<String>) -> AgyLazyError {
     AgyLazyError::new(ErrorCode::DiscoveryParseError, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bom_quoted_hash_in_flow_list_yaml_escapes_and_plain_continuation() {
+        let raw = concat!(
+            "\u{feff}---\n",
+            "name: \"tool\\0\\b\\f\\u0041\"\n",
+            "description:\n",
+            "  first line\n",
+            "  second line # trailing comment\n",
+            "tags: [\"c # sharp\", 'note # two'] # list comment\n",
+            "---\n",
+            "Body text\n",
+        );
+        let fm = parse_skill_markdown(raw).unwrap();
+        assert_eq!(fm.name.as_deref(), Some("tool\0\x08\x0cA"));
+        assert_eq!(fm.description, "first line second line");
+        assert_eq!(fm.tags, vec!["c # sharp", "note # two"]);
+        assert_eq!(fm.body, "Body text\n");
+    }
+
+    #[test]
+    fn rejects_invalid_unicode_escape() {
+        let bad_hex = "---\nname: \"\\uZZZZ\"\n---\nbody\n";
+        assert!(parse_skill_markdown(bad_hex).is_err());
+        let signed_hex = "---\nname: \"\\u+123\"\n---\nbody\n";
+        assert!(parse_skill_markdown(signed_hex).is_err());
+        let surrogate = "---\nname: \"\\uD800\"\n---\nbody\n";
+        assert!(parse_skill_markdown(surrogate).is_err());
+    }
+
+    #[test]
+    fn strip_inline_comment_ignores_mid_token_quotes() {
+        let raw = concat!(
+            "---\n",
+            "name: 5\" display # real comment\n",
+            "description: Don't break this # real comment\n",
+            "tags: ['it''s # fine', \"a # b\"] # list comment\n",
+            "---\n",
+            "body\n",
+        );
+        let fm = parse_skill_markdown(raw).unwrap();
+        assert_eq!(fm.name.as_deref(), Some("5\" display"));
+        assert_eq!(fm.description, "Don't break this");
+        assert_eq!(fm.tags, vec!["it's # fine", "a # b"]);
+    }
 }

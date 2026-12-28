@@ -154,10 +154,15 @@ impl MetaToolRouter {
             }
             out
         };
-        for item in &mut output.items {
+        let mut removed_on_recheck = 0usize;
+        output.items.retain_mut(|item| {
             item.summary = truncate_chars(&item.summary, MAX_SUMMARY_CHARS).0;
             if input.include_schema && item.kind == CatalogItemKind::McpTool {
                 if let Some(full_item) = self.catalog.get(&item.id) {
+                    if full_item.tier == PinTier::Excluded {
+                        removed_on_recheck += 1;
+                        return false;
+                    }
                     let mut schema_val = full_item
                         .input_schema
                         .unwrap_or_else(|| Value::Object(Map::new()));
@@ -167,6 +172,10 @@ impl MetaToolRouter {
                     item.input_schema = Some(schema_map);
                 }
             }
+            true
+        });
+        if removed_on_recheck > 0 {
+            output.total = output.total.saturating_sub(removed_on_recheck);
         }
 
         let estimated_tokens = output
@@ -2052,5 +2061,67 @@ mod tests {
             }
             other => panic!("unexpected telemetry event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn find_include_schema_rechecks_excluded_tier() {
+        struct DivergentCatalog {
+            search_item: CatalogItem,
+            live_item: CatalogItem,
+        }
+        impl CatalogIndexPort for DivergentCatalog {
+            fn upsert(&mut self, _item: CatalogItem) {}
+            fn search(&self, _input: &LazyFindInput) -> LazyFindOutput {
+                LazyFindOutput {
+                    items: vec![LazyFindResultItem {
+                        id: self.search_item.id.clone(),
+                        kind: self.search_item.kind,
+                        name: self.search_item.name.clone(),
+                        source: non_empty_option(self.search_item.source.clone()),
+                        summary: self.search_item.summary.clone(),
+                        tier: self.search_item.tier,
+                        score: 1.0,
+                        estimated_tokens: Some(self.search_item.estimated_tokens),
+                        input_schema: None,
+                    }],
+                    total: 1,
+                    truncated: false,
+                    next_cursor: None,
+                }
+            }
+            fn get(&self, id: &str) -> Option<CatalogItem> {
+                (id == self.live_item.id).then(|| self.live_item.clone())
+            }
+            fn all(&self) -> Vec<CatalogItem> {
+                vec![self.live_item.clone()]
+            }
+        }
+
+        let search_item = make_paginated_tool("secret", PinTier::Lazy);
+        let mut live_item = search_item.clone();
+        live_item.tier = PinTier::Excluded;
+        let router = MetaToolRouter::new(
+            Arc::new(DivergentCatalog {
+                search_item,
+                live_item,
+            }),
+            Arc::new(MockTransport::new(false)),
+            Arc::new(MockTelemetry::default()),
+            vec![],
+            30_000,
+        );
+
+        let out = router
+            .find(LazyFindInput {
+                query: "secret".to_string(),
+                kind: LazyFindKind::All,
+                source: None,
+                limit: 5,
+                cursor: None,
+                include_schema: true,
+            })
+            .expect("find ok");
+        assert!(out.items.is_empty());
+        assert_eq!(out.total, 0);
     }
 }

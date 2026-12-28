@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use url::{form_urlencoded, Url};
 
 pub const OAUTH_TOKEN_SCHEMA_VERSION: u32 = 1;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 8192;
+const MAX_CONCURRENT_CALLBACKS: usize = 16;
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
 const PER_CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SAFE_SERVER_NAME_LEN: usize = 96;
@@ -180,8 +182,87 @@ impl StoredToken {
         let Some(expires_at) = self.expires_at else {
             return false;
         };
-        let skew = chrono::Duration::seconds(i64::try_from(skew_sec).unwrap_or(60));
-        Utc::now() + skew >= expires_at
+        let Some(skew) = i64::try_from(skew_sec)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+        else {
+            return true;
+        };
+        match Utc::now().checked_add_signed(skew) {
+            Some(now_plus_skew) => now_plus_skew >= expires_at,
+            None => true,
+        }
+    }
+}
+
+fn compute_expires_at(expires_in: Option<u64>) -> Result<Option<DateTime<Utc>>, AgyLazyError> {
+    let Some(secs) = expires_in else {
+        return Ok(None);
+    };
+    let delta = i64::try_from(secs)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .ok_or_else(|| {
+            AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("OAuth expires_in value ({secs}) overflows timestamp range"),
+            )
+        })?;
+    let expires_at = Utc::now().checked_add_signed(delta).ok_or_else(|| {
+        AgyLazyError::new(
+            ErrorCode::RouterTransportError,
+            format!("OAuth expires_in value ({secs}) overflows timestamp range"),
+        )
+    })?;
+    Ok(Some(expires_at))
+}
+
+fn normalize_resource_uri(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    let s = normalized.as_str();
+    s.strip_suffix('/').unwrap_or(s).to_string()
+}
+
+struct TokenPostError {
+    error: AgyLazyError,
+    invalid_grant: bool,
+}
+
+async fn read_bounded_oauth_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, AgyLazyError> {
+    let deadline = tokio::time::Instant::now() + DEFAULT_HTTP_TIMEOUT;
+    let mut buf = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTimeout,
+                format!("{label} timed out"),
+            ));
+        }
+        let maybe_chunk = tokio::time::timeout(remaining, resp.chunk())
+            .await
+            .map_err(|_| AgyLazyError::new(ErrorCode::RouterTimeout, format!("{label} timed out")))?
+            .map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("{label} read failed: {err}"),
+                )
+            })?;
+        let Some(chunk) = maybe_chunk else {
+            return Ok(buf);
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AgyLazyError::new(
+                ErrorCode::RouterTransportError,
+                format!("{label} exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
     }
 }
 
@@ -276,6 +357,18 @@ impl OAuthBroker {
                                 "RFC 9728 resource origin mismatch: expected '{}', got '{}'",
                                 expected_resource.origin().ascii_serialization(),
                                 meta_resource.origin().ascii_serialization()
+                            ),
+                        ));
+                    }
+                    if normalize_resource_uri(&meta_resource)
+                        != normalize_resource_uri(&expected_resource)
+                    {
+                        return Err(AgyLazyError::new(
+                            ErrorCode::PolicyDenied,
+                            format!(
+                                "RFC 9728 resource URI mismatch: expected '{}', got '{}'",
+                                normalize_resource_uri(&expected_resource),
+                                normalize_resource_uri(&meta_resource)
                             ),
                         ));
                     }
@@ -399,7 +492,13 @@ impl OAuthBroker {
             ));
         }
 
-        let reg: RawRegistrationResponse = resp.json().await.map_err(|err| {
+        let body = read_bounded_oauth_body(
+            resp,
+            MAX_OAUTH_RESPONSE_BYTES,
+            "OAuth registration response",
+        )
+        .await?;
+        let reg: RawRegistrationResponse = serde_json::from_slice(&body).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 format!("invalid OAuth registration response: {err}"),
@@ -441,7 +540,10 @@ impl OAuthBroker {
             form.push(("resource", resource));
         }
 
-        let raw = self.post_token_form(&endpoint, &form).await?;
+        let raw = self
+            .post_token_form(&endpoint, &form)
+            .await
+            .map_err(|e| e.error)?;
         let token = StoredToken {
             schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
             server_name: server_name.to_string(),
@@ -453,10 +555,7 @@ impl OAuthBroker {
             token_type: raw.token_type.unwrap_or_else(|| "Bearer".to_string()),
             refresh_token: raw.refresh_token,
             scope: raw.scope,
-            expires_at: raw
-                .expires_in
-                .and_then(|secs| i64::try_from(secs).ok())
-                .map(|secs| Utc::now() + chrono::Duration::seconds(secs)),
+            expires_at: compute_expires_at(raw.expires_in)?,
         };
         self.save_token(&token)?;
         Ok(token)
@@ -469,19 +568,23 @@ impl OAuthBroker {
         validate_safe_server_name(server_name)?;
         let lock = self.refresh_lock_for(server_name).await;
         let _guard = lock.lock().await;
-        self.refresh_token_locked(server_name, false).await
+        self.refresh_token_locked(server_name, false, None).await
     }
 
     /// Forces a refresh of the stored token for `server_name` regardless of `expires_at`
     /// skew checks (used for reactive retry after HTTP `401 Unauthorized`).
+    /// When `failed_access_token` is supplied and disk already holds a different,
+    /// non-expiring token (e.g. refreshed concurrently), skips the redundant refresh.
     pub async fn force_refresh_token(
         &self,
         server_name: &str,
+        failed_access_token: Option<&str>,
     ) -> Result<StoredToken, AgyLazyError> {
         validate_safe_server_name(server_name)?;
         let lock = self.refresh_lock_for(server_name).await;
         let _guard = lock.lock().await;
-        self.refresh_token_locked(server_name, true).await
+        self.refresh_token_locked(server_name, true, failed_access_token)
+            .await
     }
 
     /// Returns a valid bearer access token for `server_name`, proactively refreshing
@@ -513,93 +616,141 @@ impl OAuthBroker {
             }
             return Ok(Some(latest.access_token));
         }
-        let refreshed = self.refresh_token_locked(server_name, false).await?;
+        let refreshed = self.refresh_token_locked(server_name, false, None).await?;
         Ok(Some(refreshed.access_token))
     }
 
     /// Runs the loopback callback listener on an already-bound `127.0.0.1:0` socket.
-    /// Ignores non-`/callback` requests (e.g. `/favicon.ico`) and validates `state`
-    /// using constant-time comparison.
+    /// Handles connections concurrently (bounded by a semaphore), ignores non-`/callback`
+    /// requests (e.g. `/favicon.ico`), rejects duplicate `code`/`state`/`error` query params,
+    /// and validates `state` using constant-time comparison.
     pub async fn wait_for_loopback_callback(
         &self,
         listener: TcpListener,
         expected_state: &str,
         timeout: Duration,
     ) -> Result<AuthorizationCallbackResult, AgyLazyError> {
+        let expected_state = expected_state.to_string();
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS));
+        let (result_tx, mut result_rx) =
+            mpsc::channel::<Result<AuthorizationCallbackResult, AgyLazyError>>(1);
+
         tokio::time::timeout(timeout, async move {
             loop {
-                let (mut stream, _) = listener.accept().await.map_err(|err| {
-                    AgyLazyError::new(
-                        ErrorCode::RouterTransportError,
-                        format!("loopback callback accept failed: {err}"),
-                    )
-                })?;
+                tokio::select! {
+                    res = result_rx.recv() => {
+                        return res.unwrap_or_else(|| Err(AgyLazyError::new(
+                            ErrorCode::RouterTransportError,
+                            "OAuth loopback callback channel closed unexpectedly",
+                        )));
+                    }
+                    accept_res = listener.accept() => {
+                        let (mut stream, _) = accept_res.map_err(|err| {
+                            AgyLazyError::new(
+                                ErrorCode::RouterTransportError,
+                                format!("loopback callback accept failed: {err}"),
+                            )
+                        })?;
+                        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let expected = expected_state.clone();
+                        let tx = result_tx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let read_res = tokio::time::timeout(
+                                PER_CONNECTION_READ_TIMEOUT,
+                                read_http_head(&mut stream, MAX_CALLBACK_REQUEST_BYTES),
+                            )
+                            .await;
 
-                let read_res = tokio::time::timeout(
-                    PER_CONNECTION_READ_TIMEOUT,
-                    read_http_head(&mut stream, MAX_CALLBACK_REQUEST_BYTES),
-                )
-                .await;
+                            let Ok(Ok(head)) = read_res else {
+                                return;
+                            };
 
-                let Ok(Ok(head)) = read_res else {
-                    continue;
-                };
+                            let Some(target) = parse_request_target(&head) else {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
+                                return;
+                            };
 
-                let Some(target) = parse_request_target(&head) else {
-                    write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    continue;
-                };
+                            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                            if path != "/callback" {
+                                write_html_response(&mut stream, HTML_HEADERS_NOT_FOUND, "Not Found").await;
+                                return;
+                            }
 
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                if path != "/callback" {
-                    write_html_response(&mut stream, HTML_HEADERS_NOT_FOUND, "Not Found").await;
-                    continue;
-                }
+                            let mut code: Option<String> = None;
+                            let mut state: Option<String> = None;
+                            let mut oauth_error: Option<String> = None;
+                            let mut duplicate_param = false;
+                            for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+                                match k.as_ref() {
+                                    "code" => {
+                                        if code.is_some() {
+                                            duplicate_param = true;
+                                            break;
+                                        }
+                                        code = Some(v.into_owned());
+                                    }
+                                    "state" => {
+                                        if state.is_some() {
+                                            duplicate_param = true;
+                                            break;
+                                        }
+                                        state = Some(v.into_owned());
+                                    }
+                                    "error" => {
+                                        if oauth_error.is_some() {
+                                            duplicate_param = true;
+                                            break;
+                                        }
+                                        oauth_error = Some(v.into_owned());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if duplicate_param {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
+                                return;
+                            }
 
-                let mut code: Option<String> = None;
-                let mut state: Option<String> = None;
-                let mut oauth_error: Option<String> = None;
-                for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-                    match k.as_ref() {
-                        "code" => code = Some(v.into_owned()),
-                        "state" => state = Some(v.into_owned()),
-                        "error" => oauth_error = Some(v.into_owned()),
-                        _ => {}
+                            let Some(actual_state) = state else {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
+                                return;
+                            };
+
+                            if !constant_time_eq(actual_state.as_bytes(), expected.as_bytes()) {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
+                                return;
+                            }
+
+                            if let Some(err_code) = oauth_error {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_DENIED).await;
+                                let safe = sanitize_oauth_error_token(&err_code);
+                                let _ = tx.try_send(Err(AgyLazyError::new(
+                                    ErrorCode::PolicyDenied,
+                                    format!("OAuth authorization denied: {safe}"),
+                                )));
+                                return;
+                            }
+
+                            let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
+                                write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
+                                let _ = tx.try_send(Err(AgyLazyError::new(
+                                    ErrorCode::RouterTransportError,
+                                    "OAuth callback missing authorization code",
+                                )));
+                                return;
+                            };
+
+                            write_html_response(&mut stream, HTML_HEADERS_OK, STATIC_HTML_SUCCESS).await;
+                            let _ = tx.try_send(Ok(AuthorizationCallbackResult {
+                                code: auth_code,
+                                state: actual_state,
+                            }));
+                        });
                     }
                 }
-
-                let Some(actual_state) = state else {
-                    write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    continue;
-                };
-
-                if !constant_time_eq(actual_state.as_bytes(), expected_state.as_bytes()) {
-                    write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    continue;
-                }
-
-                if let Some(err_code) = oauth_error {
-                    write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_DENIED).await;
-                    let safe = sanitize_oauth_error_token(&err_code);
-                    return Err(AgyLazyError::new(
-                        ErrorCode::PolicyDenied,
-                        format!("OAuth authorization denied: {safe}"),
-                    ));
-                }
-
-                let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
-                    write_html_response(&mut stream, HTML_HEADERS_BAD, STATIC_HTML_INVALID).await;
-                    return Err(AgyLazyError::new(
-                        ErrorCode::RouterTransportError,
-                        "OAuth callback missing authorization code",
-                    ));
-                };
-
-                write_html_response(&mut stream, HTML_HEADERS_OK, STATIC_HTML_SUCCESS).await;
-                return Ok(AuthorizationCallbackResult {
-                    code: auth_code,
-                    state: actual_state,
-                });
             }
         })
         .await
@@ -668,8 +819,17 @@ impl OAuthBroker {
 
         let pkce = generate_pkce_pair()?;
         let state = generate_state()?;
+        let challenge_scopes: Vec<String> = www_authenticate
+            .and_then(parse_www_authenticate)
+            .and_then(|c| c.scope)
+            .map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
         let effective_scopes: Vec<String> = if scopes.is_empty() {
-            prm.scopes_supported.clone()
+            if challenge_scopes.is_empty() {
+                prm.scopes_supported.clone()
+            } else {
+                challenge_scopes
+            }
         } else {
             scopes.to_vec()
         };
@@ -751,7 +911,26 @@ impl OAuthBroker {
     /// Loads a stored token record for `server_name`, or `Ok(None)` if not present.
     pub fn load_token(&self, server_name: &str) -> Result<Option<StoredToken>, AgyLazyError> {
         let path = self.token_path(server_name)?;
-        if !path.is_file() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect OAuth token file: {err}"),
+                ));
+            }
+        };
+        if is_reparse_or_symlink(&meta) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "refusing to read symlink or reparse-point OAuth token file '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        if !meta.file_type().is_file() {
             return Ok(None);
         }
         let bytes = fs::read(&path).map_err(|err| {
@@ -829,11 +1008,18 @@ impl OAuthBroker {
         Ok(statuses)
     }
 
-    /// Deletes the stored token for `server_name`. Returns `true` if a file was removed.
+    /// Deletes the stored token for `server_name`. Returns `true` if a file or symlink was removed.
     pub fn logout(&self, server_name: &str) -> Result<bool, AgyLazyError> {
         let path = self.token_path(server_name)?;
-        if !path.exists() {
-            return Ok(false);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("failed to inspect OAuth token for '{server_name}': {err}"),
+                ));
+            }
         }
         fs::remove_file(&path).map_err(|err| {
             AgyLazyError::new(
@@ -918,6 +1104,7 @@ impl OAuthBroker {
         &self,
         server_name: &str,
         force: bool,
+        failed_access_token: Option<&str>,
     ) -> Result<StoredToken, AgyLazyError> {
         let _file_lock = self.acquire_refresh_lock(server_name).await?;
 
@@ -927,7 +1114,15 @@ impl OAuthBroker {
                 format!("no OAuth token stored for server '{server_name}'"),
             )
         })?;
-        if !force && !current.is_expiring_within(self.config.refresh_skew_sec) {
+        if force {
+            if let Some(failed) = failed_access_token {
+                if !constant_time_eq(current.access_token.as_bytes(), failed.as_bytes())
+                    && !current.is_expiring_within(self.config.refresh_skew_sec)
+                {
+                    return Ok(current);
+                }
+            }
+        } else if !current.is_expiring_within(self.config.refresh_skew_sec) {
             return Ok(current);
         }
 
@@ -950,15 +1145,15 @@ impl OAuthBroker {
 
         let raw = match self.post_token_form(&endpoint, &form).await {
             Ok(raw) => raw,
-            Err(err) => {
-                if err.message.contains("invalid_grant") {
+            Err(post_err) => {
+                if post_err.invalid_grant {
                     if let Ok(Some(disk_token)) = self.load_token(server_name) {
                         if disk_token.refresh_token.as_deref() == Some(refresh.as_str()) {
                             let _ = self.logout(server_name);
                         }
                     }
                 }
-                return Err(err);
+                return Err(post_err.error);
             }
         };
 
@@ -973,10 +1168,7 @@ impl OAuthBroker {
             token_type: raw.token_type.unwrap_or(current.token_type),
             refresh_token: raw.refresh_token.or(current.refresh_token),
             scope: raw.scope.or(current.scope),
-            expires_at: raw
-                .expires_in
-                .and_then(|secs| i64::try_from(secs).ok())
-                .map(|secs| Utc::now() + chrono::Duration::seconds(secs)),
+            expires_at: compute_expires_at(raw.expires_in)?,
         };
         self.save_token(&updated)?;
         Ok(updated)
@@ -1011,7 +1203,10 @@ impl OAuthBroker {
             ));
         }
 
-        resp.json::<T>().await.map_err(|err| {
+        let body =
+            read_bounded_oauth_body(resp, MAX_OAUTH_RESPONSE_BYTES, "OAuth metadata response")
+                .await?;
+        serde_json::from_slice::<T>(&body).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 format!("invalid OAuth metadata JSON: {err}"),
@@ -1023,7 +1218,7 @@ impl OAuthBroker {
         &self,
         endpoint: &Url,
         form: &[(&str, &str)],
-    ) -> Result<RawTokenResponse, AgyLazyError> {
+    ) -> Result<RawTokenResponse, TokenPostError> {
         let resp = tokio::time::timeout(
             DEFAULT_HTTP_TIMEOUT,
             self.http_client
@@ -1033,41 +1228,70 @@ impl OAuthBroker {
                 .send(),
         )
         .await
-        .map_err(|_| AgyLazyError::new(ErrorCode::RouterTimeout, "OAuth token request timed out"))?
-        .map_err(|err| {
-            AgyLazyError::new(
+        .map_err(|_| TokenPostError {
+            error: AgyLazyError::new(ErrorCode::RouterTimeout, "OAuth token request timed out"),
+            invalid_grant: false,
+        })?
+        .map_err(|err| TokenPostError {
+            error: AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 format!("OAuth token request failed: {err}"),
-            )
+            ),
+            invalid_grant: false,
         })?;
 
         let status = resp.status();
         if !status.is_success() {
             // Never dump raw token error bodies; only extract a sanitized OAuth `error` code.
-            let oauth_err = resp
-                .json::<RawOAuthErrorResponse>()
-                .await
+            let body =
+                read_bounded_oauth_body(resp, MAX_OAUTH_RESPONSE_BYTES, "OAuth error response")
+                    .await
+                    .unwrap_or_default();
+            let raw_oauth_err = serde_json::from_slice::<RawOAuthErrorResponse>(&body)
                 .ok()
-                .and_then(|r| r.error)
-                .map(|e| sanitize_oauth_error_token(&e));
+                .and_then(|r| r.error);
+            let is_invalid_grant = raw_oauth_err
+                .as_deref()
+                .is_some_and(|e| e.trim() == "invalid_grant");
+            let oauth_err = raw_oauth_err.map(|e| sanitize_oauth_error_token(&e));
             let msg = match oauth_err {
-                Some(code) => format!("OAuth token endpoint returned HTTP {status} ({code})"),
+                Some(ref code) => format!("OAuth token endpoint returned HTTP {status} ({code})"),
                 None => format!("OAuth token endpoint returned HTTP {status}"),
             };
-            return Err(AgyLazyError::new(ErrorCode::RouterTransportError, msg));
+            let mut err = AgyLazyError::new(ErrorCode::RouterTransportError, msg);
+            if let Some(code) = oauth_err {
+                let mut details = serde_json::Map::new();
+                details.insert("oauth_error".to_string(), serde_json::Value::String(code));
+                err = err.with_details(details);
+            }
+            return Err(TokenPostError {
+                error: err,
+                invalid_grant: is_invalid_grant,
+            });
         }
 
-        let raw: RawTokenResponse = resp.json().await.map_err(|err| {
-            AgyLazyError::new(
-                ErrorCode::RouterTransportError,
-                format!("invalid OAuth token response: {err}"),
-            )
-        })?;
+        let body = read_bounded_oauth_body(resp, MAX_OAUTH_RESPONSE_BYTES, "OAuth token response")
+            .await
+            .map_err(|error| TokenPostError {
+                error,
+                invalid_grant: false,
+            })?;
+        let raw: RawTokenResponse =
+            serde_json::from_slice(&body).map_err(|err| TokenPostError {
+                error: AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!("invalid OAuth token response: {err}"),
+                ),
+                invalid_grant: false,
+            })?;
         if raw.access_token.trim().is_empty() {
-            return Err(AgyLazyError::new(
-                ErrorCode::RouterTransportError,
-                "OAuth token response returned empty access_token",
-            ));
+            return Err(TokenPostError {
+                error: AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    "OAuth token response returned empty access_token",
+                ),
+                invalid_grant: false,
+            });
         }
         Ok(raw)
     }
@@ -1221,69 +1445,121 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Parses `resource_metadata` and `scope` from a `WWW-Authenticate: Bearer ...` header.
+/// Parses `resource_metadata` and `scope` from a `WWW-Authenticate` header,
+/// scanning across multi-scheme challenges for the `Bearer` scheme and preserving
+/// multi-byte UTF-8 inside quoted parameter values.
 pub fn parse_www_authenticate(header: &str) -> Option<OAuthChallenge> {
-    let trimmed = header.trim();
-    let rest = if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-    {
-        &trimmed[7..]
-    } else {
-        return None;
-    };
-
     let mut challenge = OAuthChallenge::default();
-    let mut pos = 0;
-    let bytes = rest.as_bytes();
-    while pos < bytes.len() {
-        while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b',') {
-            pos += 1;
+    let mut found_bearer = false;
+    let mut in_bearer = false;
+
+    let mut pos = 0usize;
+    let len = header.len();
+
+    while pos < len {
+        // Skip whitespace and commas between params/challenges.
+        while pos < len {
+            let ch = header[pos..].chars().next()?;
+            if ch == ' ' || ch == '\t' || ch == ',' {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
-        let key_start = pos;
-        while pos < bytes.len() && bytes[pos] != b'=' && bytes[pos] != b',' {
-            pos += 1;
-        }
-        if pos >= bytes.len() || bytes[pos] != b'=' {
+        if pos >= len {
             break;
         }
-        let key = rest[key_start..pos].trim();
-        pos += 1;
-        let value = if pos < bytes.len() && bytes[pos] == b'"' {
-            pos += 1;
-            let mut out = String::new();
-            while pos < bytes.len() {
-                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                    out.push(bytes[pos + 1] as char);
-                    pos += 2;
-                } else if bytes[pos] == b'"' {
-                    pos += 1;
-                    break;
+
+        // Read next token (either a scheme name or an auth-param key).
+        let tok_start = pos;
+        while pos < len {
+            let ch = header[pos..].chars().next()?;
+            if ch == ' ' || ch == '\t' || ch == '=' || ch == ',' {
+                break;
+            }
+            pos += ch.len_utf8();
+        }
+        let token = &header[tok_start..pos];
+        if token.is_empty() {
+            pos += header[pos..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+
+        // Peek ahead past horizontal whitespace to distinguish `key=value` from `Scheme ...`.
+        let mut after_ws = pos;
+        while after_ws < len {
+            let ch = header[after_ws..].chars().next()?;
+            if ch == ' ' || ch == '\t' {
+                after_ws += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        if after_ws < len && header[after_ws..].starts_with('=') {
+            // Auth parameter: `key=value`.
+            pos = after_ws + 1;
+            while pos < len {
+                let ch = header[pos..].chars().next()?;
+                if ch == ' ' || ch == '\t' {
+                    pos += ch.len_utf8();
                 } else {
-                    out.push(bytes[pos] as char);
-                    pos += 1;
+                    break;
                 }
             }
-            out
-        } else {
-            let val_start = pos;
-            while pos < bytes.len() && bytes[pos] != b',' && bytes[pos] != b' ' {
+            let value = if pos < len && header[pos..].starts_with('"') {
                 pos += 1;
-            }
-            rest[val_start..pos].trim().to_string()
-        };
+                let mut out = String::new();
+                while pos < len {
+                    let ch = header[pos..].chars().next()?;
+                    pos += ch.len_utf8();
+                    if ch == '\\' {
+                        if let Some(escaped) = header[pos..].chars().next() {
+                            out.push(escaped);
+                            pos += escaped.len_utf8();
+                        }
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out
+            } else {
+                let val_start = pos;
+                while pos < len {
+                    let ch = header[pos..].chars().next()?;
+                    if ch == ',' || ch == ' ' || ch == '\t' {
+                        break;
+                    }
+                    pos += ch.len_utf8();
+                }
+                header[val_start..pos].trim().to_string()
+            };
 
-        if key.eq_ignore_ascii_case("resource_metadata") && !value.is_empty() {
-            challenge.resource_metadata = Some(value);
-        } else if key.eq_ignore_ascii_case("scope") && !value.is_empty() {
-            challenge.scope = Some(value);
+            if in_bearer {
+                if token.eq_ignore_ascii_case("resource_metadata") && !value.is_empty() {
+                    challenge.resource_metadata = Some(value);
+                } else if token.eq_ignore_ascii_case("scope") && !value.is_empty() {
+                    challenge.scope = Some(value);
+                }
+            }
+        } else {
+            // Scheme name (e.g. `Basic`, `DPoP`, `Bearer`).
+            in_bearer = token.eq_ignore_ascii_case("bearer");
+            if in_bearer {
+                found_bearer = true;
+            }
+            pos = after_ws;
         }
     }
 
-    Some(challenge)
+    found_bearer.then_some(challenge)
 }
 
 /// Builds RFC 9728 Protected Resource Metadata probe URLs in canonical order.
+/// Requires any `resource_metadata` hint URL to share the exact origin of `resource_url`
+/// to prevent SSRF to loopback or unrelated hosts.
 pub fn build_protected_resource_probe_urls(
     resource_url: &str,
     hint_url: Option<&str>,
@@ -1291,7 +1567,18 @@ pub fn build_protected_resource_probe_urls(
     let resource = validate_oauth_url(resource_url)?;
     let mut urls = Vec::new();
     if let Some(hint) = hint_url {
-        urls.push(validate_oauth_url(hint)?);
+        let hint_parsed = validate_oauth_url(hint)?;
+        if hint_parsed.origin() != resource.origin() {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "RFC 9728 resource_metadata hint origin mismatch: expected '{}', got '{}'",
+                    resource.origin().ascii_serialization(),
+                    hint_parsed.origin().ascii_serialization()
+                ),
+            ));
+        }
+        urls.push(hint_parsed);
     }
 
     let origin = resource.origin().ascii_serialization();
@@ -2315,5 +2602,235 @@ mod tests {
             preserved.refresh_token.as_deref(),
             Some("winner-rotated-refresh")
         );
+    }
+
+    #[test]
+    fn expires_in_overflow_does_not_panic() {
+        assert!(compute_expires_at(Some(u64::MAX)).is_err());
+        assert!(compute_expires_at(Some(i64::MAX as u64)).is_err());
+        assert!(compute_expires_at(None).unwrap().is_none());
+
+        let tok = StoredToken {
+            schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+            server_name: "ovf".to_string(),
+            issuer: "https://auth.example.com".to_string(),
+            resource: "https://mcp.example.com".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            client_id: "cid".to_string(),
+            access_token: "tok".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            scope: None,
+            expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+        };
+        assert!(tok.is_expiring_within(u64::MAX));
+        assert!(tok.is_expiring_within(i64::MAX as u64));
+    }
+
+    #[tokio::test]
+    async fn discover_protected_resource_blocks_hint_ssrf_and_uri_mismatch() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+
+        let err = broker
+            .discover_protected_resource(
+                "https://mcp.example.com/api",
+                Some(r#"Bearer resource_metadata="http://127.0.0.1:9/evil""#),
+            )
+            .await
+            .expect_err("cross-origin hint must be blocked");
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+        assert!(err.message.contains("hint origin mismatch"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let b = base_url.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr.trim().is_empty()
+                        {
+                            break;
+                        }
+                    }
+                    let json_body = serde_json::json!({
+                        "resource": format!("{b}/other-path"),
+                        "authorization_servers": [format!("{b}/auth")]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let err = broker
+            .discover_protected_resource(&format!("http://{addr}/mcp"), None)
+            .await
+            .expect_err("same-origin path mismatch must be rejected");
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
+        assert!(err.message.contains("resource URI mismatch"));
+    }
+
+    #[tokio::test]
+    async fn oauth_enforces_1mib_response_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let big = "x".repeat(MAX_OAUTH_RESPONSE_BYTES + 128);
+                let body = format!(r#"{{"pad":"{big}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = write_half.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let url = Url::parse(&format!("http://{addr}/meta")).unwrap();
+        let err = broker
+            .fetch_metadata_json::<serde_json::Value>(&url)
+            .await
+            .expect_err("oversized body must fail");
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert!(err.message.contains("exceeded"));
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_rejects_duplicate_params_and_handles_concurrent_requests() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cb_task =
+            broker.wait_for_loopback_callback(listener, "ok-state", Duration::from_secs(5));
+        let send_task = async move {
+            let http = reqwest::Client::new();
+            // Duplicate code/state/error params must be rejected with 400.
+            let dup = http
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=a&code=b&state=ok-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(dup.status().as_u16(), 400);
+
+            let dup_state = http
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=a&state=wrong&state=ok-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(dup_state.status().as_u16(), 400);
+
+            // Open a slow idle socket concurrently and ensure valid callback still completes.
+            let _idle = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let good = http
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=real-code&state=ok-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(good.status().as_u16(), 200);
+        };
+        let (cb_res, ()) = tokio::join!(cb_task, send_task);
+        let cb = cb_res.expect("valid callback should succeed");
+        assert_eq!(cb.code, "real-code");
+    }
+
+    #[test]
+    fn parse_www_authenticate_scans_multi_scheme_and_preserves_utf8() {
+        let header = r#"Basic realm="café", DPoP algs="ES256", Bearer realm="한글", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource", scope="읽기 쓰기""#;
+        let challenge = parse_www_authenticate(header).expect("must find Bearer scheme");
+        assert_eq!(
+            challenge.resource_metadata.as_deref(),
+            Some("https://mcp.example.com/.well-known/oauth-protected-resource")
+        );
+        assert_eq!(challenge.scope.as_deref(), Some("읽기 쓰기"));
+    }
+
+    #[tokio::test]
+    async fn force_refresh_skips_when_disk_holds_different_fresh_token() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        broker
+            .save_token(&StoredToken {
+                schema_version: OAUTH_TOKEN_SCHEMA_VERSION,
+                server_name: "concurrent".to_string(),
+                issuer: "https://auth.example.com".to_string(),
+                resource: "https://mcp.example.com".to_string(),
+                token_endpoint: "https://127.0.0.1:9/unreachable-token".to_string(),
+                client_id: "cid".to_string(),
+                access_token: "newer-access-token".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: Some("ref".to_string()),
+                scope: None,
+                expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+            })
+            .unwrap();
+
+        let tok = broker
+            .force_refresh_token("concurrent", Some("stale-failed-token"))
+            .await
+            .expect("must reuse newer disk token without calling endpoint");
+        assert_eq!(tok.access_token, "newer-access-token");
+    }
+
+    #[test]
+    fn load_token_rejects_symlink_and_logout_removes_dangling_symlink() {
+        let dir = tempdir().unwrap();
+        let broker =
+            OAuthBroker::new(dir.path().to_path_buf(), OAuthBrokerConfig::default()).unwrap();
+        let token_path = dir.path().join("sym-srv.json");
+        let missing_target = dir.path().join("does-not-exist.json");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&missing_target, &token_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&missing_target, &token_path).is_ok();
+
+        if created {
+            let err = broker
+                .load_token("sym-srv")
+                .expect_err("symlink token must fail closed");
+            assert_eq!(err.code, ErrorCode::PolicyDenied);
+            assert!(broker
+                .logout("sym-srv")
+                .expect("logout dangling symlink ok"));
+            assert!(fs::symlink_metadata(&token_path).is_err());
+        }
     }
 }

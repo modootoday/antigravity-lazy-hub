@@ -2,12 +2,10 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="1.0.0"
+DEFAULT_VERSION="1.0.1"
 DEFAULT_BASE_URL="https://github.com/${REPO}/releases/download"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
-INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
-PLUGIN_DIR="${AGY_LAZY_PLUGIN_DIR:-${HOME}/.gemini/config/plugins/agy-lazy}"
 NO_PLUGIN_UPDATE="${AGY_LAZY_NO_PLUGIN_UPDATE:-0}"
 BASE_URL="${AGY_LAZY_BASE_URL:-$DEFAULT_BASE_URL}"
 ARCHIVE_PATH_OVERRIDE="${AGY_LAZY_ARCHIVE_PATH:-}"
@@ -17,6 +15,22 @@ fail() {
   printf 'agy-lazy install error: %s\n' "$1" >&2
   exit 1
 }
+
+SAFE_HOME="${HOME:-}"
+if [ -n "${AGY_LAZY_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$AGY_LAZY_INSTALL_DIR"
+else
+  [ -n "$SAFE_HOME" ] || fail "HOME is unset or empty; set AGY_LAZY_INSTALL_DIR explicitly"
+  INSTALL_DIR="${SAFE_HOME}/.local/bin"
+fi
+if [ -n "${AGY_LAZY_PLUGIN_DIR:-}" ]; then
+  PLUGIN_DIR="$AGY_LAZY_PLUGIN_DIR"
+else
+  if [ -z "$SAFE_HOME" ] && [ "$NO_PLUGIN_UPDATE" != "1" ]; then
+    fail "HOME is unset or empty; set AGY_LAZY_PLUGIN_DIR or AGY_LAZY_NO_PLUGIN_UPDATE=1"
+  fi
+  PLUGIN_DIR="${SAFE_HOME:+${SAFE_HOME}/.gemini/config/plugins/agy-lazy}"
+fi
 
 validate_https_url() {
   u="$1"
@@ -105,7 +119,7 @@ download() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 "$url" -o "$out"
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 --retry 2 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
     if wget --help 2>&1 | grep -q -- '--https-only'; then
       wget -qO "$out" --https-only --timeout=120 "$url"
@@ -133,22 +147,69 @@ dir_name="agy-lazy-${tag}-${target}"
 archive="${dir_name}.tar.gz"
 base_url="${BASE_URL}/${tag}"
 
-tmp_dir="$(mktemp -d)"
+tmp_dir=""
 staged_path=""
 tmp_plugin=""
+bak_plugin=""
+in_flight_dst=""
+in_flight_bak=""
+rollback_log=""
+plugin_update_committed=0
+tab="$(printf '\t')"
+rollback_plugin() {
+  if [ -n "$in_flight_bak" ] && [ -f "$in_flight_bak" ] && [ -n "$in_flight_dst" ] && [ ! -e "$in_flight_dst" ]; then
+    mv -f "$in_flight_bak" "$in_flight_dst" 2>/dev/null || true
+    in_flight_bak=""
+    in_flight_dst=""
+    bak_plugin=""
+  fi
+  if [ -n "$rollback_log" ] && [ -f "$rollback_log" ]; then
+    # Restore in reverse order using awk/while.
+    # Format: <existed>\t<rel_file>\t<bak_name>
+    # rel_file is from a fixed allowlist; bak_name is a mktemp basename in the same parent dir.
+    tac_lines="$(awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$rollback_log" 2>/dev/null || true)"
+    if [ -n "$tac_lines" ]; then
+      printf '%s\n' "$tac_lines" | while IFS="$tab" read -r existed rel_f bak_name; do
+        [ -n "$rel_f" ] || continue
+        dst_f="${PLUGIN_DIR}/${rel_f}"
+        dst_p="$(dirname "$dst_f")"
+        if [ "$existed" = "1" ] && [ -n "$bak_name" ] && [ -f "${dst_p}/${bak_name}" ]; then
+          mv -f "${dst_p}/${bak_name}" "$dst_f" 2>/dev/null || true
+        elif [ "$existed" = "0" ] && [ -f "$dst_f" ]; then
+          rm -f "$dst_f" 2>/dev/null || true
+        fi
+      done
+    fi
+  fi
+}
 cleanup() {
+  if [ -n "$in_flight_bak" ] && [ -f "$in_flight_bak" ] && [ -n "$in_flight_dst" ] && [ ! -e "$in_flight_dst" ]; then
+    mv -f "$in_flight_bak" "$in_flight_dst" 2>/dev/null || true
+    in_flight_bak=""
+    in_flight_dst=""
+    bak_plugin=""
+  fi
+  if [ "$plugin_update_committed" != "1" ] && [ -n "$rollback_log" ] && [ -s "$rollback_log" ]; then
+    rollback_plugin
+  fi
   if [ -n "$staged_path" ] && [ -f "$staged_path" ]; then
     rm -f "$staged_path"
   fi
   if [ -n "$tmp_plugin" ] && [ -f "$tmp_plugin" ]; then
     rm -f "$tmp_plugin"
   fi
-  rm -rf "$tmp_dir"
+  if [ -n "$bak_plugin" ] && [ -f "$bak_plugin" ]; then
+    rm -f "$bak_plugin"
+  fi
+  if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
 }
 trap cleanup EXIT
 trap 'cleanup; trap - EXIT; exit 129' HUP
 trap 'cleanup; trap - EXIT; exit 130' INT
 trap 'cleanup; trap - EXIT; exit 143' TERM
+tmp_dir="$(mktemp -d)"
 
 if [ -n "$ARCHIVE_PATH_OVERRIDE" ]; then
   archive_path="$ARCHIVE_PATH_OVERRIDE"
@@ -196,22 +257,34 @@ actual="$(sha256_file "$archive_path")"
 [ "$actual" = "$expected" ] \
   || fail "SHA-256 mismatch for '${archive}': expected ${expected}, got ${actual}"
 
-tar -tvzf "$archive_path" | awk '
+tar_verbose="$(LC_ALL=C tar -tvzf "$archive_path")" \
+  || fail "failed to inspect archive contents (tar -tvzf)"
+printf '%s\n' "$tar_verbose" | LC_ALL=C awk '
   {
     if ($0 ~ /^[[:space:]]*$/) next
     t = substr($0, 1, 1)
     if (t != "-" && t != "d") exit 2
   }
 ' || fail "archive contains forbidden non-regular/non-directory entries"
-tar -tzf "$archive_path" | awk '
+tar_names="$(LC_ALL=C tar -tzf "$archive_path")" \
+  || fail "failed to list archive entries (tar -tzf)"
+printf '%s\n' "$tar_names" | LC_ALL=C awk '
   {
+    if ($0 ~ /[\001-\014\016-\037\177]/) exit 2
     sub(/\r$/, "")
-    if ($0 ~ /^\// || $0 ~ /^[A-Za-z]:/ || $0 ~ /(^|\/)\.\.(\/|$)/) exit 2
+    if ($0 ~ /\r/ || $0 ~ /^\// || $0 ~ /^[A-Za-z]:/ || $0 ~ /\\/ || $0 ~ /(^|\/)\.\.(\/|$)/) exit 2
   }
 ' || fail "archive contains unsafe path entries"
-tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$tmp_dir"
+tar_help="$(tar --help 2>&1 || true)"
+if printf '%s\n' "$tar_help" | grep -q -- '--no-same-owner' && \
+   printf '%s\n' "$tar_help" | grep -q -- '--no-same-permissions'; then
+  tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$tmp_dir"
+else
+  tar -xzf "$archive_path" -C "$tmp_dir"
+fi
+[ ! -L "${tmp_dir}/${dir_name}" ] || fail "archive extracted directory '${dir_name}' is a symlink"
 bin_src="${tmp_dir}/${dir_name}/agy-lazy"
-[ -f "$bin_src" ] || fail "archive missing '${dir_name}/agy-lazy'"
+[ ! -L "$bin_src" ] && [ -f "$bin_src" ] || fail "archive missing regular file '${dir_name}/agy-lazy'"
 
 mkdir -p "$INSTALL_DIR"
 staged_path="$(mktemp "${INSTALL_DIR}/.agy-lazy.new.XXXXXXXXXX")"
@@ -227,8 +300,11 @@ staged_path=""
 printf 'Installed agy-lazy %s to %s/agy-lazy\n' "$VERSION" "$INSTALL_DIR"
 
 # In-place live plugin update (never renames $PLUGIN_DIR; writes plugin.json LAST for HMR).
-if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plugin.json" ] && [ -d "${tmp_dir}/${dir_name}/plugin" ]; then
+if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -n "$PLUGIN_DIR" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plugin.json" ] && [ -d "${tmp_dir}/${dir_name}/plugin" ]; then
+  [ ! -L "$PLUGIN_DIR" ] || fail "refusing to update symlink plugin directory '${PLUGIN_DIR}'"
   plugin_src="${tmp_dir}/${dir_name}/plugin"
+  rollback_log="${tmp_dir}/plugin-rollback.log"
+  : > "$rollback_log"
   for rel_file in \
     "assets/logo.svg" \
     "rules/AGENTS.md" \
@@ -240,19 +316,98 @@ if [ "$NO_PLUGIN_UPDATE" != "1" ] && [ -f "${PLUGIN_DIR}/.antigravity-plugin/plu
     ".antigravity-plugin/plugin.json"; do
     src_file="${plugin_src}/${rel_file}"
     if [ -f "$src_file" ]; then
+      if [ -L "$src_file" ]; then
+        rollback_plugin
+        fail "refusing symlink plugin source file '${src_file}'"
+      fi
       dst_file="${PLUGIN_DIR}/${rel_file}"
       dst_parent="$(dirname "$dst_file")"
-      mkdir -p "$dst_parent"
-      tmp_plugin="$(mktemp "${dst_parent}/.agy-lazy-upd.XXXXXXXXXX")"
-      cp "$src_file" "$tmp_plugin"
+      if ! mkdir -p "$dst_parent"; then
+        rollback_plugin
+        fail "failed to create plugin directory '${dst_parent}'"
+      fi
+      if [ -L "$dst_parent" ]; then
+        rollback_plugin
+        fail "refusing to write inside symlink directory '${dst_parent}'"
+      fi
+      if [ -L "$dst_file" ]; then
+        rollback_plugin
+        fail "refusing to overwrite symlink plugin file '${dst_file}'"
+      fi
+      if ! tmp_plugin="$(mktemp "${dst_parent}/.agy-lazy-upd.XXXXXXXXXX")"; then
+        tmp_plugin=""
+        rollback_plugin
+        fail "failed to create temp file for plugin file '${rel_file}'"
+      fi
+      if ! cp "$src_file" "$tmp_plugin"; then
+        rollback_plugin
+        fail "failed to stage plugin file '${rel_file}'"
+      fi
       case "$rel_file" in
-        scripts/*.mjs) chmod 0755 "$tmp_plugin" ;;
-        *) chmod 0644 "$tmp_plugin" ;;
+        scripts/*.mjs)
+          if ! chmod 0755 "$tmp_plugin"; then
+            rollback_plugin
+            fail "failed to set mode on plugin file '${rel_file}'"
+          fi
+          ;;
+        *)
+          if ! chmod 0644 "$tmp_plugin"; then
+            rollback_plugin
+            fail "failed to set mode on plugin file '${rel_file}'"
+          fi
+          ;;
       esac
-      mv -f "$tmp_plugin" "$dst_file"
+      existed=0
+      bak_plugin=""
+      bak_name=""
+      if [ -f "$dst_file" ]; then
+        existed=1
+        if ! bak_plugin="$(mktemp "${dst_parent}/.agy-lazy-bak.XXXXXXXXXX")"; then
+          bak_plugin=""
+          rollback_plugin
+          fail "failed to create backup file for plugin file '${rel_file}'"
+        fi
+        bak_name="$(basename "$bak_plugin")"
+        in_flight_dst="$dst_file"
+        in_flight_bak="$bak_plugin"
+        if ! mv -f "$dst_file" "$bak_plugin"; then
+          in_flight_dst=""
+          in_flight_bak=""
+          rollback_plugin
+          fail "failed to back up existing plugin file '${rel_file}'"
+        fi
+      fi
+      if ! printf '%s\t%s\t%s\n' "$existed" "$rel_file" "$bak_name" >> "$rollback_log"; then
+        if [ "$existed" = "1" ] && [ -n "$bak_plugin" ] && [ -f "$bak_plugin" ]; then
+          mv -f "$bak_plugin" "$dst_file" 2>/dev/null || true
+        fi
+        bak_plugin=""
+        in_flight_bak=""
+        in_flight_dst=""
+        rollback_plugin
+        fail "failed to record rollback entry for plugin file '${rel_file}'"
+      fi
+      # Log entry is now durable before replacing dst_file, closing the mv->log signal window.
+      bak_plugin=""
+      in_flight_bak=""
+      in_flight_dst=""
+      if ! mv -f "$tmp_plugin" "$dst_file"; then
+        rollback_plugin
+        fail "failed to install plugin file '${rel_file}'"
+      fi
       tmp_plugin=""
     fi
   done
+  plugin_update_committed=1
+  while IFS="$tab" read -r _existed rel_f bak_name; do
+    if [ -n "$rel_f" ] && [ -n "$bak_name" ]; then
+      bak_f="$(dirname "${PLUGIN_DIR}/${rel_f}")/${bak_name}"
+      if [ -f "$bak_f" ]; then
+        rm -f "$bak_f" 2>/dev/null || true
+      fi
+    fi
+  done < "$rollback_log"
+  rollback_log=""
   printf 'Updated Antigravity plugin in-place at %s (%s); running HMR will hot-reload automatically.\n' "$PLUGIN_DIR" "$VERSION"
 fi
 norm_install_dir="$INSTALL_DIR"

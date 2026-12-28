@@ -336,11 +336,12 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
     // Precompute Lucene BM25 IDF once per query term.
     let n = stats.active_count as f64;
     let avg_lens = stats.avg_field_len();
+    let safe_w = |w: f64| if w.is_finite() && w > 0.0 { w } else { 0.0 };
     let field_weights = [
-        config.bm25f_weights.name.max(0.0),
-        config.bm25f_weights.tags.max(0.0),
-        config.bm25f_weights.summary.max(0.0),
-        config.bm25f_weights.args.max(0.0),
+        safe_w(config.bm25f_weights.name),
+        safe_w(config.bm25f_weights.tags),
+        safe_w(config.bm25f_weights.summary),
+        safe_w(config.bm25f_weights.args),
     ];
     let active_bm25_terms: Vec<(usize, f64)> = query_terms
         .iter()
@@ -414,8 +415,18 @@ pub(crate) fn rank_items<'a>(params: RankInput<'a>) -> Vec<ScoredItem<'a>> {
             }
             if weighted_tf > 0.0 {
                 matched_qt[qt_idx] = true;
-                bm25 +=
-                    qt.weight * idf * (weighted_tf * (BM25F_K1 + 1.0)) / (weighted_tf + BM25F_K1);
+                let term_factor = if !weighted_tf.is_finite() {
+                    BM25F_K1 + 1.0
+                } else {
+                    let numer = weighted_tf * (BM25F_K1 + 1.0);
+                    let denom = weighted_tf + BM25F_K1;
+                    if numer.is_finite() && denom.is_finite() && denom > 0.0 {
+                        numer / denom
+                    } else {
+                        BM25F_K1 + 1.0
+                    }
+                };
+                bm25 += qt.weight * idf * term_factor;
             }
         }
 
@@ -719,5 +730,117 @@ fn assign_competition_ranks(
             }
             set_rank(&mut candidates[idx], current_rank);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::Bm25fWeights;
+
+    #[test]
+    fn rank_items_guards_non_finite_bm25f_weights() {
+        let config = RetrievalConfig {
+            bm25f_weights: Bm25fWeights {
+                name: f64::INFINITY,
+                tags: f64::NAN,
+                summary: -1.0,
+                args: 1.0,
+            },
+            enable_semantic_rrf: false,
+            ..RetrievalConfig::default()
+        };
+        let item = CatalogItem {
+            id: "skill:inf".to_string(),
+            kind: CatalogItemKind::Skill,
+            name: "alpha".to_string(),
+            source: "workspace".to_string(),
+            summary: "alpha summary".to_string(),
+            description: "alpha summary".to_string(),
+            tier: PinTier::Lazy,
+            estimated_tokens: 10,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "alpha": { "type": "string" } }
+            })),
+            skill_body: None,
+            references: vec![],
+            server_name: None,
+            tags: vec!["alpha".to_string()],
+            search_hits: 0,
+        };
+        let (doc, vec) = IndexedDoc::build(item, &config, 0);
+        let mut stats = IndexStats::default();
+        stats.add_doc(&doc);
+        let mut matrix = DenseMatrix::default();
+        matrix.push_row(&vec);
+        let mut catalog = BTreeMap::new();
+        catalog.insert(doc.item.id.clone(), doc);
+
+        let hits = rank_items(RankInput {
+            catalog: &catalog,
+            stats: &stats,
+            matrix: &matrix,
+            external_pack: None,
+            config: &config,
+            query: "alpha",
+            kind: LazyFindKind::All,
+            source_filter: None,
+        });
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score.is_finite());
+    }
+
+    #[test]
+    fn rank_items_saturates_huge_finite_bm25f_weights_without_nan() {
+        let config = RetrievalConfig {
+            bm25f_weights: Bm25fWeights {
+                name: 1e308,
+                tags: 1e308,
+                summary: 1e308,
+                args: 1e308,
+            },
+            enable_semantic_rrf: false,
+            ..RetrievalConfig::default()
+        };
+        let item = CatalogItem {
+            id: "skill:huge".to_string(),
+            kind: CatalogItemKind::Skill,
+            name: "alpha".to_string(),
+            source: "workspace".to_string(),
+            summary: "alpha summary".to_string(),
+            description: "alpha summary".to_string(),
+            tier: PinTier::Lazy,
+            estimated_tokens: 10,
+            input_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "alpha": { "type": "string" } }
+            })),
+            skill_body: None,
+            references: vec![],
+            server_name: None,
+            tags: vec!["alpha".to_string()],
+            search_hits: 0,
+        };
+        let (doc, vec) = IndexedDoc::build(item, &config, 0);
+        let mut stats = IndexStats::default();
+        stats.add_doc(&doc);
+        let mut matrix = DenseMatrix::default();
+        matrix.push_row(&vec);
+        let mut catalog = BTreeMap::new();
+        catalog.insert(doc.item.id.clone(), doc);
+
+        let hits = rank_items(RankInput {
+            catalog: &catalog,
+            stats: &stats,
+            matrix: &matrix,
+            external_pack: None,
+            config: &config,
+            query: "alpha",
+            kind: LazyFindKind::All,
+            source_filter: None,
+        });
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score.is_finite());
     }
 }

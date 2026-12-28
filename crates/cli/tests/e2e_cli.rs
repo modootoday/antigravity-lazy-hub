@@ -1733,10 +1733,27 @@ promote_after_searches = 3
     )
     .unwrap();
 
+    let trust_file = tmp.path().join("trusted-workspaces.json");
+    let trust_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("trust")
+        .output()
+        .expect("trust global test workspace");
+    assert!(
+        trust_out.status.success(),
+        "trust global test workspace failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
     let run_global = |args: &[&str]| {
         Command::new(AGY_LAZY_BIN)
             .env("HOME", &fake_home)
             .env("USERPROFILE", &fake_home)
+            .env("AGY_LAZY_TRUST_FILE", &trust_file)
             .arg("--workspace")
             .arg(&workspace)
             .arg("--config")
@@ -2113,10 +2130,27 @@ promote_after_searches = 3
     )
     .unwrap();
 
+    let trust_file = tmp.path().join("trusted-workspaces.json");
+    let trust_out = Command::new(AGY_LAZY_BIN)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("AGY_LAZY_TRUST_FILE", &trust_file)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("trust")
+        .output()
+        .expect("trust rc2 test workspace");
+    assert!(
+        trust_out.status.success(),
+        "trust rc2 test workspace failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
     let run_rc2 = |args: &[&str]| {
         Command::new(AGY_LAZY_BIN)
             .env("HOME", &fake_home)
             .env("USERPROFILE", &fake_home)
+            .env("AGY_LAZY_TRUST_FILE", &trust_file)
             .arg("--workspace")
             .arg(&workspace)
             .arg("--config")

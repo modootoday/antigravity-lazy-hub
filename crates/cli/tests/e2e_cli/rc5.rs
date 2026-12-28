@@ -381,6 +381,7 @@ fn test_official_marketplace_capabilities_only_and_auth_protection() {
 
     // Default policy = capabilities_only
     let cfg_default = config_dir.join("config_default.toml");
+    trust_workspace_with_fake_home(&workspace, &fake_home);
     fs::write(
         &cfg_default,
         r#"
@@ -522,6 +523,7 @@ fn test_vault_links_live_and_dangling_safe_sync_restore() {
     let orig_dangling_target_norm = normalize_path_for_cmp(&read_link_target(&dangling_link));
 
     let cfg_path = config_dir.join("config.toml");
+    trust_workspace_with_fake_home(&workspace, &fake_home);
     fs::write(
         &cfg_path,
         r#"
@@ -1371,6 +1373,7 @@ fn e2e_rc6_double_sync_preserves_baseline_and_timestamped_history_restore() {
     fs::write(skills_dir.join("alpha").join("SKILL.md"), orig_alpha).unwrap();
 
     let cfg_path = config_dir.join("config.toml");
+    trust_workspace_with_fake_home(&workspace, &fake_home);
     fs::write(
         &cfg_path,
         r#"
@@ -1710,19 +1713,21 @@ fn e2e_rc8_index_circuit_breaker_opens_and_force_resets() {
     .unwrap();
 
     // First 2 failures open the circuit (default threshold = 2).
+    // Explicit `--server` exits non-zero when the targeted probe fails.
     for attempt in 1..=2 {
         let out = cmd_with_fake_home(&workspace, None, &fake_home)
             .args(["index", "--server", "missing-bin"])
             .output()
             .expect("index fail attempt");
-        assert!(out.status.success());
-        let s: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            s["failed_servers"],
-            json!(["missing-bin"]),
-            "attempt {attempt}"
+        assert!(
+            !out.status.success(),
+            "attempt {attempt} should fail for explicit --server"
         );
-        assert_eq!(s["skipped_circuit_open"], json!(0));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("failed to index downstream MCP server 'missing-bin'"),
+            "attempt {attempt} unexpected stderr: {stderr}"
+        );
     }
 
     // 3rd call skips via open circuit without failing.
@@ -1735,15 +1740,20 @@ fn e2e_rc8_index_circuit_breaker_opens_and_force_resets() {
     assert_eq!(s3["skipped_circuit_open"], json!(1));
     assert_eq!(s3["failed_servers"], json!([]));
 
-    // `--force` bypasses open circuit and probes again.
+    // `--force` bypasses open circuit and probes again (exits non-zero on probe failure).
     let out4 = cmd_with_fake_home(&workspace, None, &fake_home)
         .args(["index", "--server", "missing-bin", "--force"])
         .output()
         .expect("index force");
-    assert!(out4.status.success());
-    let s4: Value = serde_json::from_slice(&out4.stdout).unwrap();
-    assert_eq!(s4["skipped_circuit_open"], json!(0));
-    assert_eq!(s4["failed_servers"], json!(["missing-bin"]));
+    assert!(
+        !out4.status.success(),
+        "--force should probe again and exit non-zero for explicit --server"
+    );
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(
+        stderr4.contains("failed to index downstream MCP server 'missing-bin'"),
+        "--force unexpected stderr: {stderr4}"
+    );
 }
 
 fn e2e_rc10_rule_demotion_subplugin_mcp_proxy_audit_and_restore() {

@@ -1,15 +1,16 @@
 use crate::integrity::{
     atomic_write_bytes, generate_snapshot_id, make_backup_filename, path_map_key,
-    resolve_contained_path, sha256_hex, validate_manifest_strict, validate_safe_relative_path,
+    resolve_contained_path, sha256_hex, validate_manifest_strict,
+    validate_no_cross_collection_collisions, validate_safe_relative_path,
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
-use crate::lock::SnapshotFileLock;
+use crate::lock::{verify_snapshot_dir_not_symlink, SnapshotFileLock};
 use crate::projection::{
     merge_disabled_mcp_servers, reconcile_global_config_baseline, render_catalog_index_markdown,
     render_demoted_rule_markdown, render_projected_file, render_proxied_plugin_mcp_config,
-    validate_disable_plugins,
+    strip_utf8_bom, validate_disable_plugins,
 };
-use crate::protection::{evaluate_protection, extract_source_plugin};
+use crate::protection::{evaluate_protection, extract_source_plugin, plugin_name_key};
 use crate::vault::{
     apply_vault_links_restore, apply_vault_restore, detect_duplicate_direct_skill_warnings,
     gc_unreferenced_blobs, is_reparse_or_symlink, prepare_plugin_skill_vault_plans,
@@ -45,14 +46,6 @@ pub struct AdapterGcReport {
     pub history_pruned: usize,
     pub orphan_baks_pruned: usize,
     pub blobs_pruned: usize,
-}
-
-fn plugin_name_key(name: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_string()
-    }
 }
 
 pub const SNAPSHOT_MANIFEST_FILENAME: &str = "snapshot.json";
@@ -231,26 +224,17 @@ impl AntigravityAdapter {
             return Ok(false);
         }
 
+        let trimmed_key = plugin_name_key(trimmed);
         let matches_plugin_rel = |rel: &str| -> bool {
             let norm = rel.replace('\\', "/");
             if let Some(rest) = norm.strip_prefix("plugins/") {
                 let first = rest.split('/').next().unwrap_or("");
-                if cfg!(any(windows, target_os = "macos")) {
-                    first.eq_ignore_ascii_case(trimmed)
-                } else {
-                    first == trimmed
-                }
+                plugin_name_key(first) == trimmed_key
             } else {
                 false
             }
         };
-        let matches_plugin_name = |name: &str| -> bool {
-            if cfg!(any(windows, target_os = "macos")) {
-                name.eq_ignore_ascii_case(trimmed)
-            } else {
-                name == trimmed
-            }
-        };
+        let matches_plugin_name = |name: &str| -> bool { plugin_name_key(name) == trimmed_key };
         let matches_plugin_source = |source: &str| -> bool {
             if let Some((_, pname)) = source.rsplit_once(":plugin:") {
                 matches_plugin_name(pname)
@@ -259,7 +243,7 @@ impl AntigravityAdapter {
             }
         };
 
-        let mut changed = false;
+        let mut pending_manifest: Option<Vec<u8>> = None;
         if has_manifest {
             verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
             let bytes = fs::read(&manifest_path).map_err(|err| {
@@ -297,12 +281,12 @@ impl AntigravityAdapter {
                         format!("failed to serialize pruned snapshot manifest: {err}"),
                     )
                 })?;
-                atomic_write_bytes(&manifest_path, &updated)?;
-                changed = true;
+                pending_manifest = Some(updated);
             }
         }
 
         let mut was_disabled_in_inventory = false;
+        let mut pending_inventory: Option<Vec<u8>> = None;
         if has_inventory {
             verify_no_symlink_ancestors(&self.snapshot_dir, INVENTORY_FILENAME)?;
             let bytes = fs::read(&inventory_path).map_err(|err| {
@@ -350,61 +334,92 @@ impl AntigravityAdapter {
                         format!("failed to serialize pruned managed inventory: {err}"),
                     )
                 })?;
-                atomic_write_bytes(&inventory_path, &updated)?;
-                changed = true;
+                pending_inventory = Some(updated);
             }
         }
 
-        if was_disabled_in_inventory {
-            let config_path = self.config_root.join("config.json");
-            if config_path.is_file() {
-                verify_no_symlink_ancestors(&self.config_root, "config.json")?;
-                if let Ok(raw) = fs::read(&config_path) {
-                    if let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                        let mut removed = false;
-                        if let Some(plugins_obj) = root
-                            .get_mut("plugins")
-                            .and_then(serde_json::Value::as_object_mut)
-                        {
-                            let keys_to_clean: Vec<String> = plugins_obj
-                                .iter()
-                                .filter(|(k, v)| {
-                                    matches_plugin_name(k)
-                                        && v.get("enabled").and_then(serde_json::Value::as_bool)
-                                            == Some(false)
-                                })
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            for k in keys_to_clean {
-                                let should_remove_entry = if let Some(entry_obj) = plugins_obj
-                                    .get_mut(&k)
-                                    .and_then(serde_json::Value::as_object_mut)
-                                {
-                                    entry_obj.remove("enabled");
-                                    removed = true;
-                                    entry_obj.is_empty()
-                                } else {
-                                    false
-                                };
-                                if should_remove_entry {
-                                    plugins_obj.remove(&k);
-                                }
-                            }
-                        }
-                        if removed {
-                            let mut out = serde_json::to_vec_pretty(&root).map_err(|err| {
-                                AgyLazyError::new(
-                                    ErrorCode::AdapterIoError,
-                                    format!("failed to serialize pruned config.json: {err}"),
-                                )
-                            })?;
-                            out.push(b'\n');
-                            atomic_write_bytes(&config_path, &out)?;
-                            changed = true;
-                        }
+        let config_path = self.config_root.join("config.json");
+        let mut pending_config: Option<Vec<u8>> = None;
+        if was_disabled_in_inventory && config_path.is_file() {
+            verify_no_symlink_ancestors(&self.config_root, "config.json")?;
+            let raw = fs::read(&config_path).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!(
+                        "failed to read config.json '{}' during plugin prune: {err}",
+                        config_path.display()
+                    ),
+                )
+            })?;
+            let mut root = serde_json::from_slice::<serde_json::Value>(strip_utf8_bom(&raw))
+                .map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterSnapshotInvalid,
+                        format!(
+                            "config.json '{}' is not valid JSON during plugin prune: {err}",
+                            config_path.display()
+                        ),
+                    )
+                })?;
+            if !root.is_object() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "config.json root must be a JSON object",
+                ));
+            }
+            let mut removed = false;
+            if let Some(plugins_obj) = root
+                .get_mut("plugins")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                let keys_to_clean: Vec<String> = plugins_obj
+                    .iter()
+                    .filter(|(k, v)| {
+                        matches_plugin_name(k)
+                            && v.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys_to_clean {
+                    let should_remove_entry = if let Some(entry_obj) = plugins_obj
+                        .get_mut(&k)
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        entry_obj.remove("enabled");
+                        removed = true;
+                        entry_obj.is_empty()
+                    } else {
+                        false
+                    };
+                    if should_remove_entry {
+                        plugins_obj.remove(&k);
                     }
                 }
             }
+            if removed {
+                let mut out = serde_json::to_vec_pretty(&root).map_err(|err| {
+                    AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!("failed to serialize pruned config.json: {err}"),
+                    )
+                })?;
+                out.push(b'\n');
+                pending_config = Some(out);
+            }
+        }
+
+        let mut changed = false;
+        if let Some(updated) = pending_manifest {
+            atomic_write_bytes(&manifest_path, &updated)?;
+            changed = true;
+        }
+        if let Some(updated) = pending_inventory {
+            atomic_write_bytes(&inventory_path, &updated)?;
+            changed = true;
+        }
+        if let Some(updated) = pending_config {
+            atomic_write_bytes(&config_path, &updated)?;
+            changed = true;
         }
 
         Ok(changed)
@@ -711,6 +726,7 @@ impl AntigravityAdapter {
         // additional entries, vaulted files, or links, fail-closed validate the active
         // manifest and merge those extra entries into the restore plan so files added
         // or vaulted after `manifest` are cleanly restored.
+        let mut effective_entries = manifest.entries.clone();
         let mut effective_vault_entries = manifest.vault_entries.clone();
         let mut effective_vault_links = manifest.vault_links.clone();
         let active_manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
@@ -738,6 +754,7 @@ impl AntigravityAdapter {
                 for entry in &active_manifest.entries {
                     let k = path_map_key(&entry.relative_path);
                     if seen_entries.insert(k) {
+                        effective_entries.push(entry.clone());
                         restore_plan.push(self.prepare_entry_restore(entry)?);
                     }
                 }
@@ -764,6 +781,12 @@ impl AntigravityAdapter {
                 }
             }
         }
+
+        validate_no_cross_collection_collisions(
+            &effective_entries,
+            &effective_vault_entries,
+            &effective_vault_links,
+        )?;
 
         let vault_restore_plan = verify_vault_for_restore(
             &self.config_root,
@@ -795,8 +818,12 @@ impl AntigravityAdapter {
             }
         }
 
-        apply_vault_restore(&vault_restore_plan, self.verify_checksums_on_restore)?;
-        apply_vault_links_restore(&link_restore_plan)?;
+        apply_vault_restore(
+            &self.config_root,
+            &vault_restore_plan,
+            self.verify_checksums_on_restore,
+        )?;
+        apply_vault_links_restore(&self.config_root, &link_restore_plan)?;
 
         // Phase 3: ONLY after all target files, vaulted files, and vaulted links are restored,
         // remove active inventory.json and snapshot.json, then run refcounted blob GC.
@@ -1034,8 +1061,14 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     "active inventory.json exists without snapshot.json; refusing to overwrite baseline",
                 ));
             }
+            (false, true) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    "active snapshot.json exists without inventory.json; refusing to overwrite baseline (run restore first)",
+                ));
+            }
             (true, true) => Some(self.verify_active_resync_state(&manifest_path, &inventory_path)?),
-            (false, _) => None,
+            (false, false) => None,
         };
         let prev_manifest_bytes = active_resync
             .as_ref()
@@ -1118,7 +1151,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
         let mut entries = Vec::with_capacity(self.target_files.len());
         let mut covered_keys: HashSet<String> = HashSet::new();
-        let mut projections = Vec::with_capacity(self.target_files.len());
+        let mut projections: Vec<(String, PathBuf, Vec<u8>)> =
+            Vec::with_capacity(self.target_files.len());
         let mut pending_backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
         let self_plugin_mcp_exists = self
@@ -1141,6 +1175,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
         for (idx, rel_path) in self.target_files.iter().enumerate() {
             let key = path_map_key(rel_path);
             covered_keys.insert(key.clone());
+            verify_no_symlink_ancestors(&self.config_root, rel_path)?;
             let target_path = resolve_contained_path(&self.config_root, rel_path)?;
             let live_bytes = if target_path.exists() {
                 Some(fs::read(&target_path).map_err(|err| {
@@ -1167,7 +1202,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                             &resync.inventory.disabled_plugins,
                         )?,
                         "mcp_config.json" => {
-                            merge_disabled_mcp_servers(live_bytes.as_deref(), baseline_ref)
+                            merge_disabled_mcp_servers(live_bytes.as_deref(), baseline_ref)?
                         }
                         _ => live_bytes.clone(),
                     };
@@ -1189,7 +1224,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     include_meta_server,
                 )?
             };
-            projections.push((target_path, projected_bytes));
+            projections.push((rel_path.to_string(), target_path, projected_bytes));
 
             if let Some(preserved) = active_resync
                 .as_ref()
@@ -1274,7 +1309,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     continue;
                 }
                 covered_keys.insert(key.clone());
-                projections.push((target_path, projected_bytes));
+                projections.push((rel_path.clone(), target_path, projected_bytes));
                 if let Some(p) = preserved {
                     entries.push(p.clone());
                 } else {
@@ -1340,7 +1375,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     continue;
                 }
                 covered_keys.insert(key.clone());
-                projections.push((target_path, projected_bytes));
+                projections.push((rel_path.clone(), target_path, projected_bytes));
                 if let Some(p) = preserved {
                     entries.push(p.clone());
                 } else {
@@ -1389,7 +1424,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                             &protection.disable_plugins,
                         );
                         covered_keys.insert(key.clone());
-                        projections.push((target_path.clone(), catalog_bytes));
+                        projections.push((rel_path.clone(), target_path.clone(), catalog_bytes));
                         if let Some(preserved) = active_resync
                             .as_ref()
                             .and_then(|resync| resync.entries_by_key.get(&key))
@@ -1496,7 +1531,11 @@ impl AdapterProjectionPort for AntigravityAdapter {
                             let target_path =
                                 resolve_contained_path(&self.config_root, &entry.relative_path)?;
                             if target_path.exists() {
-                                projections.push((target_path, baseline.clone()));
+                                projections.push((
+                                    entry.relative_path.clone(),
+                                    target_path,
+                                    baseline.clone(),
+                                ));
                             }
                         }
                     }
@@ -1575,9 +1614,9 @@ impl AdapterProjectionPort for AntigravityAdapter {
         inventory_bytes.push(b'\n');
 
         // Capture pre-sync target bytes so failed projection writes can roll back cleanly.
-        let mut pre_sync_targets: Vec<(PathBuf, Option<Vec<u8>>)> =
+        let mut pre_sync_targets: Vec<(String, PathBuf, Option<Vec<u8>>)> =
             Vec::with_capacity(projections.len());
-        for (target_path, _) in &projections {
+        for (rel_path, target_path, _) in &projections {
             let orig = match fs::read(target_path) {
                 Ok(b) => Some(b),
                 Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -1591,7 +1630,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     ));
                 }
             };
-            pre_sync_targets.push((target_path.clone(), orig));
+            pre_sync_targets.push((rel_path.clone(), target_path.clone(), orig));
         }
 
         // Write new immutable timestamped backups only after manifest & inventory validate.
@@ -1632,33 +1671,81 @@ impl AdapterProjectionPort for AntigravityAdapter {
             let _ = fs::remove_file(&history_path);
         };
 
-        if let Err(err) = remove_vaulted_originals(&self.config_root, &vault_plans) {
-            rollback_manifests();
-            return Err(err);
+        if let Err(rm_err) = remove_vaulted_originals(&self.config_root, &vault_plans) {
+            if !rm_err.rollback_had_errors {
+                rollback_manifests();
+            } else {
+                tracing::error!(
+                    error = %rm_err.error,
+                    "preserving manifests and history blob references because vaulted-original rollback reported errors"
+                );
+            }
+            return Err(rm_err.error);
         }
-        if let Err(err) = unlink_vaulted_links(&vault_link_plans) {
-            let _ = restore_vault_plans_best_effort(&self.config_root, &vault_plans);
-            rollback_manifests();
-            return Err(err);
+        if let Err(unlink_err) = unlink_vaulted_links(&self.config_root, &vault_link_plans) {
+            let rb_errors = restore_vault_plans_best_effort(&self.config_root, &vault_plans);
+            if !unlink_err.rollback_had_errors && rb_errors.is_empty() {
+                rollback_manifests();
+            } else {
+                tracing::error!(
+                    error = %unlink_err.error,
+                    link_rollback_had_errors = unlink_err.rollback_had_errors,
+                    rollback_errors = %rb_errors.join("; "),
+                    "preserving manifests and history blob references because vault or link rollback reported errors"
+                );
+            }
+            return Err(unlink_err.error);
         }
 
-        for (idx, (target_path, projected_bytes)) in projections.into_iter().enumerate() {
+        for (idx, (_rel_path, target_path, projected_bytes)) in projections.into_iter().enumerate()
+        {
             if let Err(err) = atomic_write_bytes(&target_path, &projected_bytes) {
-                for (orig_path, orig_bytes) in pre_sync_targets.iter().take(idx + 1).rev() {
+                let mut target_rb_errors = Vec::new();
+                for (orig_rel, orig_path, orig_bytes) in pre_sync_targets.iter().take(idx + 1).rev()
+                {
+                    if let Err(anc_err) = verify_no_symlink_ancestors(&self.config_root, orig_rel) {
+                        target_rb_errors.push(format!("{orig_rel}: {anc_err}"));
+                        continue;
+                    }
                     match orig_bytes.as_deref() {
                         Some(b) => {
-                            let _ = atomic_write_bytes(orig_path, b);
-                        }
-                        None => {
-                            if orig_path.exists() {
-                                let _ = fs::remove_file(orig_path);
+                            if let Err(rb_err) = atomic_write_bytes(orig_path, b) {
+                                target_rb_errors.push(format!("{orig_rel}: {rb_err}"));
                             }
                         }
+                        None => match fs::symlink_metadata(orig_path) {
+                            Ok(meta) if meta.file_type().is_file() => {
+                                if let Err(rm_err) = fs::remove_file(orig_path) {
+                                    target_rb_errors.push(format!("{orig_rel}: {rm_err}"));
+                                }
+                            }
+                            Ok(_) => {
+                                target_rb_errors.push(format!(
+                                    "{orig_rel}: refused to remove non-regular file during rollback"
+                                ));
+                            }
+                            Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => {}
+                            Err(rm_err) => {
+                                target_rb_errors.push(format!("{orig_rel}: {rm_err}"));
+                            }
+                        },
                     }
                 }
-                let _ = restore_unlinked_links_best_effort(&vault_link_plans);
-                let _ = restore_vault_plans_best_effort(&self.config_root, &vault_plans);
-                rollback_manifests();
+                let link_rb_errors =
+                    restore_unlinked_links_best_effort(&self.config_root, &vault_link_plans);
+                let rb_errors = restore_vault_plans_best_effort(&self.config_root, &vault_plans);
+                if target_rb_errors.is_empty() && link_rb_errors.is_empty() && rb_errors.is_empty()
+                {
+                    rollback_manifests();
+                } else {
+                    tracing::error!(
+                        error = %err,
+                        target_rollback_errors = %target_rb_errors.join("; "),
+                        link_rollback_errors = %link_rb_errors.join("; "),
+                        rollback_errors = %rb_errors.join("; "),
+                        "preserving manifests and history blob references because target, vault, or link rollback reported errors"
+                    );
+                }
                 return Err(err);
             }
         }
@@ -1727,7 +1814,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
             );
         } else if manifest_exists {
             warnings.push(
-                "previous post-restore snapshot.json detected; running sync will capture a fresh timestamped baseline snapshot"
+                "active snapshot.json exists without inventory.json; sync will fail closed until restore is run"
                     .to_string(),
             );
         }
@@ -1740,10 +1827,10 @@ impl AdapterProjectionPort for AntigravityAdapter {
         }
         let would_proxy_servers: Vec<String> = proxy_set.into_iter().collect();
 
-        let protected_plugin_names: BTreeSet<&str> = protection
+        let protected_plugin_names: BTreeSet<String> = protection
             .protected_plugins
             .iter()
-            .map(|r| r.plugin_name.as_str())
+            .map(|r| plugin_name_key(&r.plugin_name))
             .collect();
 
         let mut pinned_skill_ids = BTreeSet::new();
@@ -1755,13 +1842,19 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
         }
 
-        let vaulted_plugin_names: BTreeSet<&str> = would_vault_plugin_skills
+        let vaulted_plugin_names: BTreeSet<String> = would_vault_plugin_skills
             .iter()
-            .filter_map(|label| label.split('/').next())
+            .filter_map(|label| label.split('/').next().map(plugin_name_key))
             .collect();
-        let vaulted_plugin_pairs: BTreeSet<&str> = would_vault_plugin_skills
+        let vaulted_plugin_pairs: BTreeSet<String> = would_vault_plugin_skills
             .iter()
-            .map(String::as_str)
+            .map(|label| {
+                if let Some((p, s)) = label.split_once('/') {
+                    format!("{}/{s}", plugin_name_key(p))
+                } else {
+                    plugin_name_key(label)
+                }
+            })
             .collect();
 
         let mut protected_skill_tokens = 0u64;
@@ -1770,23 +1863,20 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 continue;
             }
             if let Some(plugin_name) = extract_source_plugin(&skill.source) {
-                if protected_plugin_names.contains(plugin_name) {
-                    let is_vaulted_flat =
-                        vaulted_plugin_pairs.contains(format!("{plugin_name}/*").as_str());
+                let pkey = plugin_name_key(plugin_name);
+                if protected_plugin_names.contains(&pkey) {
+                    let is_vaulted_flat = vaulted_plugin_pairs.contains(&format!("{pkey}/*"));
                     let is_vaulted_named = vaulted_plugin_pairs
-                        .contains(format!("{plugin_name}/{}", skill.name).as_str())
-                        || (vaulted_plugin_names.contains(plugin_name)
+                        .contains(&format!("{pkey}/{}", skill.name))
+                        || (vaulted_plugin_names.contains(&pkey)
                             && skill.id.starts_with(&format!("skill:{plugin_name}:"))
-                            && vaulted_plugin_pairs.contains(
-                                format!(
-                                    "{plugin_name}/{}",
-                                    skill
-                                        .id
-                                        .strip_prefix(&format!("skill:{plugin_name}:"))
-                                        .unwrap_or(&skill.name)
-                                )
-                                .as_str(),
-                            ));
+                            && vaulted_plugin_pairs.contains(&format!(
+                                "{pkey}/{}",
+                                skill
+                                    .id
+                                    .strip_prefix(&format!("skill:{plugin_name}:"))
+                                    .unwrap_or(&skill.name)
+                            )));
                     if is_vaulted_flat || is_vaulted_named {
                         continue;
                     }
@@ -1813,17 +1903,17 @@ impl AdapterProjectionPort for AntigravityAdapter {
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(after).unwrap_or(i64::MAX));
 
-        let disabled_set: BTreeSet<&str> = protection
+        let disabled_set: BTreeSet<String> = protection
             .disable_plugins
             .iter()
-            .map(String::as_str)
+            .map(|s| plugin_name_key(s))
             .collect();
         let mut would_demote_plugin_rules: Vec<String> = if plan.protection.demote_plugin_rules {
             plan.demote_plugin_rule_targets
                 .iter()
                 .filter(|t| {
                     !t.plugin_name.eq_ignore_ascii_case("agy-lazy")
-                        && !disabled_set.contains(t.plugin_name.as_str())
+                        && !disabled_set.contains(&plugin_name_key(&t.plugin_name))
                 })
                 .map(|t| t.rel_path.clone())
                 .collect()
@@ -1839,7 +1929,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     .iter()
                     .filter(|t| {
                         !t.plugin_name.eq_ignore_ascii_case("agy-lazy")
-                            && !disabled_set.contains(t.plugin_name.as_str())
+                            && !disabled_set.contains(&plugin_name_key(&t.plugin_name))
                     })
                     .flat_map(|t| t.server_names.iter().cloned())
                     .collect()
@@ -1868,6 +1958,14 @@ impl AdapterProjectionPort for AntigravityAdapter {
     }
 
     fn load_inventory(&self) -> Result<Option<ManagedInventory>, AgyLazyError> {
+        if let Ok(rel) = self.snapshot_dir.strip_prefix(&self.config_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() && !rel_str.starts_with('/') {
+                verify_no_symlink_ancestors(&self.config_root, &rel_str)?;
+            }
+        }
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, INVENTORY_FILENAME)?;
         let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
         let bytes = match fs::read(&inventory_path) {
             Ok(bytes) => bytes,
@@ -1909,6 +2007,14 @@ impl AdapterProjectionPort for AntigravityAdapter {
     }
 
     fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>, AgyLazyError> {
+        if let Ok(rel) = self.snapshot_dir.strip_prefix(&self.config_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() && !rel_str.starts_with('/') {
+                verify_no_symlink_ancestors(&self.config_root, &rel_str)?;
+            }
+        }
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_HISTORY_DIR)?;
         let history_dir = self.snapshot_dir.join(SNAPSHOT_HISTORY_DIR);
         let entries = match fs::read_dir(&history_dir) {
             Ok(entries) => entries,
@@ -1937,6 +2043,10 @@ impl AdapterProjectionPort for AntigravityAdapter {
                 continue;
             };
             validate_snapshot_id(stem_id)?;
+            verify_no_symlink_ancestors(
+                &self.snapshot_dir,
+                &format!("{SNAPSHOT_HISTORY_DIR}/{file_name}"),
+            )?;
             let path = entry.path();
             let bytes = fs::read(&path).map_err(|err| {
                 AgyLazyError::new(
@@ -1982,7 +2092,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
 fn is_self_plugin_disabled_in_config(live_path: &Path, baseline_bytes: Option<&[u8]>) -> bool {
     let check_bytes = |bytes: &[u8]| -> bool {
         let Ok(serde_json::Value::Object(root)) =
-            serde_json::from_slice::<serde_json::Value>(bytes)
+            serde_json::from_slice::<serde_json::Value>(strip_utf8_bom(bytes))
         else {
             return false;
         };
@@ -5746,5 +5856,315 @@ mod tests {
             adapter.gc_storage(1, false).unwrap(),
             AdapterGcReport::default()
         );
+    }
+
+    #[test]
+    fn sync_refuses_snapshot_without_inventory() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("cfg");
+        let snap_dir = dir.path().join("snap");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::create_dir_all(&config_root).unwrap();
+
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261228T010000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![],
+            vault_entries: vec![],
+            vault_links: vec![],
+        };
+        fs::write(
+            snap_dir.join(SNAPSHOT_MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let adapter = make_adapter(&config_root, &snap_dir, ProjectionScope::Workspace);
+        let plan = make_plan(
+            ProjectionScope::Workspace,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Workspace),
+        );
+        let err = adapter
+            .sync(&plan)
+            .expect_err("snapshot.json without inventory.json must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(err.message.contains("without inventory.json"));
+    }
+
+    #[test]
+    fn validate_manifest_strict_rejects_cross_collection_prefix_collisions() {
+        use agy_lazy_contracts::{VaultLinkEntry, VaultLinkKind, VaultSnapshotEntry};
+
+        let make_link = |rel: &str| VaultLinkEntry {
+            link_type: VaultLinkKind::Symlink,
+            relative_path: rel.to_string(),
+            target_path: "/opt/ext".to_string(),
+            target_is_dir: Some(true),
+            backed_up_at: Some(Utc::now()),
+        };
+        let sha = sha256_hex(b"abc");
+        let make_vault = |rel: &str| VaultSnapshotEntry {
+            relative_path: rel.to_string(),
+            vault_rel_path: format!("vault/blobs/{sha}"),
+            sha256: sha.clone(),
+            size_bytes: 3,
+            backed_up_at: Utc::now(),
+        };
+        let make_entry = |rel: &str| SnapshotEntry {
+            relative_path: rel.to_string(),
+            original_exists: false,
+            sha256: None,
+            backup_file: None,
+            backed_up_at: Utc::now(),
+        };
+
+        // vault_links vs vault_links prefix collision
+        let m1 = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261228T010000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![],
+            vault_entries: vec![],
+            vault_links: vec![make_link("skills/foo"), make_link("skills/foo/bar")],
+        };
+        assert_eq!(
+            validate_manifest_strict(&m1).unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid
+        );
+
+        // entries vs vault_entries collision
+        let m2 = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261228T010000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![make_entry("skills/foo/SKILL.md")],
+            vault_entries: vec![make_vault("skills/foo/SKILL.md")],
+            vault_links: vec![],
+        };
+        assert_eq!(
+            validate_manifest_strict(&m2).unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid
+        );
+
+        // entries vs vault_links collision
+        let m3 = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261228T010000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![make_entry("skills/foo/SKILL.md")],
+            vault_entries: vec![],
+            vault_links: vec![make_link("skills/foo")],
+        };
+        assert_eq!(
+            validate_manifest_strict(&m3).unwrap_err().code,
+            ErrorCode::AdapterSnapshotInvalid
+        );
+    }
+
+    #[test]
+    fn render_mcp_config_strips_bom_preserves_keys_and_fails_closed_on_invalid_json() {
+        let bom_json = b"\xef\xbb\xbf{\"extraTop\":123,\"mcpServers\":{\"off\":{\"command\":\"x\",\"disabled\":true}}}";
+        let rendered = render_projected_file(
+            "mcp_config.json",
+            &make_plan(
+                ProjectionScope::Workspace,
+                vec![],
+                vec![],
+                vec![],
+                meta_server(),
+                empty_inventory(ProjectionScope::Workspace),
+            ),
+            Some(bom_json),
+            &[],
+            &[],
+            true,
+        )
+        .expect("BOM JSON must parse");
+        let parsed: Value = serde_json::from_slice(&rendered).unwrap();
+        assert_eq!(parsed["extraTop"], 123);
+        assert_eq!(parsed["mcpServers"]["off"]["disabled"], true);
+        assert_eq!(parsed["mcpServers"]["agy-lazy"]["command"], "agy-lazy");
+
+        let err = render_projected_file(
+            "mcp_config.json",
+            &make_plan(
+                ProjectionScope::Workspace,
+                vec![],
+                vec![],
+                vec![],
+                meta_server(),
+                empty_inventory(ProjectionScope::Workspace),
+            ),
+            Some(b"{not-valid-json"),
+            &[],
+            &[],
+            true,
+        )
+        .expect_err("invalid mcp_config.json must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+
+        let merge_err = merge_disabled_mcp_servers(Some(b"{bad"), None)
+            .expect_err("merge_disabled_mcp_servers must fail closed");
+        assert_eq!(merge_err.code, ErrorCode::AdapterSnapshotInvalid);
+    }
+
+    #[test]
+    fn reconcile_global_config_baseline_preserves_live_reenabled_plugin() {
+        let baseline = br#"{"plugins":{"p1":{"enabled":true},"p2":{"enabled":true}}}"#;
+        let live = br#"{"plugins":{"p1":{"enabled":true},"p2":{"enabled":false}}}"#;
+        let reconciled = reconcile_global_config_baseline(
+            Some(live),
+            Some(baseline),
+            &["p1".to_string(), "p2".to_string()],
+        )
+        .unwrap()
+        .unwrap();
+        let val: Value = serde_json::from_slice(&reconciled).unwrap();
+        assert_eq!(val["plugins"]["p1"]["enabled"], true);
+        assert_eq!(val["plugins"]["p2"]["enabled"], true);
+
+        // If baseline had no p3 and user manually enabled p3 live, keep p3 enabled: true.
+        let live_manual = br#"{"plugins":{"p3":{"enabled":true}}}"#;
+        let out_manual =
+            reconcile_global_config_baseline(Some(live_manual), None, &["p3".to_string()])
+                .unwrap()
+                .unwrap();
+        let val_manual: Value = serde_json::from_slice(&out_manual).unwrap();
+        assert_eq!(val_manual["plugins"]["p3"]["enabled"], true);
+    }
+
+    #[test]
+    fn render_demoted_rule_markdown_does_not_misparse_thematic_break() {
+        let md = b"---\n\nThis is a regular prose paragraph.\n\n---\n\nMore text.\n";
+        let out = render_demoted_rule_markdown(md, "demo");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("---\ntrigger: model_decision\n"));
+        assert!(text.contains("This is a regular prose paragraph."));
+        assert!(
+            text.matches("\n---\n").count() >= 2,
+            "original thematic breaks must remain intact: {text}"
+        );
+    }
+
+    #[test]
+    fn prune_plugin_propagates_invalid_config_json_error() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "20261228T010000000Z".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            entries: vec![SnapshotEntry {
+                relative_path: "plugins/gone/plugin.json".to_string(),
+                original_exists: false,
+                sha256: None,
+                backup_file: None,
+                backed_up_at: Utc::now(),
+            }],
+            vault_entries: Vec::new(),
+            vault_links: Vec::new(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        fs::write(snap.join(SNAPSHOT_MANIFEST_FILENAME), &manifest_bytes).unwrap();
+
+        let mut inv = empty_inventory(ProjectionScope::Global);
+        inv.disabled_plugins.push("gone".to_string());
+        let inv_bytes = serde_json::to_vec_pretty(&inv).unwrap();
+        fs::write(snap.join(INVENTORY_FILENAME), &inv_bytes).unwrap();
+        fs::write(cfg.join("config.json"), b"{broken-json").unwrap();
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Global);
+        let err = adapter
+            .prune_plugin("gone")
+            .expect_err("corrupt config.json must propagate error");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert_eq!(
+            fs::read(snap.join(SNAPSHOT_MANIFEST_FILENAME)).unwrap(),
+            manifest_bytes,
+            "snapshot.json must remain untouched when config.json is corrupt"
+        );
+        assert_eq!(
+            fs::read(snap.join(INVENTORY_FILENAME)).unwrap(),
+            inv_bytes,
+            "inventory.json must remain untouched when config.json is corrupt"
+        );
+    }
+
+    #[test]
+    fn is_self_plugin_disabled_in_config_handles_utf8_bom() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("config.json");
+        let bom_json = b"\xEF\xBB\xBF{\"plugins\":{\"agy-lazy\":{\"enabled\":false}}}";
+        fs::write(&cfg, bom_json).unwrap();
+        assert!(is_self_plugin_disabled_in_config(&cfg, None));
+        let missing = dir.path().join("missing.json");
+        assert!(is_self_plugin_disabled_in_config(&missing, Some(bom_json)));
+    }
+
+    #[test]
+    fn atomic_write_bytes_creates_file_with_owner_only_mode() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("secret.json");
+        atomic_write_bytes(&target, b"hello").expect("atomic write ok");
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn load_inventory_and_list_snapshots_reject_symlink_targets() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(snap.join(SNAPSHOT_HISTORY_DIR)).unwrap();
+
+        let real_file = dir.path().join("real.json");
+        fs::write(&real_file, b"{}").unwrap();
+        let inv_link = snap.join(INVENTORY_FILENAME);
+        let hist_link = snap
+            .join(SNAPSHOT_HISTORY_DIR)
+            .join("20261228T010000000Z.snapshot.json");
+
+        #[cfg(unix)]
+        let linked_inv = std::os::unix::fs::symlink(&real_file, &inv_link).is_ok();
+        #[cfg(windows)]
+        let linked_inv = std::os::windows::fs::symlink_file(&real_file, &inv_link).is_ok();
+        #[cfg(unix)]
+        let linked_hist = std::os::unix::fs::symlink(&real_file, &hist_link).is_ok();
+        #[cfg(windows)]
+        let linked_hist = std::os::windows::fs::symlink_file(&real_file, &hist_link).is_ok();
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Workspace);
+        if linked_inv {
+            assert_eq!(
+                adapter.load_inventory().unwrap_err().code,
+                ErrorCode::AdapterSnapshotInvalid
+            );
+        }
+        if linked_hist {
+            assert_eq!(
+                adapter.list_snapshots().unwrap_err().code,
+                ErrorCode::AdapterSnapshotInvalid
+            );
+        }
     }
 }

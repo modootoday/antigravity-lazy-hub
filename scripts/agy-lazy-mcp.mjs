@@ -5,7 +5,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -92,9 +92,13 @@ function readPluginVersion(
           return manifest.version;
         }
       } catch (err) {
+        const code = err && typeof err === "object" ? err.code : undefined;
         if (
           err instanceof SyntaxError ||
-          (err && typeof err === "object" && err.code === "ENOENT")
+          code === "ENOENT" ||
+          code === "EBUSY" ||
+          code === "EPERM" ||
+          code === "EACCES"
         ) {
           continue;
         }
@@ -452,27 +456,50 @@ export async function installStagedBinary(
   { renameFn = fsp.rename, platform = process.platform } = {},
 ) {
   const stagedDigest = await sha256File(stagedBinary);
+  const sidecarPath = `${binaryPath}.sha256`;
+  const existingTargetStat = await fsp.lstat(binaryPath).catch(() => null);
+  const targetExists = existingTargetStat !== null;
+
+  let sidecarPrewritten = false;
+  const restoreSidecar = async () => {
+    if (!sidecarPrewritten) {
+      return;
+    }
+    await fsp.rm(sidecarPath, { force: true }).catch(() => {});
+  };
+
+  if (!targetExists) {
+    // Fresh install: write/rename the .sha256 sidecar before moving the binary
+    // into place so concurrent readers never observe an un-sidecar'd binary.
+    await writeSha256Sidecar(binaryPath, stagedDigest, { platform });
+    sidecarPrewritten = true;
+  }
+
   try {
     await renameFn(stagedBinary, binaryPath);
-    await writeSha256Sidecar(binaryPath, stagedDigest, { platform });
+    if (targetExists) {
+      await writeSha256Sidecar(binaryPath, stagedDigest, { platform });
+    }
     return binaryPath;
   } catch (err) {
     const code = err && typeof err === "object" ? err.code : undefined;
     if (!LOCK_ERROR_CODES.has(code)) {
+      await restoreSidecar();
       throw err;
     }
 
     const existingStat = await fsp.lstat(binaryPath).catch(() => null);
     if (!isTrustedRegularStat(existingStat, platform)) {
+      await restoreSidecar();
       throw err;
     }
 
     const existingDigest = await sha256File(binaryPath);
     if (!digestsEqual(stagedDigest, existingDigest)) {
+      await restoreSidecar();
       throw err;
     }
 
-    const sidecarPath = `${binaryPath}.sha256`;
     const sidecarStat = await fsp.lstat(sidecarPath).catch(() => null);
     let sidecarMatches = false;
     if (isTrustedRegularStat(sidecarStat, platform)) {
@@ -545,6 +572,31 @@ const MAX_REDIRECT_HOPS = 10;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+const MAX_RETRY_AFTER_MS = 30_000;
+export const DOWNLOAD_TIMEOUT_MS = 120_000;
+export const MAX_SHA256SUMS_BYTES = 1024 * 1024;
+export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
+
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (typeof headerValue !== "string") {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+    }
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.min(Math.max(0, parsedDate - nowMs), MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
 
 function sleepWithAbort(ms, signal) {
   if (signal?.aborted) {
@@ -583,6 +635,9 @@ export async function fetchHttpsWithManualRedirects(
   if (currentUrl.protocol !== "https:") {
     throw new Error(`Refusing non-HTTPS URL: ${currentUrl.href}`);
   }
+  if (currentUrl.username || currentUrl.password) {
+    throw new Error(`Refusing URL with credentials: ${currentUrl.origin}`);
+  }
 
   let retryAttempt = 0;
   for (let hop = 0; hop <= maxRedirects; ) {
@@ -606,9 +661,19 @@ export async function fetchHttpsWithManualRedirects(
       continue;
     }
 
-    if (res.status >= 500 && res.status <= 599 && retryAttempt < maxRetries) {
+    if (
+      (res.status === 429 || (res.status >= 500 && res.status <= 599)) &&
+      retryAttempt < maxRetries
+    ) {
+      const retryAfterMs =
+        res.status === 429
+          ? parseRetryAfterMs(res.headers?.get?.("retry-after"))
+          : null;
       await res.body?.cancel().catch(() => {});
-      const delayMs = retryBaseDelayMs * 2 ** retryAttempt;
+      const delayMs =
+        retryAfterMs !== null
+          ? retryAfterMs
+          : retryBaseDelayMs * 2 ** retryAttempt;
       retryAttempt += 1;
       await sleepWithAbort(delayMs, signal);
       continue;
@@ -632,6 +697,11 @@ export async function fetchHttpsWithManualRedirects(
       if (nextUrl.protocol !== "https:") {
         throw new Error(
           `Refusing non-HTTPS redirect from ${currentUrl.href} to ${nextUrl.href}`,
+        );
+      }
+      if (nextUrl.username || nextUrl.password) {
+        throw new Error(
+          `Refusing redirect to URL with credentials: ${nextUrl.origin}`,
         );
       }
       currentUrl = nextUrl;
@@ -672,35 +742,114 @@ async function closeWriteStream(stream) {
   });
 }
 
+function checkContentLengthCap(res, maxBytes, label, url) {
+  const rawLen = res.headers?.get?.("content-length");
+  if (typeof rawLen !== "string" || !rawLen.trim()) {
+    return;
+  }
+  const len = Number(rawLen.trim());
+  if (Number.isFinite(len) && len > maxBytes) {
+    throw new Error(
+      `${label} from ${url} exceeds ${maxBytes} bytes (Content-Length: ${len}).`,
+    );
+  }
+}
+
 async function downloadText(
   url,
-  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+  {
+    signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    fetchImpl = fetch,
+    maxBytes = MAX_SHA256SUMS_BYTES,
+  } = {},
 ) {
   const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
   }
-  return res.text();
+  try {
+    checkContentLengthCap(res, maxBytes, "Response", url);
+  } catch (err) {
+    await res.body?.cancel().catch(() => {});
+    throw err;
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        const buf = Buffer.from(
+          value.buffer,
+          value.byteOffset,
+          value.byteLength,
+        );
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(
+            `Response from ${url} exceeds ${maxBytes} bytes limit.`,
+          );
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Response from ${url} exceeds ${maxBytes} bytes limit.`);
+  }
+  return text;
 }
 
 async function downloadFile(
   url,
   destPath,
   onStreamCreated = null,
-  { signal = AbortSignal.timeout(30_000), fetchImpl = fetch } = {},
+  {
+    signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+    fetchImpl = fetch,
+    maxBytes = MAX_ARCHIVE_BYTES,
+  } = {},
 ) {
   const res = await fetchHttpsWithManualRedirects(url, { signal, fetchImpl });
   if (!res.ok || !res.body) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
+  try {
+    checkContentLengthCap(res, maxBytes, "Archive", url);
+  } catch (err) {
+    await res.body?.cancel().catch(() => {});
+    throw err;
+  }
+  let totalBytes = 0;
+  const byteLimiter = new Transform({
+    transform(chunk, _encoding, callback) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        callback(
+          new Error(`Archive from ${url} exceeds ${maxBytes} bytes limit.`),
+        );
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
   const writeStream = fs.createWriteStream(destPath);
   if (typeof onStreamCreated === "function") {
     onStreamCreated(writeStream);
   }
   try {
-    await pipeline(Readable.fromWeb(res.body), writeStream);
+    await pipeline(Readable.fromWeb(res.body), byteLimiter, writeStream);
   } catch (err) {
     await res.body?.cancel().catch(() => {});
     await closeWriteStream(writeStream);
@@ -708,11 +857,12 @@ async function downloadFile(
   }
 }
 
-function runCommand(command, args) {
+function runCommand(command, args, { env } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     });
     let stderr = "";
     child.stderr.on("data", (chunk) => {
@@ -733,25 +883,177 @@ function runCommand(command, args) {
   });
 }
 
+function runCommandCapture(command, args, { env } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(
+          new Error(
+            `${command} exited with code ${code}: ${stderr.trim() || "unknown error"}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+const CONTROL_CHAR_NO_CR_RE = /[\x00-\x0c\x0e-\x1f\x7f]/;
+
+export function validateTarListing(tvzfOutput, tzfOutput) {
+  if (typeof tvzfOutput !== "string" || typeof tzfOutput !== "string") {
+    throw new Error("Invalid tar listing output.");
+  }
+  for (const rawLine of tvzfOutput.split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      continue;
+    }
+    const entryType = rawLine[0];
+    if (entryType !== "-" && entryType !== "d") {
+      throw new Error(
+        `Archive contains forbidden non-regular/non-directory entry: "${rawLine.trim()}"`,
+      );
+    }
+  }
+  for (const rawLine of tzfOutput.split(/\n/)) {
+    if (CONTROL_CHAR_NO_CR_RE.test(rawLine)) {
+      throw new Error(`Archive contains control characters in entry path.`);
+    }
+    const entry = rawLine.replace(/\r$/, "");
+    if (entry.includes("\r")) {
+      throw new Error(`Archive contains control characters in entry path.`);
+    }
+    if (!entry) {
+      continue;
+    }
+    if (
+      entry.startsWith("/") ||
+      /^[A-Za-z]:/.test(entry) ||
+      entry.includes("\\") ||
+      /(^|\/)\.\.(\/|$)/.test(entry)
+    ) {
+      throw new Error(`Archive contains unsafe path entry: "${entry}"`);
+    }
+  }
+}
+
+let cachedTarExtractFlags = null;
+
+function detectTarExtractFlags(spawnSyncFn = spawnSync) {
+  if (spawnSyncFn === spawnSync && cachedTarExtractFlags !== null) {
+    return cachedTarExtractFlags;
+  }
+  let flags = [];
+  try {
+    const res = spawnSyncFn("tar", ["--help"], {
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    });
+    const helpText = `${res?.stdout ?? ""}\n${res?.stderr ?? ""}`;
+    if (
+      helpText.includes("--no-same-owner") &&
+      helpText.includes("--no-same-permissions")
+    ) {
+      flags = ["--no-same-owner", "--no-same-permissions"];
+    }
+  } catch {
+    flags = [];
+  }
+  if (spawnSyncFn === spawnSync) {
+    cachedTarExtractFlags = flags;
+  }
+  return flags;
+}
+
+function escapePsSingleQuoted(value) {
+  // PowerShell treats ASCII ' and Unicode curly single quotes (U+2018, U+2019,
+  // U+201A, U+201B) as single-quoted string delimiters. Double all 5.
+  return String(value).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
+}
+
+export function buildZipInspectionScript(archivePath) {
+  const openReadArg =
+    archivePath === undefined
+      ? "$env:AGY_LAZY_ZIP_PATH"
+      : `'${escapePsSingleQuoted(archivePath)}'`;
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+    `$zip = [System.IO.Compression.ZipFile]::OpenRead(${openReadArg})`,
+    "try {",
+    "  foreach ($entry in $zip.Entries) {",
+    "    $name = $entry.FullName",
+    "    if ($name -match '[\\x00-\\x1f\\x7f]') { throw \"Archive contains control characters in zip entry: $name\" }",
+    "    if ($name -match '^[\\\\/]' -or $name -match '^[A-Za-z]:' -or $name -match ':') { throw \"Archive contains unsafe rooted/drive/ADS zip entry: $name\" }",
+    "    $norm = $name -replace '\\\\', '/'",
+    "    if ($norm -match '(^|/)\\.\\.(/|$)') { throw \"Archive contains path traversal zip entry: $name\" }",
+    "    $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000",
+    "    if ($unixMode -eq 0xA000) { throw \"Archive contains symlink zip entry: $name\" }",
+    "    if (($entry.ExternalAttributes -band 0x400) -ne 0) { throw \"Archive contains reparse point zip entry: $name\" }",
+    "  }",
+    "} finally {",
+    "  $zip.Dispose()",
+    "}",
+  ].join("; ");
+}
+
+async function inspectZipArchive(archivePath) {
+  await runCommand(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", buildZipInspectionScript()],
+    { env: { AGY_LAZY_ZIP_PATH: archivePath } },
+  );
+}
+
 async function extractArchive(archivePath, outDir, targetInfo) {
   if (targetInfo.archiveExt === ".tar.gz") {
-    await runCommand("tar", ["-xzf", archivePath, "-C", outDir]);
+    const tvzf = await runCommandCapture("tar", ["-tvzf", archivePath], {
+      env: { LC_ALL: "C" },
+    });
+    const tzf = await runCommandCapture("tar", ["-tzf", archivePath], {
+      env: { LC_ALL: "C" },
+    });
+    validateTarListing(tvzf, tzf);
+    const flags = detectTarExtractFlags();
+    await runCommand("tar", [...flags, "-xzf", archivePath, "-C", outDir]);
     return;
   }
 
   if (targetInfo.isWindows) {
+    await inspectZipArchive(archivePath);
     try {
       await runCommand("tar", ["-xf", archivePath, "-C", outDir]);
       return;
     } catch {
-      const escapedArchive = archivePath.replaceAll("'", "''");
-      const escapedOut = outDir.replaceAll("'", "''");
-      await runCommand("powershell.exe", [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `Expand-Archive -LiteralPath '${escapedArchive}' -DestinationPath '${escapedOut}' -Force`,
-      ]);
+      await runCommand(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Expand-Archive -LiteralPath $env:AGY_LAZY_ZIP_PATH -DestinationPath $env:AGY_LAZY_EXTRACT_DIR -Force",
+        ],
+        {
+          env: {
+            AGY_LAZY_ZIP_PATH: archivePath,
+            AGY_LAZY_EXTRACT_DIR: outDir,
+          },
+        },
+      );
       return;
     }
   }
@@ -845,8 +1147,10 @@ export async function ensureBinary({
     );
     const downloadController = new AbortController();
     const downloadTimer = setTimeout(() => {
-      downloadController.abort(new Error("Download timed out after 30000ms"));
-    }, 30_000);
+      downloadController.abort(
+        new Error(`Download timed out after ${DOWNLOAD_TIMEOUT_MS}ms`),
+      );
+    }, DOWNLOAD_TIMEOUT_MS);
     if (typeof downloadTimer.unref === "function") {
       downloadTimer.unref();
     }
@@ -895,8 +1199,23 @@ export async function ensureBinary({
       asset.extractDirName,
       targetInfo.binaryName,
     );
-    const extractedStat = await fsp.stat(extractedBinary).catch(() => null);
-    if (!extractedStat || !extractedStat.isFile()) {
+    const extractedParent = path.dirname(extractedBinary);
+    const extractedParentStat = await fsp.lstat(extractedParent).catch(() => null);
+    if (
+      !extractedParentStat ||
+      extractedParentStat.isSymbolicLink() ||
+      !extractedParentStat.isDirectory()
+    ) {
+      throw new Error(
+        `Archive "${asset.archiveName}" extracted parent directory "${asset.extractDirName}" is missing or untrusted (symlink/non-directory).`,
+      );
+    }
+    const extractedStat = await fsp.lstat(extractedBinary).catch(() => null);
+    if (
+      !extractedStat ||
+      extractedStat.isSymbolicLink() ||
+      !extractedStat.isFile()
+    ) {
       throw new Error(
         `Archive "${asset.archiveName}" did not contain expected binary "${asset.extractDirName}/${targetInfo.binaryName}".`,
       );
@@ -996,8 +1315,10 @@ const MAX_LINE_BYTES = 16 * 1024 * 1024;
 function createPersistentLineBus(stdin, onOverflow = null) {
   const decoder = new StringDecoder("utf8");
   let remainder = "";
+  let remainderBytes = 0;
   let discardingOversizeLine = false;
   const bufferedLines = [];
+  let bufferedHead = 0;
   let subscriber = null;
   let ended = false;
   let destroyed = false;
@@ -1024,20 +1345,28 @@ function createPersistentLineBus(stdin, onOverflow = null) {
   };
 
   const emitLines = () => {
-    let newlineIdx = remainder.indexOf("\n");
+    let start = 0;
+    let newlineIdx = remainder.indexOf("\n", start);
+    if (newlineIdx === -1) {
+      return;
+    }
     while (newlineIdx !== -1) {
-      let line = remainder.slice(0, newlineIdx);
-      remainder = remainder.slice(newlineIdx + 1);
-      if (line.endsWith("\r")) {
-        line = line.slice(0, -1);
-      }
-      const lineBytes = Buffer.byteLength(line, "utf8");
+      const rawLine = remainder.slice(start, newlineIdx);
+      const rawBytes = Buffer.byteLength(rawLine, "utf8") + 1;
+      remainderBytes = Math.max(0, remainderBytes - rawBytes);
+      start = newlineIdx + 1;
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      const lineBytes = rawLine.endsWith("\r") ? rawBytes - 2 : rawBytes - 1;
       if (lineBytes > MAX_LINE_BYTES) {
         reportOverflow(lineBytes);
       } else if (line.trim().length > 0) {
         dispatchLine(line);
       }
-      newlineIdx = remainder.indexOf("\n");
+      newlineIdx = remainder.indexOf("\n", start);
+    }
+    remainder = remainder.slice(start);
+    if (remainder.length === 0) {
+      remainderBytes = 0;
     }
   };
 
@@ -1052,16 +1381,18 @@ function createPersistentLineBus(stdin, onOverflow = null) {
         return;
       }
       remainder = text.slice(nlIdx + 1);
+      remainderBytes = Buffer.byteLength(remainder, "utf8");
       discardingOversizeLine = false;
       emitLines();
     } else {
       remainder += text;
+      remainderBytes += Buffer.byteLength(text, "utf8");
       emitLines();
     }
-    const remBytes = Buffer.byteLength(remainder, "utf8");
-    if (remBytes > MAX_LINE_BYTES) {
-      reportOverflow(remBytes);
+    if (remainderBytes > MAX_LINE_BYTES) {
+      reportOverflow(remainderBytes);
       remainder = "";
+      remainderBytes = 0;
       discardingOversizeLine = true;
     }
   };
@@ -1076,21 +1407,25 @@ function createPersistentLineBus(stdin, onOverflow = null) {
       const nlIdx = tail.indexOf("\n");
       if (nlIdx === -1) {
         remainder = "";
+        remainderBytes = 0;
       } else {
         remainder = tail.slice(nlIdx + 1);
+        remainderBytes = Buffer.byteLength(remainder, "utf8");
         discardingOversizeLine = false;
       }
-    } else {
+    } else if (tail.length > 0) {
       remainder += tail;
+      remainderBytes += Buffer.byteLength(tail, "utf8");
     }
     emitLines();
-    const remBytes = Buffer.byteLength(remainder, "utf8");
-    if (remBytes > MAX_LINE_BYTES) {
-      reportOverflow(remBytes);
+    if (remainderBytes > MAX_LINE_BYTES) {
+      reportOverflow(remainderBytes);
       remainder = "";
+      remainderBytes = 0;
     } else if (remainder.length > 0) {
       let line = remainder;
       remainder = "";
+      remainderBytes = 0;
       if (line.endsWith("\r")) {
         line = line.slice(0, -1);
       }
@@ -1103,20 +1438,33 @@ function createPersistentLineBus(stdin, onOverflow = null) {
     }
   };
 
+  const onError = () => {
+    triggerEnd();
+  };
+
   if (stdin) {
     stdin.on("data", onData);
     stdin.on("end", triggerEnd);
     stdin.on("close", triggerEnd);
+    stdin.on("error", onError);
   }
 
   return {
     subscribe(nextSubscriber) {
       subscriber = nextSubscriber;
-      while (bufferedLines.length > 0 && subscriber === nextSubscriber) {
-        const line = bufferedLines.shift();
+      while (bufferedHead < bufferedLines.length && subscriber === nextSubscriber) {
+        const line = bufferedLines[bufferedHead];
+        bufferedHead += 1;
         if (typeof nextSubscriber.onLine === "function") {
           nextSubscriber.onLine(line);
         }
+      }
+      if (bufferedHead === bufferedLines.length) {
+        bufferedLines.length = 0;
+        bufferedHead = 0;
+      } else if (bufferedHead > 1024 && bufferedHead * 2 >= bufferedLines.length) {
+        bufferedLines.splice(0, bufferedHead);
+        bufferedHead = 0;
       }
       if (ended && subscriber === nextSubscriber) {
         if (typeof nextSubscriber.onEnd === "function") {
@@ -1139,6 +1487,7 @@ function createPersistentLineBus(stdin, onOverflow = null) {
         stdin.removeListener("data", onData);
         stdin.removeListener("end", triggerEnd);
         stdin.removeListener("close", triggerEnd);
+        stdin.removeListener("error", onError);
       }
     },
   };
@@ -1241,6 +1590,20 @@ export async function runFixedLoader({
   let activeShutdownFn = null;
   const trackedChildren = new Set();
 
+  const onStdoutError = () => {
+    shutdownRequested = true;
+    if (typeof activeShutdownFn === "function") {
+      void activeShutdownFn(0);
+    }
+  };
+  const onStderrError = () => {};
+  if (stdout && typeof stdout.on === "function") {
+    stdout.on("error", onStdoutError);
+  }
+  if (stderr && typeof stderr.on === "function") {
+    stderr.on("error", onStderrError);
+  }
+
   const trackedSpawnChild = (bin, spawnArgs) => {
     const child = spawnChild(bin, spawnArgs);
     if (child && typeof child.once === "function") {
@@ -1294,9 +1657,14 @@ export async function runFixedLoader({
     cachedInitializedFrame: null,
     pendingQueue: [],
     suppressedFailedIds: [],
+    toolsListRequestIds: [],
     currentFingerprint: null,
     lastKnownVersion: null,
+    lastToolsListDigest: null,
     crashTimestamps: [],
+    failedWorkerFingerprint: null,
+    swapFailureCount: 0,
+    nextSwapRetryAt: 0,
     loadedHmrStamp: loaded.stamp,
     failedHmrStamp: null,
   };
@@ -1306,7 +1674,7 @@ export async function runFixedLoader({
       const effectiveInventoryPaths =
         inventoryPaths ??
         (typeof currentMod.defaultInventoryPaths === "function"
-          ? currentMod.defaultInventoryPaths({ args, env })
+          ? currentMod.defaultInventoryPaths({ args, env, platform })
           : []);
 
       let result;
@@ -1387,11 +1755,20 @@ export async function runFixedLoader({
     for (const [sig, handler] of signalHandlers) {
       process.removeListener(sig, handler);
     }
+    if (stdout && typeof stdout.removeListener === "function") {
+      stdout.removeListener("error", onStdoutError);
+    }
+    if (stderr && typeof stderr.removeListener === "function") {
+      stderr.removeListener("error", onStderrError);
+    }
     lineBus.destroy();
   }
 }
 
 if (isMainModule()) {
+  process.stdin?.on?.("error", () => {});
+  process.stdout?.on?.("error", () => {});
+  process.stderr?.on?.("error", () => {});
   try {
     releasePluginRootCwd();
     const cliArgs = process.argv.slice(2);

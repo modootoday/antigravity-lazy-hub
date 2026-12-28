@@ -449,10 +449,15 @@ fn is_inside_self_plugin_dir_impl(dir: &Path, case_insensitive: bool) -> bool {
 }
 
 fn is_inside_self_plugin_dir(dir: &Path) -> bool {
-    is_inside_self_plugin_dir_impl(dir, cfg!(windows))
+    is_inside_self_plugin_dir_impl(dir, cfg!(any(windows, target_os = "macos")))
+}
+
+fn absolutize_config_against(config: Option<PathBuf>, base_cwd: &Path) -> Option<PathBuf> {
+    config.map(|p| if p.is_relative() { base_cwd.join(p) } else { p })
 }
 
 async fn run(cli: Cli) -> Result<(), AgyLazyError> {
+    let mut config = cli.config;
     let workspace = match cli.workspace {
         Some(path) => path,
         None => {
@@ -463,6 +468,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 )
             })?;
             if matches!(cli.command, Command::Serve) && is_inside_self_plugin_dir(&cwd) {
+                config = absolutize_config_against(config, &cwd);
                 if let Some(home) = agy_lazy_discovery::resolve_home_dir() {
                     let _ = std::env::set_current_dir(&home);
                     home
@@ -476,9 +482,9 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
     };
 
     match cli.command {
-        Command::Serve => mcp_server::serve_stdio(workspace, cli.config).await,
+        Command::Serve => mcp_server::serve_stdio(workspace, config).await,
         Command::Index { server, force } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let summary = commands::run_index(&app, server, force, None, None).await?;
             commands::write_json_stdout(&summary)
         }
@@ -499,7 +505,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 }
                 let app = runtime::AppRuntime::load_with_overrides(
                     workspace,
-                    cli.config,
+                    config,
                     None,
                     global_override,
                 )?;
@@ -508,7 +514,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             }
             let mut app = runtime::AppRuntime::load_with_overrides(
                 workspace.clone(),
-                cli.config.clone(),
+                config.clone(),
                 None,
                 global_override.clone(),
             )?;
@@ -532,7 +538,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 );
                 app = runtime::AppRuntime::load_with_overrides(
                     workspace,
-                    cli.config,
+                    config,
                     None,
                     global_override,
                 )?;
@@ -546,7 +552,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             list,
             snapshot,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             if list {
                 let summaries = commands::run_list_snapshots(&app, scope.into(), config_root)?;
                 commands::write_json_stdout(&summaries)
@@ -567,7 +573,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             cursor,
             include_schema,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let output = commands::run_find(
                 &app,
                 query,
@@ -585,7 +591,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             max_chars,
             resource,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let output = commands::run_inspect(&app, id, include_examples, max_chars, resource)?;
             commands::write_json_stdout(&output)
         }
@@ -598,7 +604,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             max_result_chars,
             timeout_ms,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let select_opt = if select.is_empty() {
                 None
             } else {
@@ -619,7 +625,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             commands::write_json_stdout(&output)
         }
         Command::Report { scope, turns } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let report = commands::run_report(&app, turns, scope.into())?;
             commands::write_json_stdout(&report)
         }
@@ -628,7 +634,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             config_root,
             turns,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             let report = commands::run_audit(&app, scope.into(), config_root, turns)?;
             commands::write_json_stdout(&report)
         }
@@ -639,10 +645,10 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             half_life_days,
             demote_explicit,
         } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config.clone())?;
+            let app = runtime::AppRuntime::load(workspace, config.clone())?;
             let plan = commands::run_optimize(
                 &app,
-                cli.config,
+                config,
                 apply,
                 half_life_days,
                 scope.into(),
@@ -658,28 +664,24 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             let global_override = (scope == ScopeArg::Global)
                 .then(|| config_root.clone())
                 .flatten();
-            let app = runtime::AppRuntime::load_with_overrides(
-                workspace,
-                cli.config,
-                None,
-                global_override,
-            )?;
+            let app =
+                runtime::AppRuntime::load_with_overrides(workspace, config, None, global_override)?;
             let report = commands::run_gc(&app, scope.into(), config_root, dry_run)?;
             commands::write_json_stdout(&report)
         }
         Command::Profile { detect: _, set } => match set {
             Some(name) => {
-                let output = commands::run_profile_set(&workspace, cli.config, &name)?;
+                let output = commands::run_profile_set(&workspace, config, &name)?;
                 commands::write_json_stdout(&output)
             }
             None => {
-                let app = runtime::AppRuntime::load(workspace, cli.config)?;
+                let app = runtime::AppRuntime::load(workspace, config)?;
                 let output = commands::run_profile_detect(&app);
                 commands::write_json_stdout(&output)
             }
         },
         Command::Auth { action } => {
-            let app = runtime::AppRuntime::load(workspace, cli.config)?;
+            let app = runtime::AppRuntime::load(workspace, config)?;
             match action {
                 AuthCommand::Login {
                     server,
@@ -703,7 +705,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             }
         }
         Command::Doctor { scope, config_root } => {
-            let report = commands::run_doctor(workspace, cli.config, scope.into(), config_root);
+            let report = commands::run_doctor(workspace, config, scope.into(), config_root);
             commands::write_json_stdout(&report)?;
             if report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 Ok(())
@@ -776,7 +778,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             } => {
                 let output = plugin_cmd::run_plugin_install(
                     workspace,
-                    cli.config,
+                    config,
                     target,
                     scope.into(),
                     config_root,
@@ -795,7 +797,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             } => {
                 let output = plugin_cmd::run_plugin_uninstall(
                     workspace,
-                    cli.config,
+                    config,
                     target,
                     scope.into(),
                     config_root,
@@ -810,7 +812,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 config_root,
             } => {
                 let output =
-                    plugin_cmd::run_plugin_list(workspace, cli.config, scope.into(), config_root)?;
+                    plugin_cmd::run_plugin_list(workspace, config, scope.into(), config_root)?;
                 commands::write_json_stdout(&output)
             }
             PluginCommand::Enable {
@@ -821,7 +823,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             } => {
                 let output = plugin_cmd::run_plugin_enable(
                     workspace,
-                    cli.config,
+                    config,
                     target,
                     scope.into(),
                     config_root,
@@ -842,7 +844,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             } => {
                 let output = plugin_cmd::run_plugin_import(
                     workspace,
-                    cli.config,
+                    config,
                     source,
                     scope.into(),
                     config_root,
@@ -878,7 +880,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
             PluginCommand::Status { scope, config_root } => {
                 let report = plugin_cmd::run_plugin_status_fast(
                     &workspace,
-                    cli.config,
+                    config,
                     scope.into(),
                     config_root,
                 )?;
@@ -928,5 +930,23 @@ mod tests {
             Path::new("C:/Users/dev/.gemini/config/Plugins/AGY-LAZY"),
             false
         ));
+    }
+
+    #[test]
+    fn absolutizes_relative_config_against_original_cwd() {
+        use super::absolutize_config_against;
+        use std::path::PathBuf;
+
+        let base = Path::new("/orig/cwd");
+        assert_eq!(
+            absolutize_config_against(Some(PathBuf::from("conf/agy.toml")), base),
+            Some(base.join("conf/agy.toml"))
+        );
+        let abs = PathBuf::from("/abs/agy.toml");
+        assert_eq!(
+            absolutize_config_against(Some(abs.clone()), base),
+            Some(abs)
+        );
+        assert_eq!(absolutize_config_against(None, base), None);
     }
 }

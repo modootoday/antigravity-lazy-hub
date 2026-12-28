@@ -1,11 +1,17 @@
-use agy_lazy_contracts::{validate_snapshot_id, AgyLazyError, ErrorCode, SnapshotManifest};
+use agy_lazy_contracts::{
+    validate_snapshot_id, AgyLazyError, ErrorCode, SnapshotEntry, SnapshotManifest, VaultLinkEntry,
+    VaultSnapshotEntry,
+};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SNAPSHOT_HISTORY_DIR: &str = "history";
 
@@ -164,7 +170,7 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
         reject_normalized_device_prefix(&link.relative_path, "vault_links.relative_path")?;
         reject_normalized_device_prefix(&link.target_path, "vault_links.target_path")?;
         let norm_link = path_map_key(&link.relative_path);
-        if !seen_vault_links.insert(norm_link.clone()) {
+        if !seen_vault_links.insert(norm_link) {
             return Err(AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
                 format!(
@@ -173,18 +179,101 @@ pub(crate) fn validate_manifest_strict(manifest: &SnapshotManifest) -> Result<()
                 ),
             ));
         }
-        let link_prefix = format!("{norm_link}/");
-        if seen_vault_rel
-            .iter()
-            .any(|v| v == &norm_link || v.starts_with(&link_prefix))
-        {
-            return Err(AgyLazyError::new(
-                ErrorCode::AdapterSnapshotInvalid,
-                format!(
-                    "vault_links.relative_path '{}' collides with vault_entries",
-                    link.relative_path
-                ),
-            ));
+    }
+
+    validate_no_cross_collection_collisions(
+        &manifest.entries,
+        &manifest.vault_entries,
+        &manifest.vault_links,
+    )?;
+
+    Ok(())
+}
+
+fn paths_collide(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_prefix = format!("{a}/");
+    let b_prefix = format!("{b}/");
+    b.starts_with(&a_prefix) || a.starts_with(&b_prefix)
+}
+
+/// Rejects equal or ancestor/descendant prefix collisions within `vault_links` and across
+/// `entries`, `vault_entries`, and `vault_links` (used both during strict manifest validation
+/// and on merged history+active restore plans).
+pub(crate) fn validate_no_cross_collection_collisions(
+    entries: &[SnapshotEntry],
+    vault_entries: &[VaultSnapshotEntry],
+    vault_links: &[VaultLinkEntry],
+) -> Result<(), AgyLazyError> {
+    let entry_keys: Vec<(String, &str)> = entries
+        .iter()
+        .map(|e| (path_map_key(&e.relative_path), e.relative_path.as_str()))
+        .collect();
+    let vault_keys: Vec<(String, &str)> = vault_entries
+        .iter()
+        .map(|v| (path_map_key(&v.relative_path), v.relative_path.as_str()))
+        .collect();
+    let link_keys: Vec<(String, &str)> = vault_links
+        .iter()
+        .map(|l| (path_map_key(&l.relative_path), l.relative_path.as_str()))
+        .collect();
+
+    // `vault_links` vs `vault_links` prefix/equality collisions.
+    for i in 0..link_keys.len() {
+        for j in (i + 1)..link_keys.len() {
+            if paths_collide(&link_keys[i].0, &link_keys[j].0) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "vault_links.relative_path '{}' collides with vault_links.relative_path '{}'",
+                        link_keys[i].1, link_keys[j].1
+                    ),
+                ));
+            }
+        }
+    }
+
+    // `vault_links` vs `vault_entries` (both directions).
+    for (lk, lraw) in &link_keys {
+        for (vk, vraw) in &vault_keys {
+            if paths_collide(lk, vk) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "vault_links.relative_path '{lraw}' collides with vault_entries.relative_path '{vraw}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // `entries` vs `vault_entries`.
+    for (ek, eraw) in &entry_keys {
+        for (vk, vraw) in &vault_keys {
+            if paths_collide(ek, vk) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "entries.relative_path '{eraw}' collides with vault_entries.relative_path '{vraw}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // `entries` vs `vault_links`.
+    for (ek, eraw) in &entry_keys {
+        for (lk, lraw) in &link_keys {
+            if paths_collide(ek, lk) {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "entries.relative_path '{eraw}' collides with vault_links.relative_path '{lraw}'"
+                    ),
+                ));
+            }
         }
     }
 
@@ -310,7 +399,24 @@ pub(crate) fn make_backup_filename(snapshot_id: &str, index: usize, relative_pat
     format!("{snapshot_id}__{index:03}_{sanitized}.bak")
 }
 
-/// Atomically writes `bytes` to `target` via a sibling temp file + `sync_all` + `rename`.
+/// Generates a 128-bit unpredictable hex suffix seeded from the OS CSPRNG via `RandomState`.
+fn csprng_hex_suffix(seq: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    h1.write_u32(std::process::id());
+    h1.write_u128(nanos);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h2.write_u128(nanos.rotate_left(37));
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+/// Atomically writes `bytes` to `target` via a sibling `create_new` temp file with an
+/// unpredictable CSPRNG suffix, owner-only permissions (`0o600` on Unix), `sync_all`, and `rename`.
 pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyLazyError> {
     let parent = target.parent().ok_or_else(|| {
         AgyLazyError::new(
@@ -328,30 +434,66 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AgyL
         )
     })?;
 
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp_name = format!(".agy-lazy-tmp-{}-{seq}-{file_name}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, target)?;
-        Ok(())
-    })();
+    let mut last_err = None;
+    for _attempt in 0..8 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = csprng_hex_suffix(seq);
+        let tmp_name = format!(".agy-lazy-tmp-{}-{nonce}-{file_name}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(AgyLazyError::new(
-            ErrorCode::AdapterIoError,
-            format!("atomic write failed for '{}': {err}", target.display()),
-        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = match opts.open(&tmp_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterIoError,
+                    format!("atomic write failed for '{}': {err}", target.display()),
+                ));
+            }
+        };
+
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, target)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AgyLazyError::new(
+                ErrorCode::AdapterIoError,
+                format!("atomic write failed for '{}': {err}", target.display()),
+            ));
+        }
+        return Ok(());
     }
 
-    Ok(())
+    let err = last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temp file nonce retries",
+        )
+    });
+    Err(AgyLazyError::new(
+        ErrorCode::AdapterIoError,
+        format!("atomic write failed for '{}': {err}", target.display()),
+    ))
 }

@@ -615,7 +615,22 @@ fn dir_is_non_empty(path: &Path) -> bool {
         .is_some()
 }
 
+const MAX_RULE_WALK_DEPTH: usize = 16;
+
+fn is_rule_markdown_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("mdc"))
+}
+
 fn dir_has_rule_files(dir: &Path) -> bool {
+    dir_has_rule_files_depth(dir, 0)
+}
+
+fn dir_has_rule_files_depth(dir: &Path, depth: usize) -> bool {
+    if depth > MAX_RULE_WALK_DEPTH {
+        return false;
+    }
     let Ok(root_meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -634,15 +649,10 @@ fn dir_has_rule_files(dir: &Path) -> bool {
             continue;
         }
         if meta.file_type().is_dir() {
-            if dir_has_rule_files(&path) {
+            if depth < MAX_RULE_WALK_DEPTH && dir_has_rule_files_depth(&path, depth + 1) {
                 return true;
             }
-        } else if meta.file_type().is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("mdc"))
-        {
+        } else if meta.file_type().is_file() && is_rule_markdown_file(&path) {
             return true;
         }
     }
@@ -838,7 +848,7 @@ pub fn measure_plugin_rules_bytes(
         }
         let mut count = 0usize;
         let mut bytes = 0u64;
-        sum_rule_files_recursive(&rules_dir, &mut count, &mut bytes);
+        sum_rule_files_recursive(&rules_dir, 0, &mut count, &mut bytes);
         if bytes > 0 {
             results.push((plugin_name.to_string(), count, bytes));
         }
@@ -875,7 +885,7 @@ pub fn measure_plugin_rules_files(
             continue;
         }
         let mut files = BTreeMap::new();
-        collect_rule_file_bytes_recursive(&rules_dir, config_root, &mut files);
+        collect_rule_file_bytes_recursive(&rules_dir, config_root, 0, &mut files);
         if !files.is_empty() {
             results.insert(plugin_name.to_string(), files);
         }
@@ -886,8 +896,12 @@ pub fn measure_plugin_rules_files(
 fn collect_rule_file_bytes_recursive(
     dir: &Path,
     config_root: &Path,
+    depth: usize,
     out: &mut BTreeMap<String, u64>,
 ) {
+    if depth > MAX_RULE_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -901,13 +915,10 @@ fn collect_rule_file_bytes_recursive(
             continue;
         }
         if meta.file_type().is_dir() {
-            collect_rule_file_bytes_recursive(&path, config_root, out);
-        } else if meta.file_type().is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
+            if depth < MAX_RULE_WALK_DEPTH {
+                collect_rule_file_bytes_recursive(&path, config_root, depth + 1, out);
+            }
+        } else if meta.file_type().is_file() && is_rule_markdown_file(&path) {
             let effective = match fs::read_to_string(&path) {
                 Ok(raw) => measure_rule_file_effective_bytes(&path, &raw).1,
                 Err(_) => meta.len(),
@@ -964,11 +975,13 @@ fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
     let lines: Vec<&str> = rest.lines().collect();
     let mut trigger = None;
     let mut description = None;
+    let mut closed = false;
     let mut idx = 0usize;
     while idx < lines.len() {
         let line = lines[idx];
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
+            closed = true;
             break;
         }
         idx += 1;
@@ -986,6 +999,7 @@ fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
                 let next = lines[idx];
                 let next_trimmed = next.trim();
                 if next_trimmed == "---" || next_trimmed == "..." {
+                    closed = true;
                     break;
                 }
                 if next.starts_with([' ', '\t']) {
@@ -1001,6 +1015,9 @@ fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
             if !joined.is_empty() {
                 description = Some(joined);
             }
+            if closed {
+                break;
+            }
             continue;
         }
         let parsed = parse_rule_scalar_value(val_trimmed);
@@ -1009,6 +1026,9 @@ fn extract_rule_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
             "description" if !parsed.is_empty() => description = Some(parsed),
             _ => {}
         }
+    }
+    if !closed {
+        return (None, None);
     }
     (trigger, description)
 }
@@ -1057,7 +1077,10 @@ fn parse_rule_scalar_value(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
+fn sum_rule_files_recursive(dir: &Path, depth: usize, count: &mut usize, bytes: &mut u64) {
+    if depth > MAX_RULE_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1070,13 +1093,10 @@ fn sum_rule_files_recursive(dir: &Path, count: &mut usize, bytes: &mut u64) {
             continue;
         }
         if meta.file_type().is_dir() {
-            sum_rule_files_recursive(&path, count, bytes);
-        } else if meta.file_type().is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
+            if depth < MAX_RULE_WALK_DEPTH {
+                sum_rule_files_recursive(&path, depth + 1, count, bytes);
+            }
+        } else if meta.file_type().is_file() && is_rule_markdown_file(&path) {
             *count += 1;
             let effective = match fs::read_to_string(&path) {
                 Ok(raw) => measure_rule_file_effective_bytes(&path, &raw).1,
@@ -1126,7 +1146,7 @@ pub fn discover_plugin_rule_demote_targets(
         if is_symlink_or_reparse_point(&rules_meta) || !rules_meta.file_type().is_dir() {
             continue;
         }
-        collect_demotable_rules_recursive(&rules_dir, config_root, plugin_name, &mut targets);
+        collect_demotable_rules_recursive(&rules_dir, config_root, plugin_name, 0, &mut targets);
     }
 
     targets.sort();
@@ -1137,8 +1157,12 @@ fn collect_demotable_rules_recursive(
     dir: &Path,
     config_root: &Path,
     plugin_name: &str,
+    depth: usize,
     out: &mut Vec<PluginRuleDemoteTarget>,
 ) {
+    if depth > MAX_RULE_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1152,12 +1176,11 @@ fn collect_demotable_rules_recursive(
             continue;
         }
         if meta.file_type().is_dir() {
-            collect_demotable_rules_recursive(&path, config_root, plugin_name, out);
+            if depth < MAX_RULE_WALK_DEPTH {
+                collect_demotable_rules_recursive(&path, config_root, plugin_name, depth + 1, out);
+            }
         } else if meta.file_type().is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && is_rule_markdown_file(&path)
             && !is_always_on_rule_filename(&path)
         {
             let Ok(raw) = fs::read_to_string(&path) else {
@@ -1301,9 +1324,12 @@ pub fn discover_plugin_mcp_proxy_targets(
         }
 
         let expected_source = format!("{scope_prefix}:plugin:{plugin_name}");
-        for (rel, servers_obj) in candidate_server_maps {
+        let mut per_candidate_servers: Vec<(&str, BTreeSet<String>)> =
+            Vec::with_capacity(candidate_server_maps.len());
+        let mut assigned_in_plugin = BTreeSet::new();
+        for (rel, servers_obj) in &candidate_server_maps {
             let mut server_names = BTreeSet::new();
-            for (name, spec_val) in &servers_obj {
+            for (name, spec_val) in servers_obj {
                 let Some(spec) = spec_val.as_object() else {
                     continue;
                 };
@@ -1316,10 +1342,15 @@ pub fn discover_plugin_mcp_proxy_targets(
                 {
                     continue;
                 }
+                assigned_in_plugin.insert(name.clone());
                 server_names.insert(name.clone());
             }
+            per_candidate_servers.push((*rel, server_names));
+        }
 
-            // Also include previously proxied servers recorded in inventory so re-sync stays idempotent.
+        // Assign previously proxied inventory servers once (to the first candidate file)
+        // so re-sync stays idempotent without duplicating them across multiple candidates.
+        if let Some((_, first_servers)) = per_candidate_servers.first_mut() {
             for srv in inventory_servers {
                 if srv.source == expected_source
                     && !plugin_protected_servers.contains(&srv.name)
@@ -1327,11 +1358,14 @@ pub fn discover_plugin_mcp_proxy_targets(
                     && !srv.name.eq_ignore_ascii_case("agy-lazy_hub")
                     && !keep_servers.contains(&srv.name)
                     && verified_cached_servers.contains(&srv.name)
+                    && assigned_in_plugin.insert(srv.name.clone())
                 {
-                    server_names.insert(srv.name.clone());
+                    first_servers.insert(srv.name.clone());
                 }
             }
+        }
 
+        for (rel, server_names) in per_candidate_servers {
             if !server_names.is_empty() {
                 targets.push(PluginMcpProxyTarget {
                     plugin_name: plugin_name.to_string(),
@@ -1370,4 +1404,115 @@ pub fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
         has_endpoint || !has_auth_provider
     });
     serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agy_lazy_contracts::McpTransportKind;
+    use tempfile::TempDir;
+
+    #[test]
+    fn extract_rule_frontmatter_requires_closing_delimiter() {
+        let unclosed = "---\ntrigger: model_decision\ndescription: unclosed\nbody text\n";
+        assert_eq!(extract_rule_frontmatter(unclosed), (None, None));
+
+        let closed_dots = "---\ntrigger: model_decision\ndescription: ok\n...\nbody\n";
+        assert_eq!(
+            extract_rule_frontmatter(closed_dots),
+            (Some("model_decision".to_string()), Some("ok".to_string()))
+        );
+    }
+
+    #[test]
+    fn rule_measurement_and_demotion_handle_mdc_and_cap_depth() {
+        let dir = TempDir::new().unwrap();
+        let rules_dir = dir.path().join("plugins/p/rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::write(rules_dir.join("style.mdc"), "# Always on rule\ncontent\n").unwrap();
+
+        let mut deep = rules_dir.clone();
+        for i in 0..=MAX_RULE_WALK_DEPTH + 1 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("too-deep.md"), "# Too deep\n").unwrap();
+
+        let plugins = vec!["p".to_string()];
+        let measured = measure_plugin_rules_bytes(dir.path(), &plugins);
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].1, 1);
+
+        let files = measure_plugin_rules_files(dir.path(), &plugins);
+        assert!(files["p"].contains_key("plugins/p/rules/style.mdc"));
+        assert!(!files["p"].keys().any(|k| k.ends_with("too-deep.md")));
+
+        let targets = discover_plugin_rule_demote_targets(dir.path(), &plugins, &[]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].rel_path, "plugins/p/rules/style.mdc");
+    }
+
+    #[test]
+    fn discover_plugin_mcp_proxy_targets_does_not_duplicate_inventory_servers() {
+        let dir = TempDir::new().unwrap();
+        let plugin_dir = dir.path().join("plugins/multi");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"srv-a":{"command":"a"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("mcp.json"),
+            r#"{"mcpServers":{"srv-b":{"command":"b"}}}"#,
+        )
+        .unwrap();
+
+        let verified: BTreeSet<String> = ["srv-a", "srv-b", "srv-inv"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let inventory = vec![
+            McpServerConfig {
+                name: "srv-b".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "b".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:multi".to_string(),
+            },
+            McpServerConfig {
+                name: "srv-inv".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "inv".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:multi".to_string(),
+            },
+        ];
+
+        let targets = discover_plugin_mcp_proxy_targets(
+            dir.path(),
+            "global",
+            &["multi".to_string()],
+            &[],
+            &verified,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &inventory,
+        );
+        assert_eq!(targets.len(), 2);
+        let first = targets
+            .iter()
+            .find(|t| t.mcp_config_rel_path == "plugins/multi/mcp_config.json")
+            .unwrap();
+        let second = targets
+            .iter()
+            .find(|t| t.mcp_config_rel_path == "plugins/multi/mcp.json")
+            .unwrap();
+        assert_eq!(first.server_names, vec!["srv-a", "srv-inv"]);
+        assert_eq!(second.server_names, vec!["srv-b"]);
+    }
 }

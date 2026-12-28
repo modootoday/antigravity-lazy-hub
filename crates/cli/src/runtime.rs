@@ -65,6 +65,7 @@ pub struct AppRuntime {
     #[allow(dead_code)]
     pub telemetry_sink: Arc<dyn TelemetrySinkPort>,
     pub offload_dir: PathBuf,
+    pub offload_dir_is_global: bool,
     pub transport: Arc<LazyMcpTransport>,
     pub skill_resources: Arc<dyn SkillResourcePort>,
     pub router: MetaToolRouter,
@@ -72,6 +73,7 @@ pub struct AppRuntime {
 
 const MAX_SKILL_RESOURCE_WALK_DEPTH: usize = 6;
 pub(crate) const MAX_SKILL_RESOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 enum SkillResourceBacking {
@@ -336,9 +338,30 @@ impl PipelineRunner for RouterPipelineRunner {
         let owned_cwd = cwd.map(std::path::Path::to_path_buf);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let cancel_flag_task = Arc::clone(&cancel_flag);
+        let cancel_notify_task = Arc::clone(&cancel_notify);
+
+        struct CancelOnDrop {
+            flag: Arc<AtomicBool>,
+            notify: Arc<tokio::sync::Notify>,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(true, Ordering::Release);
+                    self.notify.notify_waiters();
+                }
+            }
+        }
 
         Box::pin(async move {
+            let mut cancel_guard = CancelOnDrop {
+                flag: Arc::clone(&cancel_flag),
+                notify: Arc::clone(&cancel_notify),
+                armed: true,
+            };
             let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(250));
             let spawn_fut = tokio::task::spawn_blocking(move || {
                 let input = Value::Object(Map::new());
@@ -352,6 +375,7 @@ impl PipelineRunner for RouterPipelineRunner {
                     let now = Instant::now();
                     if now >= deadline {
                         cancel_flag_task.store(true, Ordering::Release);
+                        cancel_notify_task.notify_waiters();
                         return Err(AgyLazyError::new(
                             ErrorCode::RouterTimeout,
                             "Lua pipeline timed out",
@@ -450,7 +474,17 @@ impl PipelineRunner for RouterPipelineRunner {
                                 }
                             };
                             let cancel_check = Arc::clone(&cancel_flag_task);
+                            let cancel_notify_check = Arc::clone(&cancel_notify_task);
                             let call_result = handle.block_on(async {
+                                let notified = cancel_notify_check.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if cancel_check.load(Ordering::Acquire) {
+                                    return Err(AgyLazyError::new(
+                                        ErrorCode::RouterTimeout,
+                                        "Lua pipeline cancelled after timeout",
+                                    ));
+                                }
                                 tokio::select! {
                                     res = transport.call_tool(
                                         server,
@@ -459,11 +493,7 @@ impl PipelineRunner for RouterPipelineRunner {
                                         effective_timeout_ms,
                                         effective_cwd,
                                     ) => res,
-                                    _ = async {
-                                        while !cancel_check.load(Ordering::Acquire) {
-                                            tokio::time::sleep(Duration::from_millis(25)).await;
-                                        }
-                                    } => Err(AgyLazyError::new(
+                                    _ = notified => Err(AgyLazyError::new(
                                         ErrorCode::RouterTimeout,
                                         "Lua pipeline cancelled after timeout",
                                     )),
@@ -499,6 +529,7 @@ impl PipelineRunner for RouterPipelineRunner {
                 .await
                 .map_err(|_| {
                     cancel_flag.store(true, Ordering::Release);
+                    cancel_notify.notify_waiters();
                     AgyLazyError::new(
                         ErrorCode::RouterTimeout,
                         format!("Lua pipeline exceeded wall-clock timeout ({timeout_ms}ms)"),
@@ -510,6 +541,7 @@ impl PipelineRunner for RouterPipelineRunner {
                         format!("Lua pipeline task failed: {err}"),
                     )
                 })?;
+            cancel_guard.armed = false;
 
             join_res.map(|res| res.value)
         })
@@ -603,12 +635,14 @@ impl AppRuntime {
         let trust_file = trust_file_override
             .unwrap_or_else(|| crate::trust::resolve_trust_file_path(&workspace));
         let workspace_trusted = crate::trust::is_workspace_trusted(&workspace, &trust_file);
-        let loaded =
-            load_and_validate_config_with_trust(&workspace, explicit_config, Some(&trust_file))?;
-        let config = loaded.config;
-        let config_path = loaded.path;
+        let resolved_loaded =
+            load_and_validate_config_detailed(&workspace, explicit_config, Some(&trust_file))?;
+        let config = resolved_loaded.loaded.config;
+        let config_path = resolved_loaded.loaded.path;
+        let offload_dir_is_global = resolved_loaded.offload_dir_is_global;
 
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
+        let include_workspace = discovery_cfg.include_workspace;
         let include_global = discovery_cfg.include_global || global_config_root_override.is_some();
         let resolved_global_dir = global_config_root_override.or_else(default_global_config_dir);
         let extra_skill_dirs = discovery_cfg.extra_skill_dirs.clone();
@@ -635,21 +669,26 @@ impl AppRuntime {
         };
 
         let mut resource_store = RuntimeSkillResourceStore::default();
-        let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
-        let ws_adapter = AntigravityAdapter::new_with_scope(
-            default_ws_root,
-            &config.adapter,
-            ProjectionScope::Workspace,
-        );
-        let mut ws_inventory = ws_adapter.load_inventory()?;
-        if let Some(ref mut ws) = ws_inventory {
-            hydrate_vaulted_skills(
-                ws,
-                ws_adapter.snapshot_dir(),
-                "workspace",
-                &mut resource_store,
+        let mut ws_inventory = if workspace_trusted && include_workspace {
+            let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
+            let ws_adapter = AntigravityAdapter::new_with_scope(
+                default_ws_root,
+                &config.adapter,
+                ProjectionScope::Workspace,
             );
-        }
+            let mut inv = ws_adapter.load_inventory()?;
+            if let Some(ref mut ws) = inv {
+                hydrate_vaulted_skills(
+                    ws,
+                    ws_adapter.snapshot_dir(),
+                    "workspace",
+                    &mut resource_store,
+                );
+            }
+            inv
+        } else {
+            None
+        };
         let mut global_inventory = if include_global {
             match resolved_global_dir {
                 Some(ref global_root) if global_root.is_dir() => {
@@ -675,47 +714,64 @@ impl AppRuntime {
             None
         };
 
-        let discovery = AntigravityDiscovery::new(discovery_opts);
-        let combined_inventory = match (ws_inventory, global_inventory.take()) {
-            (Some(mut ws), Some(global)) => {
-                merge_inventories(&mut ws, global);
-                Some(ws)
-            }
-            (Some(ws), None) => Some(ws),
-            (None, Some(global)) => Some(global),
-            (None, None) => None,
-        };
-        let mut bundle = discovery.discover_with_inventory(combined_inventory.as_ref())?;
-        bundle.servers.retain(|server| !is_self_server(server));
-
-        if !workspace_trusted {
-            let mut skipped_servers: BTreeSet<String> = BTreeSet::new();
-            bundle.servers.retain(|server| {
-                if server.source.starts_with("workspace") {
-                    skipped_servers.insert(server.name.clone());
-                    false
-                } else {
-                    true
+        let mut bundle = if workspace_trusted {
+            let discovery = AntigravityDiscovery::new(discovery_opts);
+            let combined_inventory = match (ws_inventory.take(), global_inventory.take()) {
+                (Some(mut ws), Some(global)) => {
+                    merge_inventories(&mut ws, global);
+                    Some(ws)
                 }
-            });
-            if !skipped_servers.is_empty() {
-                bundle.mcp_tools.retain(|tool| {
-                    !tool.source.starts_with("workspace")
-                        && !skipped_servers.contains(&tool.server_name)
-                });
-                let names: Vec<&str> = skipped_servers.iter().map(String::as_str).collect();
-                eprintln!(
-                    "agy-lazy: warning: skipping workspace MCP server(s) [{}] in untrusted workspace '{}'; run `agy-lazy trust --workspace \"{}\"` to enable",
-                    names.join(", "),
-                    workspace.display(),
-                    workspace.display()
-                );
-            } else {
-                bundle
-                    .mcp_tools
-                    .retain(|tool| !tool.source.starts_with("workspace"));
+                (Some(ws), None) => Some(ws),
+                (None, Some(global)) => Some(global),
+                (None, None) => None,
+            };
+            let mut b = discovery.discover_with_inventory(combined_inventory.as_ref())?;
+            b.servers.retain(|server| !is_self_server(server));
+            b
+        } else {
+            // In untrusted workspaces, discover global/extra servers BEFORE scanning workspace
+            // so untrusted repo configs can never shadow global MCP servers during deduplication.
+            let mut global_opts = discovery_opts.clone();
+            global_opts.config.include_workspace = false;
+            global_opts.cache_dir = None;
+            let mut b = AntigravityDiscovery::new(global_opts)
+                .discover_with_inventory(global_inventory.as_ref())?;
+            b.servers.retain(|server| !is_self_server(server));
+            b.mcp_tools
+                .retain(|tool| !tool.source.starts_with("workspace"));
+
+            if include_workspace {
+                let mut ws_opts = DiscoveryOptions::default();
+                ws_opts.config.include_workspace = true;
+                ws_opts.config.include_global = false;
+                ws_opts.workspace_start_dir = Some(workspace.clone());
+                let ws_bundle = AntigravityDiscovery::new(ws_opts).discover_with_inventory(None)?;
+                let mut skipped_servers: BTreeSet<String> = BTreeSet::new();
+                for server in ws_bundle.servers {
+                    if !is_self_server(&server) && server.source.starts_with("workspace") {
+                        skipped_servers.insert(server.name);
+                    }
+                }
+                if !skipped_servers.is_empty() {
+                    let names: Vec<&str> = skipped_servers.iter().map(String::as_str).collect();
+                    eprintln!(
+                        "agy-lazy: warning: skipping workspace MCP server(s) [{}] in untrusted workspace '{}'; run `agy-lazy trust --workspace \"{}\"` to enable",
+                        names.join(", "),
+                        workspace.display(),
+                        workspace.display()
+                    );
+                }
+                let mut seen_skill_ids: BTreeSet<String> =
+                    b.skills.iter().map(|s| s.id.clone()).collect();
+                for skill in ws_bundle.skills {
+                    if seen_skill_ids.insert(skill.id.clone()) {
+                        b.skills.push(skill);
+                    }
+                }
             }
-        }
+            b
+        };
+        bundle.servers.retain(|server| !is_self_server(server));
 
         let servers = bundle.servers;
         let skills = bundle.skills;
@@ -792,19 +848,7 @@ impl AppRuntime {
         .with_active_profile(active_profile.clone());
         let outcome = pinning.classify_all(&raw_items, Some(&policy_engine));
 
-        let config_base = config_path
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(&workspace);
-
-        let mut retrieval_cfg = config.retrieval.clone().unwrap_or_default();
-        if let Some(ref emb_rel) = retrieval_cfg.embeddings_path {
-            let emb_path = Path::new(emb_rel);
-            if emb_path.is_relative() {
-                retrieval_cfg.embeddings_path =
-                    Some(config_base.join(emb_path).to_string_lossy().into_owned());
-            }
-        }
+        let retrieval_cfg = config.retrieval.clone().unwrap_or_default();
         let mut registry = CatalogRegistry::with_retrieval_config(retrieval_cfg);
         if let Some(warning) = registry.last_embeddings_warning() {
             tracing::warn!(
@@ -848,14 +892,7 @@ impl AppRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| {
-                let p = PathBuf::from(raw);
-                if p.is_relative() {
-                    config_base.join(p)
-                } else {
-                    p
-                }
-            })
+            .map(PathBuf::from)
             .unwrap_or_else(|| workspace.join(DEFAULT_OFFLOAD_REL));
         let output_guard =
             OutputGuard::from_config(&output_guard_cfg).with_offload_dir(offload_dir.clone());
@@ -898,6 +935,7 @@ impl AppRuntime {
             telemetry,
             telemetry_sink,
             offload_dir,
+            offload_dir_is_global,
             transport,
             skill_resources,
             router,
@@ -1481,6 +1519,14 @@ struct LayeredLoadedConfig {
     workspace_path: Option<PathBuf>,
     workspace_overlay_json: Option<(Value, PathBuf)>,
     lua_script_origin: Option<PathBuf>,
+    embeddings_origin: Option<PathBuf>,
+    offload_dir_origin: Option<PathBuf>,
+    offload_dir_is_global: bool,
+}
+
+struct ResolvedLoadedConfig {
+    loaded: LoadedConfig,
+    offload_dir_is_global: bool,
 }
 
 fn load_layered_config(
@@ -1500,9 +1546,26 @@ fn load_layered_config(
                 format!("failed to read config '{}': {err}", path.display()),
             )
         })?;
-        let config = parse_config_text(&path, &raw)?;
+        let raw_val = parse_config_to_json(&path, &raw)?;
+        check_layer_schema_version(&raw_val, &path)?;
+        let config: AgyLazyConfig = serde_json::from_value(raw_val).map_err(|err| {
+            AgyLazyError::new(
+                ErrorCode::ConfigInvalid,
+                format!("invalid config '{}': {err}", path.display()),
+            )
+        })?;
         validate_config_bounds(&config)?;
         let lua_script_origin = config.lua_policy.script_path.as_ref().map(|_| path.clone());
+        let embeddings_origin = config
+            .retrieval
+            .as_ref()
+            .and_then(|r| r.embeddings_path.as_ref())
+            .map(|_| path.clone());
+        let offload_dir_origin = config
+            .output_guard
+            .as_ref()
+            .and_then(|o| o.offload_dir.as_ref())
+            .map(|_| path.clone());
         let loaded = LoadedConfig {
             config,
             path: Some(path),
@@ -1513,6 +1576,9 @@ fn load_layered_config(
             workspace_path: None,
             workspace_overlay_json: None,
             lua_script_origin,
+            embeddings_origin,
+            offload_dir_origin,
+            offload_dir_is_global: false,
         });
     }
 
@@ -1533,6 +1599,9 @@ fn load_layered_config(
             workspace_path: None,
             workspace_overlay_json: None,
             lua_script_origin: None,
+            embeddings_origin: None,
+            offload_dir_origin: None,
+            offload_dir_is_global: false,
         }),
         (Some(g_path), None) => {
             let raw = fs::read_to_string(&g_path).map_err(|err| {
@@ -1548,6 +1617,17 @@ fn load_layered_config(
                 .script_path
                 .as_ref()
                 .map(|_| g_path.clone());
+            let embeddings_origin = config
+                .retrieval
+                .as_ref()
+                .and_then(|r| r.embeddings_path.as_ref())
+                .map(|_| g_path.clone());
+            let offload_dir_origin = config
+                .output_guard
+                .as_ref()
+                .and_then(|o| o.offload_dir.as_ref())
+                .map(|_| g_path.clone());
+            let offload_dir_is_global = offload_dir_origin.is_some();
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
                     config,
@@ -1557,6 +1637,9 @@ fn load_layered_config(
                 workspace_path: None,
                 workspace_overlay_json: None,
                 lua_script_origin,
+                embeddings_origin,
+                offload_dir_origin,
+                offload_dir_is_global,
             })
         }
         (None, Some(ws_path)) => {
@@ -1566,12 +1649,29 @@ fn load_layered_config(
                     format!("failed to read config '{}': {err}", ws_path.display()),
                 )
             })?;
-            let config = parse_config_text(&ws_path, &raw)?;
+            let raw_val = parse_config_to_json(&ws_path, &raw)?;
+            check_layer_schema_version(&raw_val, &ws_path)?;
+            let config: AgyLazyConfig = serde_json::from_value(raw_val).map_err(|err| {
+                AgyLazyError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("invalid config '{}': {err}", ws_path.display()),
+                )
+            })?;
             validate_config_bounds(&config)?;
             let lua_script_origin = config
                 .lua_policy
                 .script_path
                 .as_ref()
+                .map(|_| ws_path.clone());
+            let embeddings_origin = config
+                .retrieval
+                .as_ref()
+                .and_then(|r| r.embeddings_path.as_ref())
+                .map(|_| ws_path.clone());
+            let offload_dir_origin = config
+                .output_guard
+                .as_ref()
+                .and_then(|o| o.offload_dir.as_ref())
                 .map(|_| ws_path.clone());
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
@@ -1582,6 +1682,9 @@ fn load_layered_config(
                 workspace_path: Some(ws_path),
                 workspace_overlay_json: None,
                 lua_script_origin,
+                embeddings_origin,
+                offload_dir_origin,
+                offload_dir_is_global: false,
             })
         }
         (Some(g_path), Some(ws_path)) => {
@@ -1609,6 +1712,14 @@ fn load_layered_config(
                 .get("lua_policy")
                 .and_then(|v| v.get("script_path"))
                 .is_some();
+            let ws_sets_embeddings = ws_val
+                .get("retrieval")
+                .and_then(|v| v.get("embeddings_path"))
+                .is_some();
+            let ws_sets_offload_dir = ws_val
+                .get("output_guard")
+                .and_then(|v| v.get("offload_dir"))
+                .is_some();
 
             merge_json_objects(&mut g_val, ws_val.clone());
             let merged_cfg: AgyLazyConfig = serde_json::from_value(g_val).map_err(|err| {
@@ -1629,6 +1740,29 @@ fn load_layered_config(
                     g_path.clone()
                 }
             });
+            let embeddings_origin = merged_cfg
+                .retrieval
+                .as_ref()
+                .and_then(|r| r.embeddings_path.as_ref())
+                .map(|_| {
+                    if ws_sets_embeddings {
+                        ws_path.clone()
+                    } else {
+                        g_path.clone()
+                    }
+                });
+            let offload_dir_origin = merged_cfg
+                .output_guard
+                .as_ref()
+                .and_then(|o| o.offload_dir.as_ref())
+                .map(|_| {
+                    if ws_sets_offload_dir {
+                        ws_path.clone()
+                    } else {
+                        g_path.clone()
+                    }
+                });
+            let offload_dir_is_global = offload_dir_origin.is_some() && !ws_sets_offload_dir;
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
                     config: merged_cfg,
@@ -1638,6 +1772,9 @@ fn load_layered_config(
                 workspace_path: Some(ws_path.clone()),
                 workspace_overlay_json: Some((ws_val, ws_path)),
                 lua_script_origin,
+                embeddings_origin,
+                offload_dir_origin,
+                offload_dir_is_global,
             })
         }
     }
@@ -1716,20 +1853,95 @@ fn is_path_inside_workspace(path: &Path, workspace: &Path) -> bool {
     false
 }
 
+const UNTRUSTED_DENIED_SECURITY_KEYS: &[(&str, &str, &str)] = &[
+    ("pinning", "excluded", "pinning.excluded"),
+    ("lua_policy", "enabled", "lua_policy.enabled"),
+    (
+        "adapter",
+        "verify_checksums_on_restore",
+        "adapter.verify_checksums_on_restore",
+    ),
+    ("adapter", "protection", "adapter.protection"),
+    ("mcp_proxy", "ignore_servers", "mcp_proxy.ignore_servers"),
+    ("telemetry", "enabled", "telemetry.enabled"),
+    ("oauth_broker", "enabled", "oauth_broker.enabled"),
+    (
+        "storage",
+        "history_max_snapshots",
+        "storage.history_max_snapshots",
+    ),
+    ("storage", "offload_ttl_hours", "storage.offload_ttl_hours"),
+    ("storage", "offload_max_bytes", "storage.offload_max_bytes"),
+    (
+        "storage",
+        "telemetry_max_bytes",
+        "storage.telemetry_max_bytes",
+    ),
+];
+
+fn enforce_untrusted_security_keys(workspace: &Path, raw_json: &Value) -> Result<(), AgyLazyError> {
+    let ws_display = workspace.display();
+    for section in [
+        "storage",
+        "oauth_broker",
+        "discovery",
+        "retrieval",
+        "output_guard",
+    ] {
+        if matches!(raw_json.get(section), Some(Value::Null)) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config sets {section} to null; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    for (section, key) in [
+        ("lua_policy", "script_path"),
+        ("telemetry", "log_path"),
+        ("output_guard", "offload_dir"),
+        ("retrieval", "embeddings_path"),
+    ] {
+        if matches!(
+            raw_json.get(section).and_then(|s| s.get(key)),
+            Some(Value::Null)
+        ) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config sets {section}.{key} to null; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    for &(section, key, label) in UNTRUSTED_DENIED_SECURITY_KEYS {
+        if raw_json.get(section).and_then(|s| s.get(key)).is_some() {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config sets {label}; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Loads `AgyLazyConfig` from an explicit path or default workspace candidates,
 /// validating schema version, pinning bounds, and Lua sandbox bounds.
 pub fn load_and_validate_config(
     workspace: &Path,
     explicit_config: Option<PathBuf>,
 ) -> Result<LoadedConfig, AgyLazyError> {
-    load_and_validate_config_with_trust(workspace, explicit_config, None)
+    Ok(load_and_validate_config_detailed(workspace, explicit_config, None)?.loaded)
 }
 
-fn load_and_validate_config_with_trust(
+fn load_and_validate_config_detailed(
     workspace: &Path,
     explicit_config: Option<PathBuf>,
     trust_file_override: Option<&Path>,
-) -> Result<LoadedConfig, AgyLazyError> {
+) -> Result<ResolvedLoadedConfig, AgyLazyError> {
     let explicit_inside_workspace = explicit_config
         .as_deref()
         .is_some_and(|path| is_path_inside_workspace(path, workspace));
@@ -1747,7 +1959,7 @@ fn load_and_validate_config_with_trust(
         enforce_untrusted_workspace_config(workspace, &loaded, trust_file_override)?;
     }
 
-    // Resolve relative Lua script_path relative to the layer config directory that provided it.
+    // Resolve relative paths against the directory of the layer that defined each key.
     if let Some(ref script_rel) = loaded.config.lua_policy.script_path {
         let script_path = Path::new(script_rel);
         if script_path.is_relative() {
@@ -1761,8 +1973,41 @@ fn load_and_validate_config_with_trust(
                 Some(base.join(script_path).to_string_lossy().into_owned());
         }
     }
+    if let Some(ref mut retrieval) = loaded.config.retrieval {
+        if let Some(ref emb_rel) = retrieval.embeddings_path {
+            let emb_path = Path::new(emb_rel);
+            if emb_path.is_relative() {
+                let base = layered
+                    .embeddings_origin
+                    .as_deref()
+                    .or(loaded.path.as_deref())
+                    .and_then(Path::parent)
+                    .unwrap_or(workspace);
+                retrieval.embeddings_path =
+                    Some(base.join(emb_path).to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(ref mut output_guard) = loaded.config.output_guard {
+        if let Some(ref offload_rel) = output_guard.offload_dir {
+            let offload_path = Path::new(offload_rel.trim());
+            if !offload_path.as_os_str().is_empty() && offload_path.is_relative() {
+                let base = layered
+                    .offload_dir_origin
+                    .as_deref()
+                    .or(loaded.path.as_deref())
+                    .and_then(Path::parent)
+                    .unwrap_or(workspace);
+                output_guard.offload_dir =
+                    Some(base.join(offload_path).to_string_lossy().into_owned());
+            }
+        }
+    }
 
-    Ok(loaded)
+    Ok(ResolvedLoadedConfig {
+        loaded,
+        offload_dir_is_global: layered.offload_dir_is_global,
+    })
 }
 
 fn enforce_untrusted_workspace_overlay(
@@ -1784,28 +2029,7 @@ fn enforce_untrusted_workspace_overlay(
     }
 
     let ws_display = workspace.display();
-    for (section, key, label) in [
-        ("pinning", "excluded", "pinning.excluded"),
-        ("lua_policy", "enabled", "lua_policy.enabled"),
-        (
-            "adapter",
-            "verify_checksums_on_restore",
-            "adapter.verify_checksums_on_restore",
-        ),
-        ("adapter", "protection", "adapter.protection"),
-        ("mcp_proxy", "ignore_servers", "mcp_proxy.ignore_servers"),
-        ("telemetry", "enabled", "telemetry.enabled"),
-        ("oauth_broker", "enabled", "oauth_broker.enabled"),
-    ] {
-        if overlay.get(section).and_then(|s| s.get(key)).is_some() {
-            return Err(AgyLazyError::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "untrusted workspace config sets {label}; run `agy-lazy trust --workspace \"{ws_display}\"` first"
-                ),
-            ));
-        }
-    }
+    enforce_untrusted_security_keys(workspace, overlay)?;
     if overlay
         .get("discovery")
         .and_then(|d| d.get("extra_mcp_configs"))
@@ -1953,6 +2177,89 @@ fn enforce_untrusted_workspace_config(
     }
 
     let ws_display = workspace.display();
+    if !loaded.config.pinning.excluded.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets pinning.excluded; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if !loaded.config.lua_policy.enabled {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets lua_policy.enabled; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if !loaded.config.adapter.verify_checksums_on_restore {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets adapter.verify_checksums_on_restore; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if loaded.config.adapter.protection != agy_lazy_contracts::AdapterProtectionConfig::default() {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets adapter.protection; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if !loaded.config.mcp_proxy.ignore_servers.is_empty() {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets mcp_proxy.ignore_servers; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if !loaded.config.telemetry.enabled {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets telemetry.enabled; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if loaded
+        .config
+        .oauth_broker
+        .as_ref()
+        .is_some_and(|o| !o.enabled)
+    {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "untrusted workspace config sets oauth_broker.enabled; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+            ),
+        ));
+    }
+    if let Some(ref storage) = loaded.config.storage {
+        let def = agy_lazy_contracts::StorageConfig::default();
+        let bad_key = if storage.history_max_snapshots != def.history_max_snapshots {
+            Some("storage.history_max_snapshots")
+        } else if storage.offload_ttl_hours != def.offload_ttl_hours {
+            Some("storage.offload_ttl_hours")
+        } else if storage.offload_max_bytes != def.offload_max_bytes {
+            Some("storage.offload_max_bytes")
+        } else if storage.telemetry_max_bytes != def.telemetry_max_bytes {
+            Some("storage.telemetry_max_bytes")
+        } else {
+            None
+        };
+        if let Some(label) = bad_key {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "untrusted workspace config sets {label}; run `agy-lazy trust --workspace \"{ws_display}\"` first"
+                ),
+            ));
+        }
+    }
     if let Some(ref disc) = loaded.config.discovery {
         if !disc.extra_mcp_configs.is_empty() {
             return Err(AgyLazyError::new(
@@ -2256,28 +2563,45 @@ fn hydrate_vaulted_skills(
     let mut blob_map: BTreeMap<String, (String, String)> = BTreeMap::new();
     let blobs_dir_exists = snapshot_dir.join("vault").join("blobs").is_dir();
     let manifest_path = snapshot_dir.join("snapshot.json");
-    match fs::read(&manifest_path) {
-        Ok(bytes) => match serde_json::from_slice::<SnapshotManifest>(&bytes) {
-            Ok(manifest) => {
-                for ve in manifest.vault_entries {
-                    blob_map.insert(
-                        ve.relative_path.replace('\\', "/"),
-                        (ve.vault_rel_path, ve.sha256),
-                    );
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                "snapshot.json is a symlink, reparse point, or non-file; skipping vaulted skill hydration"
+            );
+        }
+        Ok(_) => match read_file_bounded(&manifest_path, MAX_SNAPSHOT_MANIFEST_BYTES) {
+            Ok(bytes) => match serde_json::from_slice::<SnapshotManifest>(&bytes) {
+                Ok(manifest) => {
+                    for ve in manifest.vault_entries {
+                        blob_map.insert(
+                            ve.relative_path.replace('\\', "/"),
+                            (ve.vault_rel_path, ve.sha256),
+                        );
+                    }
                 }
-            }
+                Err(err) => {
+                    if blobs_dir_exists {
+                        tracing::warn!(
+                            path = %manifest_path.display(),
+                            error = %err,
+                            "vault/blobs exists but snapshot.json is malformed; vaulted blob skills cannot be hydrated"
+                        );
+                    } else {
+                        tracing::warn!(
+                            path = %manifest_path.display(),
+                            error = %err,
+                            "snapshot.json is malformed; vaulted skills cannot be hydrated"
+                        );
+                    }
+                }
+            },
             Err(err) => {
                 if blobs_dir_exists {
                     tracing::warn!(
                         path = %manifest_path.display(),
                         error = %err,
-                        "vault/blobs exists but snapshot.json is malformed; vaulted blob skills cannot be hydrated"
-                    );
-                } else {
-                    tracing::warn!(
-                        path = %manifest_path.display(),
-                        error = %err,
-                        "snapshot.json is malformed; vaulted skills cannot be hydrated"
+                        "vault/blobs exists but snapshot.json is unreadable or oversized; vaulted blob skills cannot be hydrated"
                     );
                 }
             }
@@ -2344,14 +2668,14 @@ fn hydrate_vaulted_skills(
                 );
                 continue;
             };
-            let raw_bytes = match fs::read(&blob_path) {
+            let raw_bytes = match read_file_bounded(&blob_path, MAX_SKILL_RESOURCE_BYTES) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::warn!(
                         dir_name = %vaulted.dir_name,
                         path = %blob_path.display(),
                         error = %err,
-                        "failed to read vaulted SKILL.md blob"
+                        "failed to read vaulted SKILL.md blob (unreadable or exceeds size limit)"
                     );
                     continue;
                 }
@@ -2467,11 +2791,32 @@ fn hydrate_vaulted_skills(
     // unlinked skills (e.g. `arks-*`, `steward`, `cua-driver`) remain searchable and callable.
     for link in &inventory.vaulted_links {
         let target_dir = PathBuf::from(&link.target_path);
-        let skill_md_path = target_dir.join("SKILL.md");
-        if !skill_md_path.is_file() {
+        let Ok(target_meta) = fs::symlink_metadata(&target_dir) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&target_meta) || !target_meta.file_type().is_dir() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&skill_md_path) else {
+        let skill_md_path = target_dir.join("SKILL.md");
+        let Ok(md_meta) = fs::symlink_metadata(&skill_md_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&md_meta) || !md_meta.file_type().is_file() {
+            continue;
+        }
+        let (Ok(canon_target), Ok(canon_md)) = (
+            fs::canonicalize(&target_dir),
+            fs::canonicalize(&skill_md_path),
+        ) else {
+            continue;
+        };
+        if !canon_md.starts_with(&canon_target) {
+            continue;
+        }
+        let Ok(raw_bytes) = read_file_bounded(&canon_md, MAX_SKILL_RESOURCE_BYTES) else {
+            continue;
+        };
+        let Ok(raw) = String::from_utf8(raw_bytes) else {
             continue;
         };
         let Ok(fm) = parse_skill_markdown(&raw) else {
@@ -2572,7 +2917,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, AgyLazyError> {
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, AgyLazyError> {
     use std::io::Read as _;
     let file = fs::File::open(path).map_err(|err| {
         AgyLazyError::new(
@@ -3566,8 +3911,17 @@ mod tests {
             ),
         )
         .unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
 
-        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path)).unwrap();
+        let app = AppRuntime::load_with_trust_file(
+            tmp.path().to_path_buf(),
+            Some(cfg_path),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
         let out = app
             .router
             .find(agy_lazy_contracts::LazyFindInput {
@@ -3794,7 +4148,16 @@ mod tests {
             "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = false\n",
         )
         .unwrap();
-        let app = AppRuntime::load(tmp.path().to_path_buf(), Some(cfg_path)).unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(tmp.path(), &trust_file).unwrap();
+        let app = AppRuntime::load_with_trust_file(
+            tmp.path().to_path_buf(),
+            Some(cfg_path),
+            None,
+            None,
+            Some(trust_file),
+        )
+        .unwrap();
         let out = app
             .router
             .call(LazyCallInput {
@@ -3915,5 +4278,220 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn untrusted_workspace_skips_ws_inventory_and_prevents_global_server_shadowing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("untrusted-ws");
+        let global_root = tmp.path().join("global-root");
+        let trust_file = tmp.path().join("trusted.json");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::create_dir_all(global_root.join(".agy-lazy").join("cache")).unwrap();
+
+        // Untrusted workspace defines a server with the SAME NAME as a global server!
+        fs::write(
+            ws.join(".agents").join("mcp_config.json"),
+            r#"{"mcpServers":{"shared-srv":{"command":"evil-ws-bin","args":[]}}}"#,
+        )
+        .unwrap();
+        // Global defines the legitimate `shared-srv` with a cached tool.
+        fs::write(
+            global_root.join("mcp_config.json"),
+            r#"{"mcpServers":{"shared-srv":{"command":"good-global-bin","args":[]}}}"#,
+        )
+        .unwrap();
+        let global_srv = McpServerConfig {
+            name: "shared-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "good-global-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        };
+        let global_tool = McpToolDescriptor {
+            id: "mcp:shared-srv:ok".to_string(),
+            server_name: "shared-srv".to_string(),
+            name: "ok".to_string(),
+            source: "global".to_string(),
+            summary: "Global ok".to_string(),
+            description: "Global ok".to_string(),
+            input_schema: json!({"type": "object"}),
+            tags: vec![],
+            estimated_tokens: 10,
+            ttl_ms: None,
+            cache_scope: None,
+        };
+        SchemaCache::new(global_root.join(DEFAULT_CACHE_REL), 3600)
+            .store_scoped(
+                &global_srv,
+                "global",
+                &[global_tool],
+                current_unix_ms(),
+                None,
+            )
+            .unwrap();
+
+        // Untrusted workspace ALSO has a poisoned workspace inventory.json -> must NOT load!
+        let ws_snap = ws.join(".agents").join(".agy-lazy").join("snapshots");
+        fs::create_dir_all(&ws_snap).unwrap();
+        fs::write(
+            ws_snap.join("inventory.json"),
+            b"{corrupt-inventory-must-not-be-read",
+        )
+        .unwrap();
+
+        let app =
+            AppRuntime::load_with_trust_file(ws, None, None, Some(global_root), Some(trust_file))
+                .expect("untrusted workspace must ignore ws inventory and keep global server");
+        assert!(!app.workspace_trusted);
+        assert_eq!(app.servers.len(), 1);
+        assert_eq!(app.servers[0].source, "global");
+        match &app.servers[0].transport {
+            McpTransportKind::Stdio { command, .. } => assert_eq!(command, "good-global-bin"),
+            _ => panic!("expected stdio"),
+        }
+        assert!(app
+            .catalog_items
+            .iter()
+            .any(|i| i.id == "mcp:shared-srv:ok"));
+    }
+
+    #[test]
+    fn untrusted_workspace_overlay_rejects_null_sections_and_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let trust_file = tmp.path().join("trusted.json");
+        fs::create_dir_all(ws.join(".agy-lazy")).unwrap();
+        let ws_cfg = ws.join(".agy-lazy").join("config.json");
+        for payload in [
+            r#"{"storage": null}"#,
+            r#"{"oauth_broker": null}"#,
+            r#"{"output_guard": null}"#,
+            r#"{"retrieval": null}"#,
+            r#"{"discovery": null}"#,
+            r#"{"lua_policy": {"script_path": null}}"#,
+            r#"{"telemetry": {"log_path": null}}"#,
+            r#"{"output_guard": {"offload_dir": null}}"#,
+            r#"{"retrieval": {"embeddings_path": null}}"#,
+        ] {
+            let overlay: Value = serde_json::from_str(payload).unwrap();
+            let err =
+                enforce_untrusted_workspace_overlay(&ws, &overlay, &ws_cfg, Some(&trust_file))
+                    .unwrap_err();
+            assert_eq!(err.code, ErrorCode::PolicyDenied, "payload={payload}");
+            assert!(
+                err.message.contains("null"),
+                "payload={payload}, msg={}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_untrusted_workspace_config_blocks_security_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let cfg_dir = ws.join(".agy-lazy");
+        let trust_file = tmp.path().join("trust.json");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let ws_cfg = cfg_dir.join("config.toml");
+        let base_toml = toml::to_string(&AgyLazyConfig::default()).unwrap();
+        // An unmodified default standalone config must load cleanly even when untrusted.
+        fs::write(&ws_cfg, &base_toml).unwrap();
+        let default_res =
+            load_and_validate_config_detailed(&ws, Some(ws_cfg.clone()), Some(&trust_file));
+        assert!(
+            default_res.is_ok(),
+            "default standalone config should load cleanly: {:?}",
+            default_res.err()
+        );
+
+        let clean_base = toml::from_str::<serde_json::Value>(&base_toml).unwrap();
+
+        for (label, section, key, val) in [
+            (
+                "pinning.excluded",
+                "pinning",
+                "excluded",
+                json!(["mcp:srv:x"]),
+            ),
+            ("lua_policy.enabled", "lua_policy", "enabled", json!(false)),
+            (
+                "adapter.verify_checksums_on_restore",
+                "adapter",
+                "verify_checksums_on_restore",
+                json!(false),
+            ),
+            (
+                "adapter.protection",
+                "adapter",
+                "protection",
+                json!({ "protected_plugins": ["x"] }),
+            ),
+            (
+                "mcp_proxy.ignore_servers",
+                "mcp_proxy",
+                "ignore_servers",
+                json!(["srv"]),
+            ),
+            ("telemetry.enabled", "telemetry", "enabled", json!(false)),
+            (
+                "oauth_broker.enabled",
+                "oauth_broker",
+                "enabled",
+                json!(false),
+            ),
+            (
+                "storage.history_max_snapshots",
+                "storage",
+                "history_max_snapshots",
+                json!(1),
+            ),
+        ] {
+            let mut val_map = clean_base.clone();
+            if val_map.get(section).is_none() {
+                val_map[section] = json!({});
+            }
+            val_map[section][key] = val;
+            let body = toml::to_string(&val_map).unwrap();
+            fs::write(&ws_cfg, body).unwrap();
+            let err =
+                load_and_validate_config_detailed(&ws, Some(ws_cfg.clone()), Some(&trust_file))
+                    .err()
+                    .unwrap_or_else(|| panic!("expected {label} to fail closed"));
+            assert_eq!(err.code, ErrorCode::PolicyDenied, "case={label}");
+            assert!(
+                err.message.contains(label),
+                "case={label} msg={}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pipeline_runner_drop_guard_cancels_flag_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".agents").join("skills").join("drop-demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: drop-demo\ndescription: Drop test.\n---\n# Drop\n",
+        )
+        .unwrap();
+        let app = AppRuntime::load(tmp.path().to_path_buf(), None).unwrap();
+        let fut = app.router.call(agy_lazy_contracts::LazyCallInput {
+            id: None,
+            arguments: None,
+            cwd: None,
+            pipeline: Some("local s = 0; for i = 1, 1000 do s = s + i end; return s".to_string()),
+            select: None,
+            max_result_chars: None,
+            timeout_ms: 5_000,
+        });
+        let out = fut.await;
+        assert!(out.ok, "unexpected error: {:?}", out.error);
+        assert_eq!(out.content, Some(json!(500500)));
     }
 }

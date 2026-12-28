@@ -156,6 +156,17 @@ fn test_wave1_skill_resource_inspect_mcp_resources_and_tamper_rejection() {
     .unwrap();
     fs::write(skill_dir.join("assets").join("badge.png"), png_bytes).unwrap();
 
+    // Trust workspace so `AppRuntime` loads workspace inventory and hydrated vaulted companion blobs.
+    let trust_out = cmd_isolated(&workspace, None, &fake_home, &trust_file)
+        .arg("trust")
+        .output()
+        .expect("trust vault-guide workspace");
+    assert!(
+        trust_out.status.success(),
+        "trust failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
     // Sync workspace so `vault-guide` and ALL its non-SKILL.md companion files are vaulted as blobs.
     let sync_out = cmd_isolated(&workspace, None, &fake_home, &trust_file)
         .args(["sync", "--scope", "workspace"])

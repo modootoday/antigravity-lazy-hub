@@ -20,6 +20,7 @@ pub struct SnapshotFileLock {
 impl SnapshotFileLock {
     /// Acquires an exclusive advisory lock on `snapshot_dir/.snapshot.lock`, waiting up to `timeout`.
     pub fn acquire(snapshot_dir: &Path, timeout: Duration) -> Result<Self, AgyLazyError> {
+        verify_snapshot_dir_not_symlink(snapshot_dir)?;
         fs::create_dir_all(snapshot_dir).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::AdapterIoError,
@@ -29,6 +30,7 @@ impl SnapshotFileLock {
                 ),
             )
         })?;
+        verify_snapshot_dir_not_symlink(snapshot_dir)?;
 
         let lock_path = snapshot_dir.join(SNAPSHOT_LOCK_FILENAME);
         let start = Instant::now();
@@ -155,6 +157,31 @@ fn current_unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
+pub(crate) fn verify_snapshot_dir_not_symlink(snapshot_dir: &Path) -> Result<(), AgyLazyError> {
+    match fs::symlink_metadata(snapshot_dir) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
+                return Err(AgyLazyError::new(
+                    ErrorCode::AdapterSnapshotInvalid,
+                    format!(
+                        "refusing to use symlink, reparse-point, or non-directory snapshot_dir '{}'",
+                        snapshot_dir.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AgyLazyError::new(
+            ErrorCode::AdapterIoError,
+            format!(
+                "failed to inspect snapshot_dir '{}': {err}",
+                snapshot_dir.display()
+            ),
+        )),
+    }
+}
+
 fn verify_lock_target(lock_path: &Path) -> Result<Option<fs::Metadata>, AgyLazyError> {
     match fs::symlink_metadata(lock_path) {
         Ok(meta) => {
@@ -223,6 +250,31 @@ mod tests {
             let sym_err = SnapshotFileLock::acquire(&snap_dir, Duration::from_millis(50))
                 .err()
                 .expect("symlink at lock path must fail closed");
+            assert_eq!(sym_err.code, ErrorCode::AdapterSnapshotInvalid);
+        }
+    }
+
+    #[test]
+    fn snapshot_file_lock_rejects_symlink_or_non_dir_snapshot_dir() {
+        let dir = TempDir::new().unwrap();
+        let file_as_dir = dir.path().join("not-a-dir");
+        fs::write(&file_as_dir, b"x").unwrap();
+        let err = SnapshotFileLock::acquire(&file_as_dir, Duration::from_millis(50))
+            .err()
+            .expect("file as snapshot_dir must fail closed");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+
+        let real_dir = dir.path().join("real-snap");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = dir.path().join("sym-snap");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_dir, &sym_dir).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real_dir, &sym_dir).is_ok();
+        if linked {
+            let sym_err = SnapshotFileLock::acquire(&sym_dir, Duration::from_millis(50))
+                .err()
+                .expect("symlink snapshot_dir must fail closed");
             assert_eq!(sym_err.code, ErrorCode::AdapterSnapshotInvalid);
         }
     }

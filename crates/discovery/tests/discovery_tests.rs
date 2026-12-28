@@ -1823,15 +1823,15 @@ fn always_on_rule_filenames_and_mdc_filtering_and_frontmatter_edge_cases() {
     assert!(is_cond_lit);
     assert!(eff_lit < 200);
 
-    // .mdc must be ignored by both measure_plugin_rules_bytes and measure_plugin_rules_files.
+    // .mdc is matched consistently alongside .md by measure_plugin_rules_bytes and measure_plugin_rules_files.
     let bytes_summary = measure_plugin_rules_bytes(&global, &["p1".to_string()]);
     assert_eq!(bytes_summary.len(), 1);
     assert_eq!(bytes_summary[0].0, "p1");
-    assert_eq!(bytes_summary[0].1, 6); // AGENTS.md, GEMINI.md, bom_folded.md, empty.md, literal.md, normal.md (NOT cursor.mdc)
+    assert_eq!(bytes_summary[0].1, 7); // AGENTS.md, GEMINI.md, bom_folded.md, cursor.mdc, empty.md, literal.md, normal.md
 
     let files_map = measure_plugin_rules_files(&global, &["p1".to_string()]);
     let p1_files = files_map.get("p1").expect("p1 entry present");
-    assert!(!p1_files.contains_key("plugins/p1/rules/cursor.mdc"));
+    assert!(p1_files.contains_key("plugins/p1/rules/cursor.mdc"));
     assert_eq!(
         p1_files.get("plugins/p1/rules/AGENTS.md").copied(),
         Some(agents_raw.len() as u64)
@@ -1841,10 +1841,13 @@ fn always_on_rule_filenames_and_mdc_filtering_and_frontmatter_edge_cases() {
         Some(eff_bom)
     );
 
-    // Demote targets skip AGENTS.md, GEMINI.md, empty.md, cursor.mdc, and already-conditional rules.
+    // Demote targets include always-on .md/.mdc while skipping AGENTS.md, GEMINI.md, empty.md, and conditional rules.
     let demote = discover_plugin_rule_demote_targets(&global, &["p1".to_string()], &[]);
     let rels: Vec<&str> = demote.iter().map(|d| d.rel_path.as_str()).collect();
-    assert_eq!(rels, vec!["plugins/p1/rules/normal.md"]);
+    assert_eq!(
+        rels,
+        vec!["plugins/p1/rules/cursor.mdc", "plugins/p1/rules/normal.md"]
+    );
 }
 
 #[test]
@@ -2025,12 +2028,16 @@ fn server_health_store_redacts_quoted_bearer_and_preserves_file_on_corrupt_read(
     assert!(!entry.last_error.contains("another_tok_456"));
     assert!(entry.last_error.contains("[REDACTED]"));
 
-    // Corrupt .server-health.json on disk: write paths must return Err and NOT wipe the file.
+    // Corrupt .server-health.json on disk: write paths warn and reset cleanly to HealthFile::default().
     let corrupt_payload = "{ not valid json";
     fs::write(store.path(), corrupt_payload).unwrap();
-    assert!(store.record_failure("api", "err", 2_000, 1, 60).is_err());
-    assert!(store.record_success("api").is_err());
-    assert_eq!(fs::read_to_string(store.path()).unwrap(), corrupt_payload);
+    let recovered = store
+        .record_failure("api", "err", 2_000, 1, 60)
+        .expect("corrupt health file resets on write");
+    assert_eq!(recovered.consecutive_failures, 1);
+    assert!(recovered.circuit_open);
+    store.record_success("api").unwrap();
+    assert!(store.list_unhealthy(2_000).is_empty());
 }
 
 #[test]

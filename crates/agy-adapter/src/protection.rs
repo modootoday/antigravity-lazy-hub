@@ -23,22 +23,36 @@ pub struct ProtectionEvaluation {
     pub keep_server_names: BTreeSet<String>,
 }
 
+/// Returns a platform-appropriate dedup/lookup key for plugin names.
+/// Case-insensitive on Windows and macOS; case-preserving on Linux.
+pub(crate) fn plugin_name_key(name: &str) -> String {
+    let trimmed = name.trim();
+    if cfg!(any(windows, target_os = "macos")) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Evaluates plugin protection, official marketplace whitelisting, OAuth/managed MCP server
 /// retention, and explicit allowlists deterministically as the single source of truth for
 /// both `sync()` and `dry_run_sync()`.
 pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
-    let cap_by_name: BTreeMap<&str, &PluginCapabilitySummary> = plan
+    let cap_by_name: BTreeMap<String, &PluginCapabilitySummary> = plan
         .plugin_capabilities
         .iter()
-        .map(|cap| (cap.plugin_name.as_str(), cap))
+        .map(|cap| (plugin_name_key(&cap.plugin_name), cap))
         .collect();
 
-    let mut plugin_reasons: BTreeMap<String, BTreeSet<ProtectionReason>> = BTreeMap::new();
+    // Keyed by platform-normalized plugin_name_key -> (canonical display name, reasons).
+    let mut plugin_reasons: BTreeMap<String, (String, BTreeSet<ProtectionReason>)> =
+        BTreeMap::new();
 
     // Hard invariant: never disable self-plugin "agy-lazy".
     plugin_reasons
-        .entry("agy-lazy".to_string())
-        .or_default()
+        .entry(plugin_name_key("agy-lazy"))
+        .or_insert_with(|| ("agy-lazy".to_string(), BTreeSet::new()))
+        .1
         .insert(ProtectionReason::SelfPlugin);
 
     // Capability-based plugin protections.
@@ -92,8 +106,9 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         }
         if !reasons.is_empty() {
             plugin_reasons
-                .entry(cap.plugin_name.clone())
-                .or_default()
+                .entry(plugin_name_key(&cap.plugin_name))
+                .or_insert_with(|| (cap.plugin_name.clone(), BTreeSet::new()))
+                .1
                 .extend(reasons);
         }
     }
@@ -103,8 +118,9 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         let name = raw.trim();
         if !name.is_empty() {
             plugin_reasons
-                .entry(name.to_string())
-                .or_default()
+                .entry(plugin_name_key(name))
+                .or_insert_with(|| (name.to_string(), BTreeSet::new()))
+                .1
                 .insert(ProtectionReason::ExplicitPluginAllowlist);
         }
     }
@@ -132,12 +148,13 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         let mut reasons = BTreeSet::new();
 
         if let Some(plugin_name) = src_plugin {
-            if let Some(plugin_r) = plugin_reasons.get(plugin_name) {
+            let pkey = plugin_name_key(plugin_name);
+            if let Some((_, plugin_r)) = plugin_reasons.get(&pkey) {
                 reasons.extend(plugin_r.iter().copied());
             }
             match plan.protection.official_marketplace_policy {
                 OfficialMarketplacePolicy::All => {
-                    if let Some(cap) = cap_by_name.get(plugin_name) {
+                    if let Some(cap) = cap_by_name.get(&pkey) {
                         if is_official_marketplace(cap.marketplace.as_deref()) {
                             reasons.insert(ProtectionReason::OfficialMarketplace);
                         }
@@ -154,7 +171,7 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
                     }
                 }
                 OfficialMarketplacePolicy::CapabilitiesOnly => {
-                    if let Some(cap) = cap_by_name.get(plugin_name) {
+                    if let Some(cap) = cap_by_name.get(&pkey) {
                         if cap
                             .oauth_managed_servers
                             .iter()
@@ -214,13 +231,14 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         entry.1.insert(ProtectionReason::ExplicitServerAllowlist);
     }
 
-    let protected_plugins: Vec<ProtectedPluginRecord> = plugin_reasons
-        .iter()
+    let mut protected_plugins: Vec<ProtectedPluginRecord> = plugin_reasons
+        .values()
         .map(|(plugin_name, reasons)| ProtectedPluginRecord {
             plugin_name: plugin_name.clone(),
             reasons: reasons.iter().copied().collect(),
         })
         .collect();
+    protected_plugins.sort_by(|a, b| a.plugin_name.cmp(&b.plugin_name));
 
     let whitelisted_servers: Vec<WhitelistedServerRecord> = server_map
         .iter()
@@ -238,7 +256,7 @@ pub fn evaluate_protection(plan: &ProjectionPlan) -> ProtectionEvaluation {
         let name = raw.trim();
         if !name.is_empty()
             && !name.eq_ignore_ascii_case("agy-lazy")
-            && !plugin_reasons.contains_key(name)
+            && !plugin_reasons.contains_key(&plugin_name_key(name))
         {
             disable_set.insert(name.to_string());
         }

@@ -615,11 +615,22 @@ fn validate_relative_path(path: &str, field: &str) -> Result<(), AgyLazyError> {
     Ok(())
 }
 
+fn is_path_sep_byte(b: u8) -> bool {
+    matches!(b, b'\\' | b'/')
+}
+
 fn has_device_prefix(path: &str) -> bool {
-    path.starts_with(r"\\?\")
-        || path.starts_with(r"\\.\")
-        || path.starts_with("//?/")
-        || path.starts_with("//./")
+    let bytes = path.as_bytes();
+    bytes.len() >= 4
+        && is_path_sep_byte(bytes[0])
+        && is_path_sep_byte(bytes[1])
+        && matches!(bytes[2], b'?' | b'.')
+        && is_path_sep_byte(bytes[3])
+}
+
+fn has_unc_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && is_path_sep_byte(bytes[0]) && is_path_sep_byte(bytes[1])
 }
 
 fn reject_control_and_cmd_chars(path: &str, field: &str) -> Result<(), AgyLazyError> {
@@ -654,9 +665,21 @@ fn validate_vault_link_target_path(path: &str, field: &str) -> Result<(), AgyLaz
             format!("{field} contains forbidden device prefix: '{path}'"),
         ));
     }
+    if has_unc_prefix(path) {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden UNC path prefix: '{path}'"),
+        ));
+    }
 
     let bytes = path.as_bytes();
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive_prefix && !matches!(bytes.get(2), Some(b'\\' | b'/')) {
+        return Err(AgyLazyError::new(
+            ErrorCode::AdapterSnapshotInvalid,
+            format!("{field} contains forbidden drive-relative path: '{path}'"),
+        ));
+    }
     let colon_check_slice = if has_drive_prefix { &path[2..] } else { path };
     if colon_check_slice.contains(':') {
         return Err(AgyLazyError::new(
@@ -717,5 +740,39 @@ mod tests {
         assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
         assert!(validate_snapshot_id("20261227T064132000Z").is_ok());
         assert!(validate_snapshot_id("20261227T064132000Z-01").is_ok());
+    }
+
+    #[test]
+    fn validate_vault_link_target_rejects_unc_and_drive_relative_paths() {
+        for bad in [
+            r"\\server\share\skill",
+            "//server/share/skill",
+            r"\/server\share\skill",
+            r"/\server\share\skill",
+            r"\\server",
+            r"\/",
+            r"/\",
+            r"\\?\C:\abs\skill",
+            r"\\.\pipe\foo",
+            r"\/?\C:\abs\skill",
+            r"/\.\pipe\foo",
+            r"\\?/C:\abs\skill",
+            r"//.\COM1",
+            "C:relative",
+            "c:foo/bar",
+            "C:",
+        ] {
+            let err = validate_vault_link_target_path(bad, "vault_links.target_path")
+                .expect_err(&format!("expected rejection for {bad:?}"));
+            assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        }
+        assert!(has_device_prefix(r"\/?\C:\abs"));
+        assert!(has_device_prefix(r"/\.\COM1"));
+        assert!(has_device_prefix(r"\\?/C:\abs"));
+        assert!(
+            validate_vault_link_target_path(r"C:\abs\skill", "vault_links.target_path").is_ok()
+        );
+        assert!(validate_vault_link_target_path("C:/abs/skill", "vault_links.target_path").is_ok());
+        assert!(validate_vault_link_target_path("/abs/skill", "vault_links.target_path").is_ok());
     }
 }
