@@ -10,6 +10,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Returns a platform-appropriate lookup key for plugin names: ASCII-lowercased on Windows/macOS
+/// and exact-case on Linux.
+pub(crate) fn plugin_name_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Official and partner Antigravity plugin marketplaces protected from automatic disabling.
 pub const OFFICIAL_MARKETPLACES: &[&str] = &[
     "antigravity-plugins-official",
@@ -162,7 +172,7 @@ pub fn scan_plugin_capabilities(
 
     let config_disabled: BTreeSet<String> = read_disabled_plugins_from_config(config_root)
         .into_iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| plugin_name_key(&s))
         .collect();
     let mut subdirs = sorted_child_dirs(&plugins_dir)?;
     subdirs.sort();
@@ -186,7 +196,7 @@ pub fn scan_plugin_capabilities(
             continue;
         };
         let ext_meta = lookup_external_meta(plugin_name);
-        if config_disabled.contains(&plugin_name.to_ascii_lowercase())
+        if config_disabled.contains(&plugin_name_key(plugin_name))
             || ext_meta.and_then(|m| m.enabled) == Some(false)
             || is_plugin_manifest_disabled(&plugin_dir)
         {
@@ -649,18 +659,18 @@ pub fn discover_plugin_skill_vault_targets(
 ) -> Vec<PluginSkillVaultTarget> {
     let excluded: BTreeSet<String> = exclude_plugins
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| plugin_name_key(s.trim()))
         .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
-        let plugin_lower = plugin_name.to_ascii_lowercase();
+        let p_key = plugin_name_key(plugin_name);
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(&plugin_lower)
-            || !seen_plugins.insert(plugin_lower)
+            || excluded.contains(&p_key)
+            || !seen_plugins.insert(p_key)
         {
             continue;
         }
@@ -1005,18 +1015,18 @@ pub fn discover_plugin_rule_demote_targets(
 ) -> Vec<PluginRuleDemoteTarget> {
     let excluded: BTreeSet<String> = exclude_plugins
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| plugin_name_key(s.trim()))
         .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
-        let plugin_lower = plugin_name.to_ascii_lowercase();
+        let p_key = plugin_name_key(plugin_name);
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(&plugin_lower)
-            || !seen_plugins.insert(plugin_lower)
+            || excluded.contains(&p_key)
+            || !seen_plugins.insert(p_key)
         {
             continue;
         }
@@ -1110,23 +1120,23 @@ pub fn discover_plugin_mcp_proxy_targets(
 ) -> Vec<PluginMcpProxyTarget> {
     let excluded: BTreeSet<String> = exclude_plugins
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| plugin_name_key(s.trim()))
         .collect();
     let auth_plugins: BTreeSet<String> = plugins_with_auth
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| plugin_name_key(s.trim()))
         .collect();
     let mut targets = Vec::new();
     let mut seen_plugins = BTreeSet::new();
 
     for raw_name in candidate_plugins {
         let plugin_name = raw_name.trim();
-        let plugin_lower = plugin_name.to_ascii_lowercase();
+        let p_key = plugin_name_key(plugin_name);
         if !is_plain_dir_name(plugin_name)
             || plugin_name.eq_ignore_ascii_case("agy-lazy")
-            || excluded.contains(&plugin_lower)
-            || auth_plugins.contains(&plugin_lower)
-            || !seen_plugins.insert(plugin_name.to_string())
+            || excluded.contains(&p_key)
+            || auth_plugins.contains(&p_key)
+            || !seen_plugins.insert(p_key)
         {
             continue;
         }

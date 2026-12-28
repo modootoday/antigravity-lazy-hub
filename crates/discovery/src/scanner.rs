@@ -239,10 +239,10 @@ impl AntigravityDiscovery {
             if !plugins_filter.allows(plugin_name, None) {
                 continue;
             }
-            if config_disabled
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(plugin_name))
-                || is_plugin_manifest_disabled(&plugin_dir)
+            if config_disabled.iter().any(|d| {
+                crate::capabilities::plugin_name_key(d)
+                    == crate::capabilities::plugin_name_key(plugin_name)
+            }) || is_plugin_manifest_disabled(&plugin_dir)
             {
                 continue;
             }

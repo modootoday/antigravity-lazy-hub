@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.16] - 2026-12-28
+
+Sixteenth prerelease candidate closing every finding from the `v0.1.0-rc.15` independent delta audit ahead of immutable promotion to `v0.1.0`.
+
+### Fixed
+- **Strict Zero-Legacy Blob Hydration (`crates/cli/src/runtime.rs`):** Enforced normalized `vault/blobs/` prefix inside `resolve_vault_file` so `hydrate_vaulted_skills` matches `integrity.rs` and never hydrates pre-rc.9 `vault/<src_rel>` paths.
+- **Metadata Merge, Case Sensitivity & Input Polish (`crates/cli/src/plugin_cmd.rs`, `crates/discovery/src/capabilities.rs`, `crates/discovery/src/scanner.rs`, `README.md`):** Made `external_meta` merging non-destructive under `official_marketplace_policy = "all"` (preserving local non-`None` fields and handling case-variant keys on Windows/macOS); scoped ASCII lowercase plugin-name matching strictly to Windows/macOS via `plugin_name_key` (preserving Linux case sensitivity); rejected all ASCII control chars (`< 0x20` and `0x7f`) in `validate_plugin_target_arg`; handled comment-only values and YAML escaped `''` in `strip_yaml_value`; removed unreachable dead flat-root check in `run_plugin_status_fast`; updated `plugin status` doc comments accurately.
+
 ## [0.1.0-rc.15] - 2026-12-28
 
 Fifteenth prerelease candidate resolving every HIGH, MEDIUM, LOW, and documentation finding from the final pre-GA audit ahead of immutable promotion to `v0.1.0`.
