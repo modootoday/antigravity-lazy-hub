@@ -131,14 +131,28 @@ try {
           if ($null -eq $resp) { throw }
           $status = [int]$resp.StatusCode
           if ($status -notin @(301, 302, 303, 307, 308)) { throw }
-          $locationRaw = $resp.Headers["Location"]
-          if ($null -eq $locationRaw -and $resp.Headers.PSObject.Properties["Location"]) {
-            $locationRaw = $resp.Headers.Location
-          }
-          if ($locationRaw -is [System.Collections.IEnumerable] -and -not ($locationRaw -is [string])) {
-            $location = [string]($locationRaw | Select-Object -First 1)
-          } else {
-            $location = [string]$locationRaw
+          $location = $null
+          $headers = $resp.Headers
+          if ($null -ne $headers) {
+            if ($headers.PSObject.Properties["Location"] -and $null -ne $headers.Location) {
+              if ($headers.Location -is [System.Uri]) {
+                $location = $headers.Location.OriginalString
+              } else {
+                $location = [string]$headers.Location
+              }
+            } elseif ($headers.PSObject.Methods["TryGetValues"]) {
+              $vals = $null
+              if ($headers.TryGetValues("Location", [ref]$vals)) {
+                $location = [string]($vals | Select-Object -First 1)
+              }
+            } else {
+              $locationRaw = $headers["Location"]
+              if ($locationRaw -is [System.Collections.IEnumerable] -and -not ($locationRaw -is [string])) {
+                $location = [string]($locationRaw | Select-Object -First 1)
+              } else {
+                $location = [string]$locationRaw
+              }
+            }
           }
           if ([string]::IsNullOrWhiteSpace($location)) {
             throw "Redirect response ($status) missing Location header for '$currentUri'"

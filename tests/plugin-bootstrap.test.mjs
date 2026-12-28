@@ -3472,6 +3472,12 @@ test("install.ps1 supports -AddToPath, ARM64 mapping, -BaseUrl HTTPS validation,
   assert.match(ps1Src, /Architecture\]::Arm64[\s\S]*aarch64-pc-windows-msvc/);
   assert.match(ps1Src, /HTTPS_PROXY/);
   assert.match(ps1Src, /HTTP_PROXY/);
+  // Must not unconditionally index HttpResponseHeaders["Location"] before duck-typing.
+  assert.doesNotMatch(ps1Src, /\$resp\.Headers\["Location"\]/);
+  const locStart = ps1Src.indexOf("$location = $null");
+  const locEnd = ps1Src.indexOf('if ([string]::IsNullOrWhiteSpace($location))', locStart);
+  assert.ok(locStart !== -1 && locEnd > locStart, "expected Location extraction block in install.ps1");
+  const locBlock = ps1Src.slice(locStart, locEnd);
 
   if (process.platform !== "win32") {
     return;
@@ -3483,6 +3489,48 @@ test("install.ps1 supports -AddToPath, ARM64 mapping, -BaseUrl HTTPS validation,
     }).status === 0
       ? "pwsh"
       : "powershell.exe";
+
+  // Verify extracted Location extraction works under StrictMode against both HttpResponseHeaders and WebHeaderCollection.
+  const psCandidates = [];
+  for (const exe of ["pwsh", "powershell.exe"]) {
+    if (
+      spawnSync(exe, ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+        encoding: "utf8",
+      }).status === 0
+    ) {
+      psCandidates.push(exe);
+    }
+  }
+  assert.ok(psCandidates.length >= 1);
+  for (const exe of psCandidates) {
+    const locCheck = spawnSync(
+      exe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        [
+          '$ErrorActionPreference = "Stop"',
+          "Set-StrictMode -Version Latest",
+          'try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch {}',
+          '$httpResp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Found)',
+          '$httpResp.Headers.Location = [System.Uri]::new("https://objects.githubusercontent.com/test.zip")',
+          '$resp = $httpResp',
+          locBlock,
+          'if ($location -ne "https://objects.githubusercontent.com/test.zip") { throw "HttpResponseHeaders mismatch: $location" }',
+          '$whc = [System.Net.WebHeaderCollection]::new()',
+          '$whc.Add("Location", "https://objects.githubusercontent.com/test.zip")',
+          '$resp = [pscustomobject]@{ Headers = $whc }',
+          locBlock,
+          'if ($location -ne "https://objects.githubusercontent.com/test.zip") { throw "WebHeaderCollection mismatch: $location" }',
+          'Write-Output "LOC_OK"',
+        ].join("\r\n"),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(locCheck.status, 0, `${exe}: ${locCheck.stderr || locCheck.stdout}`);
+    assert.match(locCheck.stdout, /LOC_OK/);
+  }
 
   // 1. Validate parameter binding syntax including -AddToPath, -BaseUrl, -ArchivePath, -Sha256SumsPath, -Proxy.
   const paramCheck = spawnSync(
