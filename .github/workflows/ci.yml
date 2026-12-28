@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -78,7 +78,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && (vars.CI_GENERAL_RUNNER_LABEL || vars.CI_RUNNER_LABEL || 'datalab-general-ci') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -130,6 +130,11 @@ jobs:
             exit 1
           fi
           echo "OK: no forbidden flat directories"
+
+      - name: Run Node plugin bootstrap & wrapper tests
+        # ubuntu-24.04 includes Node 20+ preinstalled
+        shell: bash
+        run: node --test tests/plugin-bootstrap.test.mjs wrappers/node/test/wrapper.test.mjs
 
       - name: Conditional Rust checks (activates in Phase 2 when Cargo.toml exists)
         shell: bash

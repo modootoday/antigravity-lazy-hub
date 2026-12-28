@@ -29,7 +29,7 @@ decision_makers: [role:project-owner]
 
 1. Build the core engine in **Rust** (bounded-context Cargo Workspace with `pub(crate)` visibility defaults and `contracts` Shared Kernel) paired with **embedded Lua 5.4** (`mlua` sandboxed runtime) for dynamic pinning/filtering rules.
 2. Keep C++20 out of initial scope; if required later, introduce it strictly through a separate ADR with C++20 Modules or Public Header/PIMPL and an `extern "C"` ABI boundary.
-3. Provide **Thin Wrappers** only (`wrappers/node/` zero-dependency ESM bootstrapper `@modootoday/agy-lazy`, `wrappers/agy-plugin/` native plugin bundle `agy-lazy`, `wrappers/shell/` installers) that verify `SHA256SUMS` against GitHub Releases binaries and forward Stdio/IPC without reimplementing domain logic.
+3. Provide **Thin Wrappers** only (`wrappers/node/` zero-dependency ESM bootstrapper `@modootoday/agy-lazy`, root native plugin bundle `agy-lazy` at `.antigravity-plugin/`, `mcp_config.json`, `hooks.json`, `rules/`, `scripts/`, `assets/`, and `wrappers/shell/` installers) that verify `SHA256SUMS` against GitHub Releases binaries and forward Stdio/IPC without reimplementing domain logic.
 
 ## Consequences
 

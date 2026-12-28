@@ -32,6 +32,6 @@ pub use manifest::{
     ManifestFilter, ManifestScopedRule, ParsedMcpServer,
 };
 pub use scanner::{
-    dir_has_executable_scripts, estimate_tokens, is_self_server, merge_inventory,
+    dir_has_executable_scripts, estimate_tokens, is_self_server, merge_inventory, resolve_home_dir,
     AntigravityDiscovery, DiscoveryOptions,
 };

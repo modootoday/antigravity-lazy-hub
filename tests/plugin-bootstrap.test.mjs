@@ -21,6 +21,7 @@ import {
   loadHmrModule,
   parseSha256Sums,
   releasePluginRootCwd,
+  resolveReleaseBaseUrl,
   resolveTarget,
   runFixedLoader,
   sha256Buffer,
@@ -61,7 +62,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "0.3.0");
+  assert.equal(plugin.version, "0.4.0");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -141,6 +142,18 @@ test("agy-lazy-mcp.mjs and agy-lazy-hmr.mjs import only Node.js built-in modules
 test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when missing or empty", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-plugin-bin-"));
   try {
+    let binOverride = process.execPath;
+    if (process.platform !== "win32") {
+      // GitHub Actions Linux runners may install /usr/local/bin/node with group-write (0o020).
+      const shimPath = path.join(tmpDir, "node-shim.sh");
+      const escapedExec = process.execPath.replaceAll("'", "'\\''");
+      await fsp.writeFile(shimPath, `#!/bin/sh\nexec '${escapedExec}' "$@"\n`, {
+        mode: 0o755,
+      });
+      await fsp.chmod(shimPath, 0o755);
+      binOverride = shimPath;
+    }
+
     const childCode = [
       'import fs from "node:fs";',
       'const input = fs.readFileSync(0, "utf8").trim();',
@@ -154,7 +167,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [launcherPath, "--input-type=module", "-e", childCode, "--", "serve", "--check"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "hello\n",
         encoding: "utf8",
       },
@@ -167,7 +180,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [launcherPath, "--input-type=module", "-e", childCode, "--", "--fail"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "boom\n",
         encoding: "utf8",
       },
@@ -300,14 +313,17 @@ test("SHA256SUMS parsing and verification accept valid digest and fail closed on
   }
 });
 
-test("resolveTarget maps all 6 release targets and rejects unsupported platforms (win32/arm64)", () => {
+test("resolveTarget maps all 8 release targets and rejects unsupported platforms", () => {
   const cases = [
     { input: { platform: "linux", arch: "x64" }, target: "x86_64-unknown-linux-musl", ext: ".tar.gz", bin: "agy-lazy" },
     { input: { platform: "linux", arch: "x64", libc: "gnu" }, target: "x86_64-unknown-linux-gnu", ext: ".tar.gz", bin: "agy-lazy" },
     { input: { platform: "linux", arch: "arm64" }, target: "aarch64-unknown-linux-gnu", ext: ".tar.gz", bin: "agy-lazy" },
+    { input: { platform: "linux", arch: "arm64", libc: "gnu" }, target: "aarch64-unknown-linux-gnu", ext: ".tar.gz", bin: "agy-lazy" },
+    { input: { platform: "linux", arch: "arm64", libc: "musl" }, target: "aarch64-unknown-linux-musl", ext: ".tar.gz", bin: "agy-lazy" },
     { input: { platform: "darwin", arch: "arm64" }, target: "aarch64-apple-darwin", ext: ".tar.gz", bin: "agy-lazy" },
     { input: { platform: "darwin", arch: "x64" }, target: "x86_64-apple-darwin", ext: ".tar.gz", bin: "agy-lazy" },
     { input: { platform: "win32", arch: "x64" }, target: "x86_64-pc-windows-msvc", ext: ".zip", bin: "agy-lazy.exe" },
+    { input: { platform: "win32", arch: "arm64" }, target: "aarch64-pc-windows-msvc", ext: ".zip", bin: "agy-lazy.exe" },
   ];
 
   for (const c of cases) {
@@ -318,16 +334,16 @@ test("resolveTarget maps all 6 release targets and rejects unsupported platforms
   }
 
   assert.throws(
-    () => resolveTarget({ platform: "win32", arch: "arm64" }),
-    /Unsupported platform\/arch "win32\/arm64"/,
-  );
-  assert.throws(
     () => resolveTarget({ platform: "freebsd", arch: "x64" }),
     /Unsupported platform\/arch/,
   );
   assert.throws(
     () => resolveTarget({ platform: "linux", arch: "x64", libc: "uclibc" }),
     /Unsupported Linux x64 libc/,
+  );
+  assert.throws(
+    () => resolveTarget({ platform: "linux", arch: "arm64", libc: "uclibc" }),
+    /Unsupported Linux arm64 libc/,
   );
 });
 
@@ -1534,6 +1550,7 @@ test(
 
 test("detachChildStdout pauses stdout before removing listener so chunks arriving during async detach/reattach are not dropped", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hmr-pause-"));
+  const keepAlive = setInterval(() => {}, 1000);
   try {
     const tmpHmrPath = path.join(tmpDir, "agy-lazy-hmr.mjs");
     await fsp.writeFile(tmpHmrPath, "export async function runHmrSession() {}\n");
@@ -1578,7 +1595,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
         this.emit("exit", 0, null);
       },
     });
-    fakeChild.stdin.on("end", () => {
+    fakeChild.stdin.on("finish", () => {
       fakeChild.exitCode = 0;
       fakeChild.emit("exit", 0, null);
     });
@@ -1662,6 +1679,7 @@ test("detachChildStdout pauses stdout before removing listener so chunks arrivin
     endBus2();
     assert.deepEqual(await session2Promise, { action: "exit", code: 0 });
   } finally {
+    clearInterval(keepAlive);
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -2101,54 +2119,68 @@ test("agy-lazy-session-hook.mjs fails open on clean/error/missing states and emi
   const mod = await import("../scripts/agy-lazy-session-hook.mjs");
   const { buildSessionStartOutput, runSessionHook } = mod;
 
-  // Clean / invalid states -> exact empty object {}
-  assert.deepEqual(buildSessionStartOutput(null), {});
-  assert.deepEqual(buildSessionStartOutput({ has_drift: false }), {});
-  assert.deepEqual(
-    runSessionHook({ env: { AGY_LAZY_BIN: path.join(os.tmpdir(), "does-not-exist-agy-lazy") } }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 1, stdout: "", error: new Error("timeout") }),
-    }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 0, stdout: "not-json" }),
-    }),
-    {},
-  );
-  assert.deepEqual(
-    runSessionHook({
-      env: { AGY_LAZY_BIN: process.execPath },
-      spawnFn: () => ({ status: 0, stdout: JSON.stringify({ has_drift: false }) }),
-    }),
-    {},
-  );
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hook-bin-"));
+  try {
+    const fakeBin = path.join(
+      tmpDir,
+      process.platform === "win32" ? "agy-lazy.exe" : "agy-lazy",
+    );
+    await fsp.writeFile(fakeBin, "#!/bin/sh\n", { mode: 0o755 });
+    if (process.platform !== "win32") {
+      await fsp.chmod(fakeBin, 0o755);
+    }
 
-  // Drift detected -> exact Antigravity SessionStart protojson (no unknown top-level keys)
-  const driftOut = runSessionHook({
-    env: { AGY_LAZY_BIN: process.execPath },
-    spawnFn: () => ({
-      status: 0,
-      stdout: JSON.stringify({
-        has_drift: true,
-        unabsorbed_plugins: ["new-plugin"],
-        summary: "plugins: new-plugin",
+    // Clean / invalid states -> exact empty object {}
+    assert.deepEqual(buildSessionStartOutput(null), {});
+    assert.deepEqual(buildSessionStartOutput({ has_drift: false }), {});
+    assert.deepEqual(
+      runSessionHook({ env: { AGY_LAZY_BIN: path.join(os.tmpdir(), "does-not-exist-agy-lazy") } }),
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 1, stdout: "", error: new Error("timeout") }),
       }),
-    }),
-  });
-  assert.deepEqual(Object.keys(driftOut), ["injectSteps"]);
-  assert.equal(driftOut.injectSteps.length, 1);
-  const msg = driftOut.injectSteps[0].systemMessage;
-  assert.match(msg.systemMessage, /plugins: new-plugin/);
-  assert.match(msg.systemMessage, /Do NOT run sync automatically/);
-  assert.match(msg.metadata.user_markdown, /plugins: new-plugin/);
-  assert.match(msg.metadata.user_markdown, /agy-lazy sync --scope global --index/);
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 0, stdout: "not-json" }),
+      }),
+      {},
+    );
+    assert.deepEqual(
+      runSessionHook({
+        env: { AGY_LAZY_BIN: fakeBin },
+        spawnFn: () => ({ status: 0, stdout: JSON.stringify({ has_drift: false }) }),
+      }),
+      {},
+    );
+
+    // Drift detected -> exact Antigravity SessionStart protojson (no unknown top-level keys)
+    const driftOut = runSessionHook({
+      env: { AGY_LAZY_BIN: fakeBin },
+      spawnFn: () => ({
+        status: 0,
+        stdout: JSON.stringify({
+          has_drift: true,
+          unabsorbed_plugins: ["new-plugin"],
+          summary: "plugins: new-plugin",
+        }),
+      }),
+    });
+    assert.deepEqual(Object.keys(driftOut), ["injectSteps"]);
+    assert.equal(driftOut.injectSteps.length, 1);
+    const msg = driftOut.injectSteps[0].systemMessage;
+    assert.match(msg.systemMessage, /plugins: new-plugin/);
+    assert.match(msg.systemMessage, /Do NOT run sync automatically/);
+    assert.match(msg.metadata.user_markdown, /plugins: new-plugin/);
+    assert.match(msg.metadata.user_markdown, /agy-lazy sync --scope global --index/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("agy-lazy-session-hook.mjs exits cleanly within 2s even when stdin pipe stays open", async () => {
@@ -2342,9 +2374,9 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(winTarget), { recursive: true });
     await fsp.mkdir(path.dirname(winOldRc), { recursive: true });
     await fsp.writeFile(winTarget, "fake");
-    await fsp.writeFile(`${winTarget}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
+    await fsp.writeFile(`${winTarget}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`, { mode: 0o644 });
     await fsp.writeFile(winOldRc, "fake");
-    await fsp.writeFile(`${winOldRc}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`);
+    await fsp.writeFile(`${winOldRc}.sha256`, `${sha256Buffer(Buffer.from("fake"))}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary({ LOCALAPPDATA: localAppData }, "win32", tmpDir),
       winTarget,
@@ -2364,7 +2396,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(macBin), { recursive: true });
     await fsp.writeFile(macBin, "#!/bin/sh\n");
     await fsp.chmod(macBin, 0o755);
-    await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
+    await fsp.writeFile(`${macBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
     assert.equal(findCachedLauncherBinary({}, "darwin", macHome), macBin);
 
     // Linux 2-level cache: $XDG_CACHE_HOME/agy-lazy/<tag>/<target>/agy-lazy
@@ -2379,7 +2411,7 @@ test("agy-lazy-session-hook.mjs sorts semver tags descending and resolves 2-leve
     await fsp.mkdir(path.dirname(linuxBin), { recursive: true });
     await fsp.writeFile(linuxBin, "#!/bin/sh\n");
     await fsp.chmod(linuxBin, 0o755);
-    await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`);
+    await fsp.writeFile(`${linuxBin}.sha256`, `${sha256Buffer(Buffer.from("#!/bin/sh\n"))}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary({ XDG_CACHE_HOME: xdgCache }, "linux", tmpDir),
       linuxBin,
@@ -2882,7 +2914,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
     );
 
     // 2. Mismatched .sha256 digest -> rejected
-    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${"0".repeat(64)}\n`);
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${"0".repeat(64)}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
       null,
@@ -2890,7 +2922,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
 
     // 3. Uppercase 64-hex .sha256 -> rejected (requires lowercase 64-hex)
     const upperDigest = sha256Buffer(Buffer.from("unverified-binary")).toUpperCase();
-    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${upperDigest}\n`);
+    await fsp.writeFile(`${missingSidecarBin}.sha256`, `${upperDigest}\n`, { mode: 0o644 });
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
       null,
@@ -2906,6 +2938,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
     await fsp.writeFile(
       `${validOldBin}.sha256`,
       `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+      { mode: 0o644 },
     );
     assert.equal(
       findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
@@ -2929,6 +2962,7 @@ test("agy-lazy-session-hook.mjs rejects cached binary without .sha256 sidecar or
       await fsp.writeFile(
         `${symlinkBin}.sha256`,
         `${sha256Buffer(Buffer.from("trusted-v0.1.2"))}\n`,
+        { mode: 0o644 },
       );
       assert.equal(
         findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
@@ -3168,5 +3202,448 @@ test("HMR rolls back when candidate worker crashes or emits corrupt stdout durin
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
+  }
+});
+
+test("session-hook prefers v<pluginVersion> cached binary over newer SemVer tag and reports version skew", async () => {
+  const {
+    detectVersionSkew,
+    findCachedLauncherBinary,
+    readInstalledPluginVersion,
+    runSessionHook,
+  } = await import("../scripts/agy-lazy-session-hook.mjs");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-hook-pref-"));
+  try {
+    const isWin = process.platform === "win32";
+    const exeName = isWin ? "agy-lazy.exe" : "agy-lazy";
+    const targetTriple = isWin
+      ? "x86_64-pc-windows-msvc"
+      : process.platform === "darwin"
+        ? "aarch64-apple-darwin"
+        : "x86_64-unknown-linux-musl";
+    const cacheEnv = isWin
+      ? { LOCALAPPDATA: path.join(tmpDir, "local"), PATH: "" }
+      : process.platform === "darwin"
+        ? { PATH: "" }
+        : { XDG_CACHE_HOME: path.join(tmpDir, "xdg"), PATH: "" };
+    const cacheRoot = isWin
+      ? path.join(cacheEnv.LOCALAPPDATA, "agy-lazy", "cache")
+      : process.platform === "darwin"
+        ? path.join(tmpDir, "Library", "Caches", "agy-lazy")
+        : path.join(cacheEnv.XDG_CACHE_HOME, "agy-lazy");
+
+    const v020 = path.join(cacheRoot, "v0.2.0", targetTriple, exeName);
+    const v050 = path.join(cacheRoot, "v0.5.0", targetTriple, exeName);
+    for (const [bin, content] of [
+      [v020, "bin-020"],
+      [v050, "bin-050"],
+    ]) {
+      await fsp.mkdir(path.dirname(bin), { recursive: true });
+      await fsp.writeFile(bin, content);
+      if (!isWin) {
+        await fsp.chmod(bin, 0o755);
+      }
+      await fsp.writeFile(`${bin}.sha256`, `${sha256Buffer(Buffer.from(content))}\n`, { mode: 0o644 });
+    }
+
+    // Without preferredVersion, descending SemVer picks v0.5.0.
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir),
+      v050,
+    );
+    // With preferredVersion 0.2.0, v0.2.0 is chosen first over v0.5.0.
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir, {
+        preferredVersion: "0.2.0",
+      }),
+      v020,
+    );
+    // When preferredVersion is missing from cache, falls back to descending SemVer (v0.5.0).
+    assert.equal(
+      findCachedLauncherBinary(cacheEnv, process.platform, tmpDir, {
+        preferredVersion: "0.3.0",
+      }),
+      v050,
+    );
+
+    // detectVersionSkew reports skew only when cached tag != plugin version.
+    assert.equal(
+      detectVersionSkew(v020, "0.2.0", {
+        env: cacheEnv,
+        platform: process.platform,
+        homeDir: tmpDir,
+      }),
+      null,
+    );
+    const skew = detectVersionSkew(v050, "0.3.0", {
+      env: cacheEnv,
+      platform: process.platform,
+      homeDir: tmpDir,
+    });
+    assert.match(skew, /v0\.5\.0.*v0\.3\.0/);
+
+    // runSessionHook reads manifestCandidates, prefers v0.2.0, and includes skew note when skewed.
+    const manifestPath = path.join(tmpDir, "plugin.json");
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.2.0" }));
+    assert.equal(readInstalledPluginVersion([manifestPath]), "0.2.0");
+
+    const seenBins = [];
+    const matchedOut = runSessionHook({
+      env: cacheEnv,
+      platform: process.platform,
+      homeDir: tmpDir,
+      manifestCandidates: [manifestPath],
+      spawnFn: (bin) => {
+        seenBins.push(bin);
+        return {
+          status: 0,
+          stdout: JSON.stringify({ has_drift: true, summary: "1 plugin(s)" }),
+        };
+      },
+    });
+    assert.deepEqual(seenBins, [v020]);
+    assert.doesNotMatch(
+      matchedOut.injectSteps[0].systemMessage.systemMessage,
+      /differs from installed plugin/,
+    );
+
+    // Update plugin.json to 0.3.0 (not in cache) -> falls back to v0.5.0 and includes skew note.
+    await fsp.writeFile(manifestPath, JSON.stringify({ version: "0.3.0" }));
+    const skewBins = [];
+    const skewOut = runSessionHook({
+      env: cacheEnv,
+      platform: process.platform,
+      homeDir: tmpDir,
+      manifestCandidates: [manifestPath],
+      spawnFn: (bin) => {
+        skewBins.push(bin);
+        return {
+          status: 0,
+          stdout: JSON.stringify({ has_drift: true, summary: "1 plugin(s)" }),
+        };
+      },
+    });
+    assert.deepEqual(skewBins, [v050]);
+    assert.deepEqual(Object.keys(skewOut), ["injectSteps"]);
+    assert.match(
+      skewOut.injectSteps[0].systemMessage.systemMessage,
+      /cached binary v0\.5\.0 differs from installed plugin v0\.3\.0/,
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AGY_LAZY_BASE_URL accepts https:// and rejects http://, credentials, and fragments", async () => {
+  const win = resolveTarget({ platform: "win32", arch: "x64" });
+  const custom = buildReleaseAsset("0.3.0", win, {
+    env: { AGY_LAZY_BASE_URL: "https://mirror.example.com/releases/" },
+  });
+  assert.equal(
+    custom.archiveUrl,
+    "https://mirror.example.com/releases/v0.3.0/agy-lazy-v0.3.0-x86_64-pc-windows-msvc.zip",
+  );
+  assert.equal(
+    custom.checksumsUrl,
+    "https://mirror.example.com/releases/v0.3.0/SHA256SUMS",
+  );
+
+  for (const bad of [
+    "http://mirror.example.com/releases",
+    "https://user:pass@mirror.example.com/releases",
+    "https://mirror.example.com/releases#frag",
+    "https://mirror.example.com/releases?token=1",
+    "   ",
+  ]) {
+    assert.throws(
+      () => resolveReleaseBaseUrl({ env: { AGY_LAZY_BASE_URL: bad } }),
+      /AGY_LAZY_BASE_URL/,
+    );
+    assert.throws(
+      () =>
+        buildReleaseAsset("0.3.0", win, { env: { AGY_LAZY_BASE_URL: bad } }),
+      /AGY_LAZY_BASE_URL/,
+    );
+  }
+
+  let fetchCalls = 0;
+  await assert.rejects(
+    () =>
+      ensureBinary({
+        env: { AGY_LAZY_BASE_URL: "http://insecure.example.com/dl" },
+        version: "0.3.0",
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response("ok", { status: 200 });
+        },
+      }),
+    /AGY_LAZY_BASE_URL must use https:\/\//,
+  );
+  assert.equal(fetchCalls, 0);
+});
+
+test("fetchHttpsWithManualRedirects retries transient 503 -> 200 with exponential backoff", async () => {
+  for (const fn of [
+    fetchHttpsWithManualRedirects,
+    wrapperFetchHttpsWithManualRedirects,
+  ]) {
+    let attempts = 0;
+    let cancelledBodies = 0;
+    const timestamps = [];
+    const res = await fn("https://example.com/retry.txt", {
+      fetchImpl: async () => {
+        attempts += 1;
+        timestamps.push(Date.now());
+        if (attempts <= 2) {
+          return {
+            ok: false,
+            status: 503,
+            type: "basic",
+            headers: new Headers(),
+            body: {
+              async cancel() {
+                cancelledBodies += 1;
+              },
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          headers: new Headers(),
+          text: async () => "recovered",
+        };
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "recovered");
+    assert.equal(attempts, 3);
+    assert.equal(cancelledBodies, 2);
+    // Default backoff: 250ms then 500ms (>= 600ms total elapsed across 2 retries).
+    assert.ok(timestamps[2] - timestamps[0] >= 550);
+
+    // Exhausted 503 returns final 503 without extra retries.
+    let exhaustedCalls = 0;
+    const res503 = await fn("https://example.com/down", {
+      retryBaseDelayMs: 5,
+      fetchImpl: async () => {
+        exhaustedCalls += 1;
+        return { ok: false, status: 503, type: "basic", headers: new Headers() };
+      },
+    });
+    assert.equal(res503.status, 503);
+    assert.equal(exhaustedCalls, 3);
+
+    // 404 is not retried.
+    let notFoundCalls = 0;
+    const res404 = await fn("https://example.com/missing", {
+      retryBaseDelayMs: 5,
+      fetchImpl: async () => {
+        notFoundCalls += 1;
+        return { ok: false, status: 404, type: "basic", headers: new Headers() };
+      },
+    });
+    assert.equal(res404.status, 404);
+    assert.equal(notFoundCalls, 1);
+
+    // Transient network error retries and recovers.
+    let netAttempts = 0;
+    const resNet = await fn("https://example.com/net", {
+      retryBaseDelayMs: 5,
+      fetchImpl: async () => {
+        netAttempts += 1;
+        if (netAttempts === 1) {
+          throw new TypeError("fetch failed");
+        }
+        return { ok: true, status: 200, type: "basic", headers: new Headers() };
+      },
+    });
+    assert.equal(resNet.status, 200);
+    assert.equal(netAttempts, 2);
+  }
+});
+
+test("install.ps1 supports -AddToPath, ARM64 mapping, -BaseUrl HTTPS validation, and offline -ArchivePath install", async () => {
+  const ps1Path = path.join(repoRoot, "wrappers", "shell", "install.ps1");
+  const ps1Src = await fsp.readFile(ps1Path, "utf8");
+  assert.match(ps1Src, /\[switch\]\$AddToPath/);
+  assert.match(ps1Src, /Architecture\]::Arm64[\s\S]*aarch64-pc-windows-msvc/);
+  assert.match(ps1Src, /HTTPS_PROXY/);
+  assert.match(ps1Src, /HTTP_PROXY/);
+
+  if (process.platform !== "win32") {
+    return;
+  }
+
+  const psExe =
+    spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
+      encoding: "utf8",
+    }).status === 0
+      ? "pwsh"
+      : "powershell.exe";
+
+  // 1. Validate parameter binding syntax including -AddToPath, -BaseUrl, -ArchivePath, -Sha256SumsPath, -Proxy.
+  const paramCheck = spawnSync(
+    psExe,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `$cmd = Get-Command '${ps1Path.replaceAll("'", "''")}'; ($cmd.Parameters.Keys -join ',')`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(paramCheck.status, 0, paramCheck.stderr);
+  for (const name of ["AddToPath", "BaseUrl", "ArchivePath", "Sha256SumsPath", "Proxy"]) {
+    assert.match(paramCheck.stdout, new RegExp(`\\b${name}\\b`));
+  }
+
+  // 2. Reject non-HTTPS -BaseUrl.
+  const badBaseUrl = spawnSync(
+    psExe,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-File",
+      ps1Path,
+      "-BaseUrl",
+      "http://insecure.example.com/releases",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.notEqual(badBaseUrl.status, 0);
+  assert.match(badBaseUrl.stderr + badBaseUrl.stdout, /https:\/\//i);
+
+  // 3. Offline install via -ArchivePath + -Sha256SumsPath without network.
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-ps1-offline-"));
+  try {
+    const version = "0.3.0";
+    const archMap = { x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc" };
+    const target = archMap[process.arch];
+    assert.ok(target, `unexpected test arch ${process.arch}`);
+    const dirName = `agy-lazy-v${version}-${target}`;
+    const archiveName = `${dirName}.zip`;
+    const stageRoot = path.join(tmpDir, "stage");
+    const stageDir = path.join(stageRoot, dirName);
+    await fsp.mkdir(stageDir, { recursive: true });
+    await fsp.writeFile(path.join(stageDir, "agy-lazy.exe"), "offline-ps1-binary");
+
+    const archivePath = path.join(tmpDir, archiveName);
+    const tarRes = spawnSync(
+      "tar",
+      ["-a", "-cf", archivePath, "-C", stageRoot, dirName],
+      { encoding: "utf8" },
+    );
+    assert.equal(tarRes.status, 0, tarRes.stderr);
+
+    const archiveBytes = await fsp.readFile(archivePath);
+    const sumsPath = path.join(tmpDir, "SHA256SUMS");
+    await fsp.writeFile(sumsPath, `${sha256Buffer(archiveBytes)}  ${archiveName}\n`);
+
+    const installDir = path.join(tmpDir, "install-bin");
+    const offlineRun = spawnSync(
+      psExe,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        ps1Path,
+        "-Version",
+        version,
+        "-InstallDir",
+        installDir,
+        "-ArchivePath",
+        archivePath,
+        "-Sha256SumsPath",
+        sumsPath,
+        "-NoPluginUpdate",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(offlineRun.status, 0, offlineRun.stderr || offlineRun.stdout);
+    assert.equal(
+      await fsp.readFile(path.join(installDir, "agy-lazy.exe"), "utf8"),
+      "offline-ps1-binary",
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("install.sh supports AGY_LAZY_BASE_URL HTTPS check, AGY_LAZY_ARCHIVE_PATH offline install, and aarch64 musl/gnu", async () => {
+  const shPath = path.join(repoRoot, "wrappers", "shell", "install.sh");
+  const shSrc = await fsp.readFile(shPath, "utf8");
+  assert.match(shSrc, /AGY_LAZY_BASE_URL/);
+  assert.match(shSrc, /AGY_LAZY_ARCHIVE_PATH/);
+  assert.match(shSrc, /AGY_LAZY_SHA256SUMS_PATH/);
+  assert.match(shSrc, /validate_https_url/);
+  assert.match(shSrc, /Linux:aarch64\|Linux:arm64[\s\S]*gnu\) target="aarch64-unknown-linux-gnu"[\s\S]*musl\) target="aarch64-unknown-linux-musl"/);
+
+  if (process.platform === "win32") {
+    return;
+  }
+
+  // On POSIX, execute install.sh directly to verify HTTPS check, aarch64 musl/gnu, and offline install.
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-sh-offline-"));
+  try {
+    const badBase = spawnSync("sh", [shPath], {
+      env: { ...process.env, AGY_LAZY_BASE_URL: "http://insecure.example.com" },
+      encoding: "utf8",
+    });
+    assert.notEqual(badBase.status, 0);
+    assert.match(badBase.stderr, /must use https:\/\//);
+
+    const stubBin = path.join(tmpDir, "stub-bin");
+    await fsp.mkdir(stubBin, { recursive: true });
+    const unameStub = path.join(stubBin, "uname");
+    await fsp.writeFile(
+      unameStub,
+      '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; elif [ "$1" = "-m" ]; then echo aarch64; fi\n',
+    );
+    await fsp.chmod(unameStub, 0o755);
+
+    const version = "0.3.0";
+    const dirName = `agy-lazy-v${version}-aarch64-unknown-linux-musl`;
+    const archiveName = `${dirName}.tar.gz`;
+    const stageRoot = path.join(tmpDir, "stage");
+    const stageDir = path.join(stageRoot, dirName);
+    await fsp.mkdir(stageDir, { recursive: true });
+    await fsp.writeFile(path.join(stageDir, "agy-lazy"), "#!/bin/sh\necho ok\n");
+
+    const archivePath = path.join(tmpDir, archiveName);
+    const tarRes = spawnSync(
+      "tar",
+      ["-czf", archivePath, "-C", stageRoot, dirName],
+      { encoding: "utf8" },
+    );
+    assert.equal(tarRes.status, 0, tarRes.stderr);
+
+    const sumsPath = path.join(tmpDir, "SHA256SUMS");
+    const archiveBytes = await fsp.readFile(archivePath);
+    await fsp.writeFile(sumsPath, `${sha256Buffer(archiveBytes)}  ${archiveName}\n`);
+
+    const installDir = path.join(tmpDir, "out-bin");
+    const okRun = spawnSync("sh", [shPath], {
+      env: {
+        ...process.env,
+        PATH: `${stubBin}:${process.env.PATH || ""}`,
+        AGY_LAZY_VERSION: version,
+        AGY_LAZY_LIBC: "musl",
+        AGY_LAZY_INSTALL_DIR: installDir,
+        AGY_LAZY_ARCHIVE_PATH: archivePath,
+        AGY_LAZY_SHA256SUMS_PATH: sumsPath,
+        AGY_LAZY_NO_PLUGIN_UPDATE: "1",
+      },
+      encoding: "utf8",
+    });
+    assert.equal(okRun.status, 0, okRun.stderr || okRun.stdout);
+    assert.equal(
+      await fsp.readFile(path.join(installDir, "agy-lazy"), "utf8"),
+      "#!/bin/sh\necho ok\n",
+    );
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });

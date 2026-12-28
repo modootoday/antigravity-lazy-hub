@@ -18,6 +18,33 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_TIMEOUT_MS = 3500;
 const MAX_DETAIL_CHARS = 200;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const PLUGIN_VERSION_RE = /^\d+\.\d+\.\d+(-rc\.\d+)?$/;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_MANIFEST_CANDIDATES = [
+  path.resolve(__dirname, "..", ".antigravity-plugin", "plugin.json"),
+  path.resolve(__dirname, "..", "plugin.json"),
+];
+
+export function readInstalledPluginVersion(
+  manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
+) {
+  for (const candidate of manifestCandidates) {
+    try {
+      const text = fs.readFileSync(candidate, "utf8");
+      const parsed = JSON.parse(text);
+      if (
+        parsed &&
+        typeof parsed.version === "string" &&
+        PLUGIN_VERSION_RE.test(parsed.version.trim())
+      ) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Fail open on missing or malformed plugin.json.
+    }
+  }
+  return null;
+}
 
 function isTrustedRegularFile(filePath, platform = process.platform) {
   const stat = fs.lstatSync(filePath);
@@ -146,22 +173,34 @@ export function compareVersionTagsDesc(a, b) {
   return Number(mb[4]) - Number(ma[4]);
 }
 
-export function findCachedLauncherBinary(env, platform, homeDir) {
-  let cacheRoot;
+function getCacheRoot(
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+) {
   if (platform === "win32") {
-    cacheRoot = path.join(
+    return path.join(
       env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
       "agy-lazy",
       "cache",
     );
-  } else if (platform === "darwin") {
-    cacheRoot = path.join(homeDir, "Library", "Caches", "agy-lazy");
-  } else {
-    cacheRoot = path.join(
-      env.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
-      "agy-lazy",
-    );
   }
+  if (platform === "darwin") {
+    return path.join(homeDir, "Library", "Caches", "agy-lazy");
+  }
+  return path.join(
+    env.XDG_CACHE_HOME || path.join(homeDir, ".cache"),
+    "agy-lazy",
+  );
+}
+
+export function findCachedLauncherBinary(
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  { preferredVersion = null } = {},
+) {
+  const cacheRoot = getCacheRoot(env, platform, homeDir);
   const exeName = platform === "win32" ? "agy-lazy.exe" : "agy-lazy";
   let versionEntries;
   try {
@@ -169,7 +208,23 @@ export function findCachedLauncherBinary(env, platform, homeDir) {
   } catch {
     return null;
   }
-  versionEntries.sort((a, b) => compareVersionTagsDesc(a.name, b.name));
+  const rawPreferred =
+    typeof preferredVersion === "string" ? preferredVersion.trim() : "";
+  const preferredTag = rawPreferred
+    ? rawPreferred.startsWith("v")
+      ? rawPreferred
+      : `v${rawPreferred}`
+    : null;
+  versionEntries.sort((a, b) => {
+    if (preferredTag) {
+      const aPref = a.name === preferredTag;
+      const bPref = b.name === preferredTag;
+      if (aPref !== bPref) {
+        return aPref ? -1 : 1;
+      }
+    }
+    return compareVersionTagsDesc(a.name, b.name);
+  });
   for (const versionEntry of versionEntries) {
     if (!versionEntry.isDirectory()) {
       continue;
@@ -195,10 +250,43 @@ export function findCachedLauncherBinary(env, platform, homeDir) {
   return null;
 }
 
+export function detectVersionSkew(
+  binPath,
+  pluginVersion,
+  { env = process.env, platform = process.platform, homeDir = os.homedir() } = {},
+) {
+  if (!binPath || typeof pluginVersion !== "string" || !pluginVersion.trim()) {
+    return null;
+  }
+  const cleanPluginVer = pluginVersion.trim().replace(/^v/, "");
+  if (!PLUGIN_VERSION_RE.test(cleanPluginVer)) {
+    return null;
+  }
+  const expectedTag = `v${cleanPluginVer}`;
+  const cacheRoot = path.resolve(getCacheRoot(env, platform, homeDir));
+  const resolvedBin = path.resolve(binPath);
+  const rel = path.relative(cacheRoot, resolvedBin);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  const parts = rel.split(path.sep);
+  if (parts.length !== 3) {
+    return null;
+  }
+  const cachedTag = parts[0];
+  if (!SEMVER_TAG_RE.test(cachedTag) || cachedTag === expectedTag) {
+    return null;
+  }
+  return sanitizeDetail(
+    `cached binary ${cachedTag} differs from installed plugin ${expectedTag}`,
+  );
+}
+
 export function resolveBinaryPath(
   env = process.env,
   platform = process.platform,
   homeDir = os.homedir(),
+  { preferredVersion = null } = {},
 ) {
   const explicit = (env.AGY_LAZY_BIN || "").trim();
   if (explicit) {
@@ -226,7 +314,9 @@ export function resolveBinaryPath(
     return fallback;
   }
 
-  const cached = findCachedLauncherBinary(env, platform, homeDir);
+  const cached = findCachedLauncherBinary(env, platform, homeDir, {
+    preferredVersion,
+  });
   if (cached) {
     return cached;
   }
@@ -298,16 +388,20 @@ function summarizeDrift(status) {
   return sanitizeDetail(joined);
 }
 
-export function buildSessionStartOutput(status) {
+export function buildSessionStartOutput(status, { skewNote = null } = {}) {
   if (!status || typeof status !== "object" || status.has_drift !== true) {
     return {};
   }
   const detail = summarizeDrift(status);
+  const safeSkew =
+    typeof skewNote === "string" && skewNote.trim().length > 0
+      ? ` Note: ${sanitizeDetail(skewNote)}.`
+      : "";
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: `[agy-lazy] Unabsorbed external plugins/skills detected (${detail}). Do NOT run sync automatically; inform the user only if relevant, and if the user asks to absorb/sync them, run \`agy-lazy sync --scope global --index\`.`,
+          systemMessage: `[agy-lazy] Unabsorbed external plugins/skills detected (${detail}).${safeSkew} Do NOT run sync automatically; inform the user only if relevant, and if the user asks to absorb/sync them, run \`agy-lazy sync --scope global --index\`.`,
           metadata: {
             user_markdown: `**[agy-lazy]** 새 외부 플러그인/스킬이 감지되었습니다 (${detail}). 흡수하려면 \`agy-lazy로 흡수해줘\`라고 요청하거나 \`agy-lazy sync --scope global --index\`를 실행하세요.`,
           },
@@ -323,11 +417,24 @@ export function runSessionHook({
   homeDir = os.homedir(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   spawnFn = spawnSync,
+  manifestCandidates = PLUGIN_MANIFEST_CANDIDATES,
+  preferredVersion,
 } = {}) {
-  const binPath = resolveBinaryPath(env, platform, homeDir);
+  const pluginVersion =
+    preferredVersion !== undefined
+      ? preferredVersion
+      : readInstalledPluginVersion(manifestCandidates);
+  const binPath = resolveBinaryPath(env, platform, homeDir, {
+    preferredVersion: pluginVersion,
+  });
   if (!binPath) {
     return {};
   }
+  const skewNote = detectVersionSkew(binPath, pluginVersion, {
+    env,
+    platform,
+    homeDir,
+  });
 
   let res;
   try {
@@ -375,7 +482,7 @@ export function runSessionHook({
     return {};
   }
 
-  return buildSessionStartOutput(parsed);
+  return buildSessionStartOutput(parsed, { skewNote });
 }
 
 function canonicalModulePath(p) {

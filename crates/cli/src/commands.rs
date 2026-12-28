@@ -1,8 +1,8 @@
 use crate::runtime::{
     build_policy_engine, default_global_config_dir, default_global_config_path,
-    default_workspace_config_path, is_self_server, load_and_validate_config,
-    load_single_config_file, resolve_oauth_auth_dir, resolve_telemetry_path_for_scope, AppRuntime,
-    DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL, DEFAULT_OFFLOAD_REL,
+    default_workspace_config_path, load_and_validate_config, load_single_config_file,
+    resolve_oauth_auth_dir, resolve_telemetry_path_for_scope, AppRuntime, DEFAULT_CACHE_REL,
+    DEFAULT_CONFIG_ROOT_REL, DEFAULT_OFFLOAD_REL,
 };
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, AuthServerStatus, CatalogItem,
@@ -17,11 +17,11 @@ use agy_lazy_discovery::{
     cache_entry_key, cache_scope_for_source, current_unix_ms, detect_workspace_markers,
     discover_direct_skill_dirs, discover_direct_skill_links, discover_plugin_mcp_proxy_targets,
     discover_plugin_rule_demote_targets, discover_plugin_skill_vault_targets,
-    is_plugin_manifest_disabled, load_agy_plugin_metadata, measure_plugin_rules_bytes,
-    measure_plugin_rules_files, measure_rule_file_effective_bytes, parse_mcp_config_detailed,
-    parse_skill_markdown, prune_orphaned_cache_files, read_disabled_plugins_from_config,
-    scan_plugin_capabilities, CacheLookup, SchemaCache, ServerHealthStore, INDEX_STAMP_FILENAME,
-    PLUGIN_MCP_CONFIG_CANDIDATES, SERVER_HEALTH_FILENAME,
+    is_plugin_manifest_disabled, is_self_server, load_agy_plugin_metadata,
+    measure_plugin_rules_bytes, measure_plugin_rules_files, measure_rule_file_effective_bytes,
+    parse_mcp_config_detailed, parse_skill_markdown, prune_orphaned_cache_files,
+    read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
+    ServerHealthStore, INDEX_STAMP_FILENAME, PLUGIN_MCP_CONFIG_CANDIDATES, SERVER_HEALTH_FILENAME,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions, OAuthBroker};
 use agy_lazy_telemetry::{
@@ -1226,6 +1226,61 @@ pub fn run_doctor(
         all_ok = false;
     }
     checks.push(telemetry_check);
+
+    // 7. Installed Antigravity plugin version skew check against current CLI binary version.
+    let global_config_root = if scope == ProjectionScope::Global {
+        Some(config_root.clone())
+    } else {
+        default_global_config_dir()
+    };
+    let skew_check = match global_config_root
+        .as_deref()
+        .map(|root| root.join("plugins").join("agy-lazy"))
+        .map(|plugin_dir| crate::upgrade::read_installed_plugin_version(&plugin_dir))
+    {
+        None | Some(Ok(None)) => json!({
+            "name": "plugin_version_skew",
+            "ok": true,
+            "binary_version": version,
+            "plugin_version": null,
+            "skew_detected": false
+        }),
+        Some(Ok(Some(plugin_version))) => {
+            let skew_detected = plugin_version != version;
+            if skew_detected {
+                all_ok = false;
+                json!({
+                    "name": "plugin_version_skew",
+                    "ok": false,
+                    "binary_version": version,
+                    "plugin_version": plugin_version,
+                    "skew_detected": true,
+                    "hint": "run 'agy-lazy upgrade' to align binary and plugin versions"
+                })
+            } else {
+                json!({
+                    "name": "plugin_version_skew",
+                    "ok": true,
+                    "binary_version": version,
+                    "plugin_version": plugin_version,
+                    "skew_detected": false
+                })
+            }
+        }
+        Some(Err(err)) => {
+            all_ok = false;
+            json!({
+                "name": "plugin_version_skew",
+                "ok": false,
+                "binary_version": version,
+                "plugin_version": null,
+                "skew_detected": true,
+                "error": err,
+                "hint": "run 'agy-lazy upgrade' to align binary and plugin versions"
+            })
+        }
+    };
+    checks.push(skew_check);
 
     json!({
         "ok": all_ok,
@@ -2742,5 +2797,92 @@ mod tests {
             let err = sweep_offload_dir(&link_offload, 24, 1_048_576, false).unwrap_err();
             assert_eq!(err.code, ErrorCode::PolicyDenied);
         }
+    }
+
+    #[test]
+    fn run_doctor_reports_plugin_version_skew() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&global_root).unwrap();
+
+        let find_skew = |report: &Value| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "plugin_version_skew")
+                .unwrap()
+                .clone()
+        };
+
+        // 1. Plugin not installed -> ok: true, plugin_version: null, skew_detected: false.
+        let r_absent = run_doctor(
+            ws.clone(),
+            None,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+        );
+        let c_absent = find_skew(&r_absent);
+        assert_eq!(r_absent["ok"], json!(true));
+        assert_eq!(c_absent["ok"], json!(true));
+        assert_eq!(c_absent["binary_version"], json!(env!("CARGO_PKG_VERSION")));
+        assert!(c_absent["plugin_version"].is_null());
+        assert_eq!(c_absent["skew_detected"], json!(false));
+
+        // 2. Plugin matching binary version -> ok: true, skew_detected: false.
+        let manifest_dir = global_root
+            .join("plugins")
+            .join("agy-lazy")
+            .join(".antigravity-plugin");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            serde_json::to_vec(&json!({ "version": env!("CARGO_PKG_VERSION") })).unwrap(),
+        )
+        .unwrap();
+        let r_match = run_doctor(
+            ws.clone(),
+            None,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+        );
+        let c_match = find_skew(&r_match);
+        assert_eq!(r_match["ok"], json!(true));
+        assert_eq!(c_match["ok"], json!(true));
+        assert_eq!(c_match["plugin_version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(c_match["skew_detected"], json!(false));
+
+        // 3. Plugin mismatched -> ok: false, skew_detected: true, hint present.
+        fs::write(manifest_dir.join("plugin.json"), r#"{"version":"0.0.1"}"#).unwrap();
+        let r_skew = run_doctor(
+            ws.clone(),
+            None,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+        );
+        let c_skew = find_skew(&r_skew);
+        assert_eq!(r_skew["ok"], json!(false));
+        assert_eq!(c_skew["ok"], json!(false));
+        assert_eq!(c_skew["plugin_version"], json!("0.0.1"));
+        assert_eq!(c_skew["skew_detected"], json!(true));
+        assert_eq!(
+            c_skew["hint"],
+            json!("run 'agy-lazy upgrade' to align binary and plugin versions")
+        );
+
+        // 4. Malformed plugin.json -> ok: false, skew_detected: true, hint present.
+        fs::write(manifest_dir.join("plugin.json"), b"{bad").unwrap();
+        let r_bad = run_doctor(ws, None, ProjectionScope::Global, Some(global_root));
+        let c_bad = find_skew(&r_bad);
+        assert_eq!(r_bad["ok"], json!(false));
+        assert_eq!(c_bad["ok"], json!(false));
+        assert!(c_bad["plugin_version"].is_null());
+        assert_eq!(c_bad["skew_detected"], json!(true));
+        assert_eq!(
+            c_bad["hint"],
+            json!("run 'agy-lazy upgrade' to align binary and plugin versions")
+        );
     }
 }

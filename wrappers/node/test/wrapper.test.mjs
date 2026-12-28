@@ -15,10 +15,12 @@ import {
 import {
   RELEASE_BASE_URL,
   buildReleaseAsset,
+  resolveReleaseBaseUrl,
   resolveTarget,
 } from "../lib/platform.mjs";
 import {
   ensureBinary,
+  fetchHttpsWithManualRedirects,
   installStagedBinary,
   isTrustedRegularStat,
 } from "../bin/agy-lazy.mjs";
@@ -28,7 +30,7 @@ const nodeWrapperRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(nodeWrapperRoot, "..", "..");
 const binEntry = path.join(nodeWrapperRoot, "bin", "agy-lazy.mjs");
 
-test("resolveTarget maps all 6 release targets accurately", () => {
+test("resolveTarget maps all 8 release targets accurately", () => {
   const cases = [
     {
       input: { platform: "linux", arch: "x64" },
@@ -47,6 +49,20 @@ test("resolveTarget maps all 6 release targets accurately", () => {
     {
       input: { platform: "linux", arch: "arm64" },
       target: "aarch64-unknown-linux-gnu",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "linux", arch: "arm64", libc: "gnu" },
+      target: "aarch64-unknown-linux-gnu",
+      archiveExt: ".tar.gz",
+      binaryName: "agy-lazy",
+      isWindows: false,
+    },
+    {
+      input: { platform: "linux", arch: "arm64", libc: "musl" },
+      target: "aarch64-unknown-linux-musl",
       archiveExt: ".tar.gz",
       binaryName: "agy-lazy",
       isWindows: false,
@@ -72,6 +88,13 @@ test("resolveTarget maps all 6 release targets accurately", () => {
       binaryName: "agy-lazy.exe",
       isWindows: true,
     },
+    {
+      input: { platform: "win32", arch: "arm64" },
+      target: "aarch64-pc-windows-msvc",
+      archiveExt: ".zip",
+      binaryName: "agy-lazy.exe",
+      isWindows: true,
+    },
   ];
 
   for (const c of cases) {
@@ -86,10 +109,6 @@ test("resolveTarget maps all 6 release targets accurately", () => {
 
 test("resolveTarget fails closed on unsupported platforms or invalid libc", () => {
   assert.throws(
-    () => resolveTarget({ platform: "win32", arch: "arm64" }),
-    /Unsupported platform\/arch/,
-  );
-  assert.throws(
     () => resolveTarget({ platform: "freebsd", arch: "x64" }),
     /Unsupported platform\/arch/,
   );
@@ -100,6 +119,10 @@ test("resolveTarget fails closed on unsupported platforms or invalid libc", () =
   assert.throws(
     () => resolveTarget({ platform: "linux", arch: "x64", libc: "uclibc" }),
     /Unsupported Linux x64 libc/,
+  );
+  assert.throws(
+    () => resolveTarget({ platform: "linux", arch: "arm64", libc: "uclibc" }),
+    /Unsupported Linux arm64 libc/,
   );
 });
 
@@ -191,6 +214,18 @@ test("verifyArchiveChecksum accepts matching digest and fails closed on mismatch
 test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when missing", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-lazy-bin-"));
   try {
+    let binOverride = process.execPath;
+    if (process.platform !== "win32") {
+      // GitHub Actions Linux runners may install /usr/local/bin/node with group-write (0o020).
+      const shimPath = path.join(tmpDir, "node-shim.sh");
+      const escapedExec = process.execPath.replaceAll("'", "'\\''");
+      await fsp.writeFile(shimPath, `#!/bin/sh\nexec '${escapedExec}' "$@"\n`, {
+        mode: 0o755,
+      });
+      await fsp.chmod(shimPath, 0o755);
+      binOverride = shimPath;
+    }
+
     const childCode = [
       'import fs from "node:fs";',
       'const input = fs.readFileSync(0, "utf8").trim();',
@@ -204,7 +239,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [binEntry, "--input-type=module", "-e", childCode, "--", "serve", "--check"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "hello\n",
         encoding: "utf8",
       },
@@ -217,7 +252,7 @@ test("AGY_LAZY_BIN forwards stdio, argv, and exit code and fails closed when mis
       process.execPath,
       [binEntry, "--input-type=module", "-e", childCode, "--", "--fail"],
       {
-        env: { ...process.env, AGY_LAZY_BIN: process.execPath },
+        env: { ...process.env, AGY_LAZY_BIN: binOverride },
         input: "boom\n",
         encoding: "utf8",
       },
@@ -459,4 +494,70 @@ test("wrapper isTrustedRegularStat(stat, platform) checks 0o022 mode bits regard
   assert.equal(isTrustedRegularStat(regularGroupWritable, "darwin"), false);
   assert.equal(isTrustedRegularStat(regularGroupWritable, "win32"), true);
   assert.equal(isTrustedRegularStat(symlinkStat, "linux"), false);
+});
+
+test("wrapper AGY_LAZY_BASE_URL accepts https:// and rejects http://, credentials, and fragments", async () => {
+  const win = resolveTarget({ platform: "win32", arch: "arm64" });
+  const asset = buildReleaseAsset("0.3.0", win, {
+    env: { AGY_LAZY_BASE_URL: "https://cdn.example.com/agy/" },
+  });
+  assert.equal(
+    asset.archiveUrl,
+    "https://cdn.example.com/agy/v0.3.0/agy-lazy-v0.3.0-aarch64-pc-windows-msvc.zip",
+  );
+
+  for (const bad of [
+    "http://cdn.example.com/agy",
+    "https://user@cdn.example.com/agy",
+    "https://cdn.example.com/agy#section",
+  ]) {
+    assert.throws(
+      () => resolveReleaseBaseUrl({ env: { AGY_LAZY_BASE_URL: bad } }),
+      /AGY_LAZY_BASE_URL/,
+    );
+  }
+
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      ensureBinary({
+        env: { AGY_LAZY_BASE_URL: "http://cdn.example.com/agy" },
+        version: "0.3.0",
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response("ok", { status: 200 });
+        },
+      }),
+    /AGY_LAZY_BASE_URL must use https:\/\//,
+  );
+  assert.equal(calls, 0);
+});
+
+test("wrapper fetchHttpsWithManualRedirects retries transient 503 -> 200", async () => {
+  let attempts = 0;
+  const res = await fetchHttpsWithManualRedirects("https://example.com/bin", {
+    retryBaseDelayMs: 5,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        return {
+          ok: false,
+          status: 503,
+          type: "basic",
+          headers: new Headers(),
+          body: { async cancel() {} },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: new Headers(),
+        text: async () => "ok",
+      };
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "ok");
+  assert.equal(attempts, 3);
 });

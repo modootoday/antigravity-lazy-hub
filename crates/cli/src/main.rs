@@ -11,6 +11,7 @@ mod mcp_server;
 mod plugin_cmd;
 mod runtime;
 mod trust;
+mod upgrade;
 
 use agy_lazy_contracts::{
     AgyLazyError, ErrorCode, LazyFindKind, ProjectionScope, DEFAULT_CALL_TIMEOUT_MS,
@@ -269,6 +270,28 @@ enum Command {
         #[arg(long, conflicts_with = "revoke")]
         list: bool,
     },
+
+    /// Check for updates or upgrade the `agy-lazy` CLI binary and Antigravity plugin in-place.
+    Upgrade {
+        /// Target SemVer version (`X.Y.Z` or `X.Y.Z-rc.N`). Fetches latest release when omitted.
+        #[arg(long)]
+        version: Option<String>,
+        /// Check for updates and plugin version skew without mutating any files.
+        #[arg(long)]
+        check: bool,
+        /// Skip updating the in-place Antigravity plugin bundle.
+        #[arg(long)]
+        no_plugin_update: bool,
+        /// Override release download base URL (must use `https://`).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Override CLI binary installation directory.
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Override Antigravity plugin directory.
+        #[arg(long)]
+        plugin_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -429,19 +452,6 @@ fn is_inside_self_plugin_dir(dir: &Path) -> bool {
     is_inside_self_plugin_dir_impl(dir, cfg!(windows))
 }
 
-fn resolve_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let keys = ["USERPROFILE", "HOME"];
-    #[cfg(not(windows))]
-    let keys = ["HOME", "USERPROFILE"];
-
-    keys.iter()
-        .filter_map(std::env::var_os)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .next()
-}
-
 async fn run(cli: Cli) -> Result<(), AgyLazyError> {
     let workspace = match cli.workspace {
         Some(path) => path,
@@ -453,7 +463,7 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 )
             })?;
             if matches!(cli.command, Command::Serve) && is_inside_self_plugin_dir(&cwd) {
-                if let Some(home) = resolve_home_dir() {
+                if let Some(home) = agy_lazy_discovery::resolve_home_dir() {
                     let _ = std::env::set_current_dir(&home);
                     home
                 } else {
@@ -732,6 +742,29 @@ async fn run(cli: Cli) -> Result<(), AgyLazyError> {
                 }
             };
             commands::write_json_stdout(&report)
+        }
+        Command::Upgrade {
+            version,
+            check,
+            no_plugin_update,
+            base_url,
+            install_dir,
+            plugin_dir,
+        } => {
+            let opts = upgrade::UpgradeOptions {
+                version,
+                no_plugin_update,
+                base_url,
+                install_dir,
+                plugin_dir,
+            };
+            if check {
+                let report = upgrade::run_upgrade_check(&opts).await?;
+                commands::write_json_stdout(&report)
+            } else {
+                let report = upgrade::run_upgrade(&opts).await?;
+                commands::write_json_stdout(&report)
+            }
         }
         Command::Plugin { action } => match action {
             PluginCommand::Install {

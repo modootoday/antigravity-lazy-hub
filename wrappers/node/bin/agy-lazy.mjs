@@ -26,21 +26,76 @@ const pkg = JSON.parse(
 
 const MAX_REDIRECT_HOPS = 10;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ??
+        new DOMException("The operation was aborted.", "AbortError"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal.reason ??
+          new DOMException("The operation was aborted.", "AbortError"),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 
 export async function fetchHttpsWithManualRedirects(
   url,
-  { signal, maxRedirects = MAX_REDIRECT_HOPS, fetchImpl = fetch } = {},
+  {
+    signal,
+    maxRedirects = MAX_REDIRECT_HOPS,
+    fetchImpl = fetch,
+    maxRetries = DEFAULT_MAX_RETRIES,
+    retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
+  } = {},
 ) {
   let currentUrl = new URL(url);
   if (currentUrl.protocol !== "https:") {
     throw new Error(`Refusing non-HTTPS URL: ${currentUrl.href}`);
   }
 
-  for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const res = await fetchImpl(currentUrl.href, {
-      redirect: "manual",
-      signal,
-    });
+  let retryAttempt = 0;
+  for (let hop = 0; hop <= maxRedirects; ) {
+    let res;
+    try {
+      res = await fetchImpl(currentUrl.href, {
+        redirect: "manual",
+        signal,
+      });
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        err?.name === "AbortError" ||
+        retryAttempt >= maxRetries
+      ) {
+        throw err;
+      }
+      const delayMs = retryBaseDelayMs * 2 ** retryAttempt;
+      retryAttempt += 1;
+      await sleepWithAbort(delayMs, signal);
+      continue;
+    }
+
+    if (res.status >= 500 && res.status <= 599 && retryAttempt < maxRetries) {
+      await res.body?.cancel().catch(() => {});
+      const delayMs = retryBaseDelayMs * 2 ** retryAttempt;
+      retryAttempt += 1;
+      await sleepWithAbort(delayMs, signal);
+      continue;
+    }
 
     if (
       REDIRECT_STATUS_CODES.has(res.status) ||
@@ -63,6 +118,7 @@ export async function fetchHttpsWithManualRedirects(
         );
       }
       currentUrl = nextUrl;
+      hop += 1;
       continue;
     }
 
@@ -373,7 +429,7 @@ export async function ensureBinary({
     arch,
     libc: env.AGY_LAZY_LIBC,
   });
-  const asset = buildReleaseAsset(version, targetInfo);
+  const asset = buildReleaseAsset(version, targetInfo, { env });
   const cacheRoot = getCacheDir({ env, platform });
   const installDir = path.join(cacheRoot, asset.tag, targetInfo.target);
   const binaryPath = path.join(installDir, targetInfo.binaryName);

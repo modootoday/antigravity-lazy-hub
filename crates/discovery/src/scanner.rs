@@ -425,16 +425,66 @@ pub fn estimate_tokens(text: &str) -> u64 {
     agy_lazy_contracts::estimate_tokens_conservative(text)
 }
 
+/// Resolves the user's home directory from environment variables, preferring
+/// `USERPROFILE` on Windows and `HOME` on non-Windows platforms, skipping empty values.
+pub fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(
+        cfg!(windows),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn resolve_home_dir_from(
+    is_windows: bool,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let ordered = if is_windows {
+        [userprofile, home]
+    } else {
+        [home, userprofile]
+    };
+    ordered
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .next()
+}
+
 /// Returns `true` when an MCP server entry points back to `agy-lazy` itself, preventing
 /// recursive discovery and proxying after `sync`.
 pub fn is_self_server(server: &McpServerConfig) -> bool {
-    let name = server.name.trim();
-    if matches!(name, "agy-lazy" | "agy-lazy_hub") {
+    let lower_name = server.name.trim().to_ascii_lowercase();
+    if matches!(lower_name.as_str(), "agy-lazy" | "agy-lazy_hub") {
         return true;
     }
-    if name == "hub" {
-        if let McpTransportKind::Stdio { command, args, .. } = &server.transport {
-            if invokes_agy_lazy(command) || args.iter().any(|arg| invokes_agy_lazy(arg)) {
+    if let McpTransportKind::Stdio { command, args, .. } = &server.transport {
+        if lower_name == "hub"
+            && (invokes_agy_lazy(command) || args.iter().any(|arg| invokes_agy_lazy(arg)))
+        {
+            return true;
+        }
+        let cmd_base = file_basename_lower(command);
+        if invokes_agy_lazy(&cmd_base) {
+            return true;
+        }
+        let is_js_runtime = matches!(
+            cmd_base.as_str(),
+            "node" | "node.exe" | "bun" | "bun.exe" | "deno" | "deno.exe"
+        );
+        for arg in args {
+            let arg_base = file_basename_lower(arg);
+            if arg_base == "agy-lazy-mcp.mjs" {
+                return true;
+            }
+            if is_js_runtime
+                && matches!(
+                    arg_base.as_str(),
+                    "agy-lazy" | "agy-lazy.exe" | "agy-lazy.mjs"
+                )
+            {
                 return true;
             }
         }
@@ -442,13 +492,21 @@ pub fn is_self_server(server: &McpServerConfig) -> bool {
     false
 }
 
+fn file_basename_lower(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/").to_ascii_lowercase();
+    normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized.as_str())
+        .to_string()
+}
+
 fn invokes_agy_lazy(token: &str) -> bool {
-    let normalized = token.replace('\\', "/").to_ascii_lowercase();
-    let base = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
-    base == "agy-lazy"
-        || base == "agy-lazy.exe"
-        || base == "agy-lazy-mcp.mjs"
-        || normalized.ends_with("/agy-lazy-mcp.mjs")
+    let base = file_basename_lower(token);
+    matches!(
+        base.as_str(),
+        "agy-lazy" | "agy-lazy.exe" | "agy-lazy-mcp.mjs"
+    )
 }
 
 /// Merges managed downstream servers and skills from `inventory` that are not already present
@@ -820,6 +878,93 @@ fn compact_summary(raw: &str, max_chars: usize) -> String {
 }
 
 fn default_global_config_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".gemini").join("config"))
+    Some(resolve_home_dir()?.join(".gemini").join("config"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+
+    fn stdio_server(name: &str, command: &str, args: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransportKind::Stdio {
+                command: command.to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                env: BTreeMap::new(),
+            },
+            source: "workspace".to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_home_dir_honors_platform_precedence_and_skips_empty() {
+        let home = OsStr::new("/home/unix");
+        let profile = OsStr::new(r"C:\Users\win");
+        let empty = OsStr::new("");
+
+        assert_eq!(
+            resolve_home_dir_from(true, Some(home), Some(profile)),
+            Some(PathBuf::from(profile))
+        );
+        assert_eq!(
+            resolve_home_dir_from(true, Some(home), Some(empty)),
+            Some(PathBuf::from(home))
+        );
+        assert_eq!(
+            resolve_home_dir_from(false, Some(home), Some(profile)),
+            Some(PathBuf::from(home))
+        );
+        assert_eq!(
+            resolve_home_dir_from(false, Some(empty), Some(profile)),
+            Some(PathBuf::from(profile))
+        );
+        assert_eq!(resolve_home_dir_from(true, Some(empty), None), None);
+        assert_eq!(resolve_home_dir_from(false, None, Some(empty)), None);
+    }
+
+    #[test]
+    fn is_self_server_covers_case_trim_js_wrapper_and_avoids_parent_dir_fp() {
+        assert!(is_self_server(&stdio_server(" AGY-LAZY ", "node", &["x"])));
+        assert!(is_self_server(&McpServerConfig {
+            name: "agy-lazy_hub".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: "http://127.0.0.1:9999/mcp".to_string(),
+                headers: BTreeMap::new(),
+            },
+            source: "global".to_string(),
+        }));
+        assert!(is_self_server(&stdio_server(
+            "hub",
+            "cargo",
+            &["run", "--bin", "agy-lazy"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom",
+            r"C:\bin\agy-lazy.exe",
+            &["serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom",
+            "node.exe",
+            &[r"C:\plugins\scripts\agy-lazy-mcp.mjs", "serve"]
+        )));
+        assert!(is_self_server(&stdio_server(
+            "custom",
+            "deno",
+            &["/opt/agy-lazy"]
+        )));
+        assert!(!is_self_server(&stdio_server(
+            "live-mock",
+            r"D:\workspace\_wt\agy-lazy-index-cli\target\debug\deps\e2e_cli.exe",
+            &[]
+        )));
+        assert!(!is_self_server(&stdio_server(
+            "other-tool",
+            "node",
+            &["/plugins/agy-lazy/other.mjs"]
+        )));
+    }
 }

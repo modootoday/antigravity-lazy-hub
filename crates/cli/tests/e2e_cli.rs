@@ -279,6 +279,7 @@ fn run_mock_mcp_server() {
 struct Fixture {
     _tmp: tempfile::TempDir,
     _trust_tmp: tempfile::TempDir,
+    fake_home: PathBuf,
     trust_file: PathBuf,
     workspace: PathBuf,
     agents_dir: PathBuf,
@@ -613,8 +614,13 @@ promote_after_searches = 3
         fs::write(&config_path, config_toml).unwrap();
 
         let trust_tmp = tempfile::tempdir().expect("create trust tempdir");
+        let fake_home = trust_tmp.path().join("home");
+        fs::create_dir_all(fake_home.join(".gemini").join("config"))
+            .expect("create fake global config dir");
         let trust_file = trust_tmp.path().join("trusted-workspaces.json");
         let trust_out = Command::new(AGY_LAZY_BIN)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
             .env("AGY_LAZY_TRUST_FILE", &trust_file)
             .arg("--workspace")
             .arg(&workspace)
@@ -630,6 +636,7 @@ promote_after_searches = 3
         Self {
             _tmp: tmp,
             _trust_tmp: trust_tmp,
+            fake_home,
             trust_file,
             workspace,
             agents_dir,
@@ -643,7 +650,9 @@ promote_after_searches = 3
 
     fn base_cmd(&self) -> Command {
         let mut cmd = Command::new(AGY_LAZY_BIN);
-        cmd.env("AGY_LAZY_TRUST_FILE", &self.trust_file)
+        cmd.env("HOME", &self.fake_home)
+            .env("USERPROFILE", &self.fake_home)
+            .env("AGY_LAZY_TRUST_FILE", &self.trust_file)
             .arg("--workspace")
             .arg(&self.workspace)
             .arg("--config")

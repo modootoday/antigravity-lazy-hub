@@ -2,18 +2,64 @@
 set -eu
 
 REPO="modootoday/antigravity-lazy-hub"
-DEFAULT_VERSION="0.3.0"
+DEFAULT_VERSION="0.4.0"
+DEFAULT_BASE_URL="https://github.com/${REPO}/releases/download"
 
 VERSION="${AGY_LAZY_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${AGY_LAZY_INSTALL_DIR:-${HOME}/.local/bin}"
 PLUGIN_DIR="${AGY_LAZY_PLUGIN_DIR:-${HOME}/.gemini/config/plugins/agy-lazy}"
 NO_PLUGIN_UPDATE="${AGY_LAZY_NO_PLUGIN_UPDATE:-0}"
-LIBC="${AGY_LAZY_LIBC:-musl}"
+BASE_URL="${AGY_LAZY_BASE_URL:-$DEFAULT_BASE_URL}"
+ARCHIVE_PATH_OVERRIDE="${AGY_LAZY_ARCHIVE_PATH:-}"
+SHA256SUMS_PATH_OVERRIDE="${AGY_LAZY_SHA256SUMS_PATH:-}"
 
 fail() {
   printf 'agy-lazy install error: %s\n' "$1" >&2
   exit 1
 }
+
+validate_https_url() {
+  u="$1"
+  label="$2"
+  case "$u" in
+    https://*) ;;
+    *) fail "${label} must use https:// (got '${u}')" ;;
+  esac
+  rest="${u#https://}"
+  [ -n "$rest" ] || fail "${label} is missing host"
+  case "$rest" in
+    /*) fail "${label} is missing host" ;;
+  esac
+  authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  [ -n "$authority" ] || fail "${label} is missing host"
+  case "$authority" in
+    *@*) fail "${label} must not contain credentials" ;;
+  esac
+  case "$u" in
+    *#*) fail "${label} must not contain URL fragments" ;;
+    *\?*) fail "${label} must not contain query parameters" ;;
+    *[[:space:]]*) fail "${label} must not contain whitespace" ;;
+  esac
+}
+
+while :; do
+  case "$BASE_URL" in
+    */) BASE_URL="${BASE_URL%/}" ;;
+    *) break ;;
+  esac
+done
+validate_https_url "$BASE_URL" "AGY_LAZY_BASE_URL"
+
+if [ -n "$ARCHIVE_PATH_OVERRIDE" ] || [ -n "$SHA256SUMS_PATH_OVERRIDE" ]; then
+  [ -n "$ARCHIVE_PATH_OVERRIDE" ] && [ -n "$SHA256SUMS_PATH_OVERRIDE" ] \
+    || fail "AGY_LAZY_ARCHIVE_PATH and AGY_LAZY_SHA256SUMS_PATH must both be set for offline installation"
+  [ -f "$ARCHIVE_PATH_OVERRIDE" ] \
+    || fail "AGY_LAZY_ARCHIVE_PATH does not exist or is not a file: '${ARCHIVE_PATH_OVERRIDE}'"
+  [ -f "$SHA256SUMS_PATH_OVERRIDE" ] \
+    || fail "AGY_LAZY_SHA256SUMS_PATH does not exist or is not a file: '${SHA256SUMS_PATH_OVERRIDE}'"
+fi
 
 # Validate SemVer (X.Y.Z or X.Y.Z-rc.N)
 case "$VERSION" in
@@ -29,6 +75,7 @@ arch="$(uname -m)"
 
 case "${os}:${arch}" in
   Linux:x86_64|Linux:amd64)
+    LIBC="${AGY_LAZY_LIBC:-musl}"
     case "$LIBC" in
       musl) target="x86_64-unknown-linux-musl" ;;
       gnu) target="x86_64-unknown-linux-gnu" ;;
@@ -36,7 +83,12 @@ case "${os}:${arch}" in
     esac
     ;;
   Linux:aarch64|Linux:arm64)
-    target="aarch64-unknown-linux-gnu"
+    LIBC="${AGY_LAZY_LIBC:-gnu}"
+    case "$LIBC" in
+      gnu) target="aarch64-unknown-linux-gnu" ;;
+      musl) target="aarch64-unknown-linux-musl" ;;
+      *) fail "unsupported AGY_LAZY_LIBC '${LIBC}' (expected musl or gnu)" ;;
+    esac
     ;;
   Darwin:arm64|Darwin:aarch64)
     target="aarch64-apple-darwin"
@@ -79,7 +131,7 @@ sha256_file() {
 tag="v${VERSION}"
 dir_name="agy-lazy-${tag}-${target}"
 archive="${dir_name}.tar.gz"
-base_url="https://github.com/${REPO}/releases/download/${tag}"
+base_url="${BASE_URL}/${tag}"
 
 tmp_dir="$(mktemp -d)"
 staged_path=""
@@ -98,12 +150,17 @@ trap 'cleanup; trap - EXIT; exit 129' HUP
 trap 'cleanup; trap - EXIT; exit 130' INT
 trap 'cleanup; trap - EXIT; exit 143' TERM
 
-archive_path="${tmp_dir}/${archive}"
-sums_path="${tmp_dir}/SHA256SUMS"
-
-printf 'Downloading %s...\n' "$archive" >&2
-download "${base_url}/${archive}" "$archive_path"
-download "${base_url}/SHA256SUMS" "$sums_path"
+if [ -n "$ARCHIVE_PATH_OVERRIDE" ]; then
+  archive_path="$ARCHIVE_PATH_OVERRIDE"
+  sums_path="$SHA256SUMS_PATH_OVERRIDE"
+  printf 'Using offline archive %s...\n' "$archive_path" >&2
+else
+  archive_path="${tmp_dir}/${archive}"
+  sums_path="${tmp_dir}/SHA256SUMS"
+  printf 'Downloading %s...\n' "$archive" >&2
+  download "${base_url}/${archive}" "$archive_path"
+  download "${base_url}/SHA256SUMS" "$sums_path"
+fi
 
 if ! expected="$(awk -v name="$archive" '
   { sub(/\r$/, "") }
@@ -139,7 +196,20 @@ actual="$(sha256_file "$archive_path")"
 [ "$actual" = "$expected" ] \
   || fail "SHA-256 mismatch for '${archive}': expected ${expected}, got ${actual}"
 
-tar -xzf "$archive_path" -C "$tmp_dir"
+tar -tvzf "$archive_path" | awk '
+  {
+    if ($0 ~ /^[[:space:]]*$/) next
+    t = substr($0, 1, 1)
+    if (t != "-" && t != "d") exit 2
+  }
+' || fail "archive contains forbidden non-regular/non-directory entries"
+tar -tzf "$archive_path" | awk '
+  {
+    sub(/\r$/, "")
+    if ($0 ~ /^\// || $0 ~ /^[A-Za-z]:/ || $0 ~ /(^|\/)\.\.(\/|$)/) exit 2
+  }
+' || fail "archive contains unsafe path entries"
+tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$tmp_dir"
 bin_src="${tmp_dir}/${dir_name}/agy-lazy"
 [ -f "$bin_src" ] || fail "archive missing '${dir_name}/agy-lazy'"
 

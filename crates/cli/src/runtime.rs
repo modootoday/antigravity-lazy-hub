@@ -8,8 +8,8 @@ use agy_lazy_contracts::{
     TelemetrySinkPort, CONFIG_SCHEMA_VERSION, MAX_SUMMARY_CHARS,
 };
 use agy_lazy_discovery::{
-    detect_workspace_markers, estimate_tokens, parse_skill_markdown, AntigravityDiscovery,
-    DiscoveryOptions,
+    detect_workspace_markers, estimate_tokens, is_self_server, parse_skill_markdown,
+    resolve_home_dir, AntigravityDiscovery, DiscoveryOptions,
 };
 use agy_lazy_pinning::{validate_pinning_config, PinningEngine};
 use agy_lazy_policy_lua::{
@@ -2221,17 +2221,14 @@ pub(crate) fn is_usable_default_workspace(path: &Path) -> bool {
     if is_self_plugin_path(&norm) {
         return false;
     }
-    let is_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    let is_home = resolve_home_dir()
         .map(|h| normalize_for_boundary_check(&h))
         .is_some_and(|h| paths_equal_platform(&norm, &h));
     !is_home
 }
 
 pub fn default_global_config_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".gemini").join("config"))
+    Some(resolve_home_dir()?.join(".gemini").join("config"))
 }
 
 pub fn resolve_oauth_auth_dir(workspace: &Path) -> PathBuf {
@@ -2824,51 +2821,6 @@ fn compact_summary(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Returns `true` when `server` refers to `agy-lazy` itself so `index`, `sync`,
-/// and `serve` never recursively probe or proxy themselves.
-pub fn is_self_server(server: &McpServerConfig) -> bool {
-    if agy_lazy_discovery::is_self_server(server) {
-        return true;
-    }
-    let lower_name = server.name.to_ascii_lowercase();
-    if lower_name == "agy-lazy" || lower_name == "agy-lazy_hub" {
-        return true;
-    }
-
-    if let McpTransportKind::Stdio { command, args, .. } = &server.transport {
-        let cmd_base = file_basename_lower(command);
-        if matches!(
-            cmd_base.as_str(),
-            "agy-lazy" | "agy-lazy.exe" | "agy-lazy-mcp.mjs"
-        ) {
-            return true;
-        }
-        let is_js_runtime = matches!(
-            cmd_base.as_str(),
-            "node" | "node.exe" | "bun" | "bun.exe" | "deno" | "deno.exe"
-        );
-        for arg in args {
-            let arg_base = file_basename_lower(arg);
-            if arg_base == "agy-lazy-mcp.mjs" {
-                return true;
-            }
-            if is_js_runtime && matches!(arg_base.as_str(), "agy-lazy" | "agy-lazy.exe") {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn file_basename_lower(raw: &str) -> String {
-    Path::new(raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3418,10 +3370,7 @@ mod tests {
         assert!(!is_usable_default_workspace(&self_nested));
         assert!(is_usable_default_workspace(&sibling_fork));
         assert!(is_usable_default_workspace(&normal_repo));
-        if let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-        {
+        if let Some(home) = resolve_home_dir() {
             if home.is_dir() {
                 assert!(!is_usable_default_workspace(&home));
             }
