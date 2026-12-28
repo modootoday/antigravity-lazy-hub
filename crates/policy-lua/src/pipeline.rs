@@ -372,6 +372,23 @@ where
         }
     };
 
+    let args_len = serde_json::to_vec(&args_json)
+        .map_err(|err| {
+            mlua::Error::ExternalError(Arc::new(AgyLazyError::new(
+                ErrorCode::PolicySandboxError,
+                format!("failed to serialize pipeline call args: {err}"),
+            )))
+        })?
+        .len();
+    if args_len > max_result_bytes {
+        return Err(mlua::Error::ExternalError(Arc::new(AgyLazyError::new(
+            ErrorCode::PolicySandboxError,
+            format!(
+                "pipeline call args ({args_len} bytes) exceed max_result_bytes ({max_result_bytes})"
+            ),
+        ))));
+    }
+
     let call_opts = parse_call_options(lua, readonly_key, opts)?;
     let mut disp = dispatcher_cell.try_borrow_mut().map_err(|_| {
         mlua::Error::RuntimeError("re-entrant pipeline dispatcher invocation".to_string())
@@ -775,6 +792,12 @@ fn convert_table_to_json(
     // Deterministic output order regardless of Lua hash table iteration order.
     keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (key_str, v) in keyed {
+        if map.contains_key(&key_str) {
+            return Err(AgyLazyError::new(
+                ErrorCode::PolicySandboxError,
+                format!("duplicate stringified Lua table key `{key_str}` rejected"),
+            ));
+        }
         add_bytes(bytes_used, key_str.len().saturating_add(4), max_bytes)?;
         let json_val = lua_to_json(
             lua,

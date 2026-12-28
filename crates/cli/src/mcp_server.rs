@@ -131,7 +131,10 @@ fn collect_reload_fingerprint(
     global_root: Option<&Path>,
     extra_paths: &[PathBuf],
     trust_file_override: Option<&Path>,
+    adapter_cfg: Option<&agy_lazy_contracts::AdapterConfig>,
 ) -> Vec<FileStatStamp> {
+    let default_adapter_cfg = agy_lazy_contracts::AdapterConfig::default();
+    let eff_adapter_cfg = adapter_cfg.unwrap_or(&default_adapter_cfg);
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     if let Some(tf) = trust_file_override {
@@ -145,22 +148,21 @@ fn collect_reload_fingerprint(
     }
 
     if let Some(g_root) = global_root {
-        paths.insert(
-            g_root
-                .join(".agy-lazy")
-                .join("snapshots")
-                .join("inventory.json"),
+        let g_adapter = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
+            g_root.to_path_buf(),
+            eff_adapter_cfg,
+            agy_lazy_contracts::ProjectionScope::Global,
         );
+        paths.insert(g_adapter.snapshot_dir().join("inventory.json"));
         paths.insert(g_root.join(DEFAULT_CACHE_REL).join(".index-stamp"));
     }
 
-    paths.insert(
-        workspace
-            .join(DEFAULT_CONFIG_ROOT_REL)
-            .join(".agy-lazy")
-            .join("snapshots")
-            .join("inventory.json"),
+    let ws_adapter = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
+        workspace.join(DEFAULT_CONFIG_ROOT_REL),
+        eff_adapter_cfg,
+        agy_lazy_contracts::ProjectionScope::Workspace,
     );
+    paths.insert(ws_adapter.snapshot_dir().join("inventory.json"));
     paths.insert(workspace.join(DEFAULT_CACHE_REL).join(".index-stamp"));
 
     if let Some(explicit) = explicit_config {
@@ -389,6 +391,7 @@ pub async fn serve_stdio(
         let init_ws = workspace.clone();
         let init_cfg = explicit_config.clone();
         let init_g = global_root.clone();
+        let init_adapter_cfg = initial_app.config.adapter.clone();
         let mut last_fp = tokio::task::spawn_blocking(move || {
             collect_reload_fingerprint(
                 &init_ws,
@@ -396,6 +399,7 @@ pub async fn serve_stdio(
                 init_g.as_deref(),
                 &init_extra,
                 None,
+                Some(&init_adapter_cfg),
             )
         })
         .await
@@ -415,9 +419,9 @@ pub async fn serve_stdio(
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let extra_paths = {
+                let (extra_paths, fp_adapter_cfg) = {
                     let cur = poll_slot.read().unwrap_or_else(|e| e.into_inner());
-                    collect_reload_extra_paths(&cur)
+                    (collect_reload_extra_paths(&cur), cur.config.adapter.clone())
                 };
                 let fp_ws = poll_ws.clone();
                 let fp_cfg = poll_cfg.clone();
@@ -429,6 +433,7 @@ pub async fn serve_stdio(
                         fp_g.as_deref(),
                         &extra_paths,
                         None,
+                        Some(&fp_adapter_cfg),
                     )
                 })
                 .await
@@ -976,10 +981,24 @@ async fn handle_message_with_cwd_slot(
         }
     };
 
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let parse_object_params = |p: Option<&Value>| -> Result<Value, Value> {
+        match p {
+            None | Some(Value::Null) => Ok(json!({})),
+            Some(v @ Value::Object(_)) => Ok(v.clone()),
+            Some(_) => Err(jsonrpc_error(
+                req_id.clone(),
+                -32602,
+                format!("invalid JSON-RPC params for '{method}': expected an object"),
+            )),
+        }
+    };
 
     match method {
         "initialize" => {
+            let params = match parse_object_params(obj.get("params")) {
+                Ok(p) => p,
+                Err(err) => return Some(err),
+            };
             if let Some(dir) = extract_initialize_workspace_dir(&params) {
                 if let Some(slot) = client_cwd_slot {
                     *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
@@ -1005,8 +1024,17 @@ async fn handle_message_with_cwd_slot(
                 }),
             ))
         }
-        "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "ping" => {
+            if let Err(err) = parse_object_params(obj.get("params")) {
+                return Some(err);
+            }
+            Some(jsonrpc_ok(req_id, json!({})))
+        }
         "logging/setLevel" => {
+            let params = match parse_object_params(obj.get("params")) {
+                Ok(p) => p,
+                Err(err) => return Some(err),
+            };
             if let Some(level) = params.get("level") {
                 if !level.is_string() {
                     return Some(jsonrpc_error(
@@ -1019,6 +1047,9 @@ async fn handle_message_with_cwd_slot(
             Some(jsonrpc_ok(req_id, json!({})))
         }
         "resources/list" => {
+            if let Err(err) = parse_object_params(obj.get("params")) {
+                return Some(err);
+            }
             let excluded_ids: BTreeSet<&str> = app
                 .catalog_items
                 .iter()
@@ -1050,6 +1081,10 @@ async fn handle_message_with_cwd_slot(
             Some(jsonrpc_ok(req_id, json!({ "resources": resources })))
         }
         "resources/read" => {
+            let params = match parse_object_params(obj.get("params")) {
+                Ok(p) => p,
+                Err(err) => return Some(err),
+            };
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {
                 return Some(jsonrpc_error(
                     req_id,
@@ -1114,11 +1149,18 @@ async fn handle_message_with_cwd_slot(
             }
         }
         "tools/list" => {
+            if let Err(err) = parse_object_params(obj.get("params")) {
+                return Some(err);
+            }
             let tools = app.router.list_tools();
             let result = canonicalize_json(&json!({ "tools": tools }));
             Some(canonicalize_json(&jsonrpc_ok(req_id, result)))
         }
         "tools/call" => {
+            let params = match parse_object_params(obj.get("params")) {
+                Ok(p) => p,
+                Err(err) => return Some(err),
+            };
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_error(
                     req_id,
@@ -1307,7 +1349,7 @@ fn parse_skill_resource_uri(uri: &str) -> Result<(String, String), String> {
     }
     if decoded_segments
         .last()
-        .is_some_and(|s| s.eq_ignore_ascii_case("SKILL.md"))
+        .is_some_and(|s| crate::runtime::is_skill_md_name(s))
     {
         return Err(
             "invalid skill resource URI: SKILL.md cannot be read via resources/read".to_string(),
@@ -2415,6 +2457,7 @@ mod tests {
             None,
             &[lua_path.clone(), emb_path.clone()],
             Some(&trust_file),
+            None,
         );
         let paths: BTreeSet<PathBuf> = fp.into_iter().map(|(p, _)| p).collect();
         assert!(paths.contains(&trust_file));
@@ -2458,5 +2501,90 @@ mod tests {
         .unwrap_err();
         assert!(join_err.is_panic());
         assert!(!in_flight.lock().unwrap().contains_key("1"));
+    }
+
+    #[test]
+    fn parse_skill_resource_uri_blocks_ntfs_trailing_dots_and_spaces() {
+        for uri in [
+            "agy-lazy://skill/skill%3Ademo/SKILL.md",
+            "agy-lazy://skill/skill%3Ademo/SKILL.md.",
+            "agy-lazy://skill/skill%3Ademo/SKILL.md%20",
+            "agy-lazy://skill/skill%3Ademo/refs/skill.md.%20",
+        ] {
+            assert!(
+                parse_skill_resource_uri(uri).is_err(),
+                "expected URI to be rejected: {uri}"
+            );
+        }
+        assert_eq!(
+            parse_skill_resource_uri("agy-lazy://skill/skill%3Ademo/references/guide.md").unwrap(),
+            ("skill:demo".to_string(), "references/guide.md".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_rejects_non_object_params_with_invalid_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(AppRuntime::load(tmp.path().to_path_buf(), None).unwrap());
+        for method in [
+            "initialize",
+            "ping",
+            "logging/setLevel",
+            "resources/list",
+            "resources/read",
+            "tools/list",
+            "tools/call",
+        ] {
+            for bad in [json!("str"), json!(123), json!([1, 2])] {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": bad
+                });
+                let resp = handle_message(&app, req).await.unwrap();
+                assert_eq!(
+                    resp["error"]["code"],
+                    json!(-32602),
+                    "method={method} params={bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collect_reload_fingerprint_uses_configured_adapter_snapshot_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_ws_snap = tmp.path().join("custom-ws-snaps");
+        let global_root = tmp.path().join("global");
+        let adapter_cfg = agy_lazy_contracts::AdapterConfig {
+            snapshot_dir: custom_ws_snap.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let fp = collect_reload_fingerprint(
+            tmp.path(),
+            None,
+            Some(&global_root),
+            &[],
+            None,
+            Some(&adapter_cfg),
+        );
+        let paths: BTreeSet<PathBuf> = fp.into_iter().map(|(p, _)| p).collect();
+        let expected_ws = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
+            tmp.path().join(DEFAULT_CONFIG_ROOT_REL),
+            &adapter_cfg,
+            agy_lazy_contracts::ProjectionScope::Workspace,
+        )
+        .snapshot_dir()
+        .join("inventory.json");
+        let expected_g = agy_lazy_adapter::AntigravityAdapter::new_with_scope(
+            global_root,
+            &adapter_cfg,
+            agy_lazy_contracts::ProjectionScope::Global,
+        )
+        .snapshot_dir()
+        .join("inventory.json");
+        assert!(paths.contains(&expected_ws));
+        assert!(paths.contains(&expected_g));
     }
 }

@@ -50,10 +50,80 @@ pub struct LoadedConfig {
     pub path: Option<PathBuf>,
 }
 
+/// Optional overrides controlling how [`AppRuntime`] discovers configs, caches, and workspaces.
+pub struct AppRuntimeLoadOptions {
+    pub explicit_config: Option<PathBuf>,
+    pub list_changed_cb: Option<ListChangedCallback>,
+    pub global_config_root_override: Option<PathBuf>,
+    pub cache_root_override: Option<PathBuf>,
+    pub include_workspace: bool,
+    pub trust_file_override: Option<PathBuf>,
+    pub shared_transport: Option<Arc<LazyMcpTransport>>,
+}
+
+impl Default for AppRuntimeLoadOptions {
+    fn default() -> Self {
+        Self {
+            explicit_config: None,
+            list_changed_cb: None,
+            global_config_root_override: None,
+            cache_root_override: None,
+            include_workspace: true,
+            trust_file_override: None,
+            shared_transport: None,
+        }
+    }
+}
+
+impl AppRuntimeLoadOptions {
+    /// Builds scope-appropriate loading options:
+    /// - `Global`: disables workspace discovery (preventing shadowing) and applies `config_root` as global root.
+    /// - `Workspace`: enables workspace discovery and routes cache reads/writes to `<config_root>/.agy-lazy/cache` when overridden.
+    pub fn for_scope(
+        explicit_config: Option<PathBuf>,
+        scope: ProjectionScope,
+        config_root: Option<PathBuf>,
+    ) -> Self {
+        match scope {
+            ProjectionScope::Global => Self {
+                explicit_config,
+                global_config_root_override: config_root,
+                include_workspace: false,
+                ..Self::default()
+            },
+            ProjectionScope::Workspace => Self {
+                explicit_config,
+                cache_root_override: config_root.map(|r| r.join(DEFAULT_CACHE_REL)),
+                include_workspace: true,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// Normalizes a plugin directory/config name for case-insensitive matching on Windows/macOS.
+pub(crate) fn plugin_name_key(name: &str) -> String {
+    let trimmed = name.trim();
+    if cfg!(any(windows, target_os = "macos")) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns true when `name` targets `SKILL.md`, including Windows NTFS trailing dots/spaces.
+pub(crate) fn is_skill_md_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case("SKILL.md")
+}
+
 /// Fully wired Composition Root binding all 7 bounded-context crates.
 pub struct AppRuntime {
     pub workspace: PathBuf,
     pub workspace_trusted: bool,
+    pub include_workspace: bool,
+    pub workspace_cache_dir: PathBuf,
+    pub global_cache_dir: Option<PathBuf>,
     pub config: AgyLazyConfig,
     pub config_path: Option<PathBuf>,
     pub servers: Vec<McpServerConfig>,
@@ -273,6 +343,16 @@ impl SkillResourcePort for RuntimeSkillResourceStore {
                         format!(
                             "skill resource '{norm_rel}' for '{skill_id}' escapes skill directory or is not a file"
                         ),
+                    ));
+                }
+                if canon_candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_skill_md_name)
+                {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::SchemaInvalid,
+                        format!("skill resource path '{rel_path}' cannot target SKILL.md"),
                     ));
                 }
                 read_file_bounded(&canon_candidate, MAX_SKILL_RESOURCE_BYTES).map_err(|err| {
@@ -632,6 +712,33 @@ impl AppRuntime {
         trust_file_override: Option<PathBuf>,
         shared_transport: Option<Arc<LazyMcpTransport>>,
     ) -> Result<Self, AgyLazyError> {
+        Self::load_with_options(
+            workspace,
+            AppRuntimeLoadOptions {
+                explicit_config,
+                list_changed_cb,
+                global_config_root_override,
+                shared_transport,
+                trust_file_override,
+                ..AppRuntimeLoadOptions::default()
+            },
+        )
+    }
+
+    /// Loads [`AppRuntime`] with explicit options (scope isolation, cache override, shared transport).
+    pub fn load_with_options(
+        workspace: PathBuf,
+        opts: AppRuntimeLoadOptions,
+    ) -> Result<Self, AgyLazyError> {
+        let AppRuntimeLoadOptions {
+            explicit_config,
+            list_changed_cb,
+            global_config_root_override,
+            cache_root_override,
+            include_workspace: opt_include_workspace,
+            trust_file_override,
+            shared_transport,
+        } = opts;
         let trust_file = trust_file_override
             .unwrap_or_else(|| crate::trust::resolve_trust_file_path(&workspace));
         let workspace_trusted = crate::trust::is_workspace_trusted(&workspace, &trust_file);
@@ -642,11 +749,12 @@ impl AppRuntime {
         let offload_dir_is_global = resolved_loaded.offload_dir_is_global;
 
         let discovery_cfg = config.discovery.clone().unwrap_or_default();
-        let include_workspace = discovery_cfg.include_workspace;
+        let include_workspace = opt_include_workspace && discovery_cfg.include_workspace;
         let include_global = discovery_cfg.include_global || global_config_root_override.is_some();
         let resolved_global_dir = global_config_root_override.or_else(default_global_config_dir);
         let extra_skill_dirs = discovery_cfg.extra_skill_dirs.clone();
-        let cache_dir = workspace.join(DEFAULT_CACHE_REL);
+        let workspace_cache_dir =
+            cache_root_override.unwrap_or_else(|| workspace.join(DEFAULT_CACHE_REL));
         let global_cache_dir = if include_global {
             resolved_global_dir
                 .as_ref()
@@ -657,10 +765,11 @@ impl AppRuntime {
         let mut discovery_opts = DiscoveryOptions {
             config: discovery_cfg,
             workspace_start_dir: Some(workspace.clone()),
-            cache_dir: Some(cache_dir),
-            global_cache_dir,
+            cache_dir: include_workspace.then(|| workspace_cache_dir.clone()),
+            global_cache_dir: global_cache_dir.clone(),
             ..DiscoveryOptions::default()
         };
+        discovery_opts.config.include_workspace = include_workspace;
         discovery_opts.config.include_global = include_global;
         discovery_opts.global_config_dir = if include_global {
             resolved_global_dir.clone()
@@ -669,6 +778,7 @@ impl AppRuntime {
         };
 
         let mut resource_store = RuntimeSkillResourceStore::default();
+        let empty_reserved: BTreeSet<String> = BTreeSet::new();
         let mut ws_inventory = if workspace_trusted && include_workspace {
             let default_ws_root = workspace.join(DEFAULT_CONFIG_ROOT_REL);
             let ws_adapter = AntigravityAdapter::new_with_scope(
@@ -683,12 +793,17 @@ impl AppRuntime {
                     ws_adapter.snapshot_dir(),
                     "workspace",
                     &mut resource_store,
+                    &empty_reserved,
                 );
             }
             inv
         } else {
             None
         };
+        let ws_reserved_skill_ids: BTreeSet<String> = ws_inventory
+            .as_ref()
+            .map(|ws| ws.skills.iter().map(|s| s.id.clone()).collect())
+            .unwrap_or_default();
         let mut global_inventory = if include_global {
             match resolved_global_dir {
                 Some(ref global_root) if global_root.is_dir() => {
@@ -704,6 +819,7 @@ impl AppRuntime {
                             global_adapter.snapshot_dir(),
                             "global",
                             &mut resource_store,
+                            &ws_reserved_skill_ids,
                         );
                     }
                     inv
@@ -925,6 +1041,9 @@ impl AppRuntime {
         Ok(Self {
             workspace,
             workspace_trusted,
+            include_workspace,
+            workspace_cache_dir,
+            global_cache_dir,
             config,
             config_path,
             servers,
@@ -949,11 +1068,13 @@ impl AppRuntime {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.workspace.join(DEFAULT_CACHE_REL)
+        self.workspace_cache_dir.clone()
     }
 
     pub fn global_cache_dir(&self) -> Option<PathBuf> {
-        default_global_config_dir().map(|dir| dir.join(DEFAULT_CACHE_REL))
+        self.global_cache_dir
+            .clone()
+            .or_else(|| default_global_config_dir().map(|dir| dir.join(DEFAULT_CACHE_REL)))
     }
 
     pub fn cache_dir_for_scope(&self, cache_scope: &str) -> PathBuf {
@@ -1536,6 +1657,7 @@ struct LayeredLoadedConfig {
     embeddings_origin: Option<PathBuf>,
     offload_dir_origin: Option<PathBuf>,
     offload_dir_is_global: bool,
+    telemetry_log_origin: Option<PathBuf>,
 }
 
 struct ResolvedLoadedConfig {
@@ -1580,6 +1702,7 @@ fn load_layered_config(
             .as_ref()
             .and_then(|o| o.offload_dir.as_ref())
             .map(|_| path.clone());
+        let telemetry_log_origin = config.telemetry.log_path.as_ref().map(|_| path.clone());
         let loaded = LoadedConfig {
             config,
             path: Some(path),
@@ -1593,6 +1716,7 @@ fn load_layered_config(
             embeddings_origin,
             offload_dir_origin,
             offload_dir_is_global: false,
+            telemetry_log_origin,
         });
     }
 
@@ -1616,6 +1740,7 @@ fn load_layered_config(
             embeddings_origin: None,
             offload_dir_origin: None,
             offload_dir_is_global: false,
+            telemetry_log_origin: None,
         }),
         (Some(g_path), None) => {
             let raw = fs::read_to_string(&g_path).map_err(|err| {
@@ -1642,6 +1767,7 @@ fn load_layered_config(
                 .and_then(|o| o.offload_dir.as_ref())
                 .map(|_| g_path.clone());
             let offload_dir_is_global = offload_dir_origin.is_some();
+            let telemetry_log_origin = config.telemetry.log_path.as_ref().map(|_| g_path.clone());
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
                     config,
@@ -1654,6 +1780,7 @@ fn load_layered_config(
                 embeddings_origin,
                 offload_dir_origin,
                 offload_dir_is_global,
+                telemetry_log_origin,
             })
         }
         (None, Some(ws_path)) => {
@@ -1687,6 +1814,7 @@ fn load_layered_config(
                 .as_ref()
                 .and_then(|o| o.offload_dir.as_ref())
                 .map(|_| ws_path.clone());
+            let telemetry_log_origin = config.telemetry.log_path.as_ref().map(|_| ws_path.clone());
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
                     config,
@@ -1699,6 +1827,7 @@ fn load_layered_config(
                 embeddings_origin,
                 offload_dir_origin,
                 offload_dir_is_global: false,
+                telemetry_log_origin,
             })
         }
         (Some(g_path), Some(ws_path)) => {
@@ -1733,6 +1862,10 @@ fn load_layered_config(
             let ws_sets_offload_dir = ws_val
                 .get("output_guard")
                 .and_then(|v| v.get("offload_dir"))
+                .is_some();
+            let ws_sets_telemetry_log = ws_val
+                .get("telemetry")
+                .and_then(|v| v.get("log_path"))
                 .is_some();
 
             merge_json_objects(&mut g_val, ws_val.clone());
@@ -1777,6 +1910,13 @@ fn load_layered_config(
                     }
                 });
             let offload_dir_is_global = offload_dir_origin.is_some() && !ws_sets_offload_dir;
+            let telemetry_log_origin = merged_cfg.telemetry.log_path.as_ref().map(|_| {
+                if ws_sets_telemetry_log {
+                    ws_path.clone()
+                } else {
+                    g_path.clone()
+                }
+            });
             Ok(LayeredLoadedConfig {
                 loaded: LoadedConfig {
                     config: merged_cfg,
@@ -1789,6 +1929,7 @@ fn load_layered_config(
                 embeddings_origin,
                 offload_dir_origin,
                 offload_dir_is_global,
+                telemetry_log_origin,
             })
         }
     }
@@ -2017,6 +2158,19 @@ fn load_and_validate_config_detailed(
             }
         }
     }
+    if let Some(ref log_rel) = loaded.config.telemetry.log_path {
+        let log_path = Path::new(log_rel.trim());
+        if !log_path.as_os_str().is_empty() && log_path.is_relative() {
+            let base = layered
+                .telemetry_log_origin
+                .as_deref()
+                .or(loaded.path.as_deref())
+                .and_then(Path::parent)
+                .unwrap_or(workspace);
+            loaded.config.telemetry.log_path =
+                Some(base.join(log_path).to_string_lossy().into_owned());
+        }
+    }
 
     Ok(ResolvedLoadedConfig {
         loaded,
@@ -2122,7 +2276,7 @@ fn enforce_untrusted_workspace_overlay(
     {
         let p = Path::new(raw_log);
         let resolved = if p.is_relative() {
-            workspace.join(p)
+            config_base.join(p)
         } else {
             p.to_path_buf()
         };
@@ -2374,7 +2528,7 @@ fn enforce_untrusted_workspace_config(
     {
         let p = Path::new(raw_log);
         let resolved = if p.is_relative() {
-            workspace.join(p)
+            config_base.join(p)
         } else {
             p.to_path_buf()
         };
@@ -2566,6 +2720,7 @@ fn hydrate_vaulted_skills(
     snapshot_dir: &Path,
     source: &str,
     resource_store: &mut RuntimeSkillResourceStore,
+    reserved_skill_ids: &BTreeSet<String>,
 ) {
     let mut skill_idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, skill) in inventory.skills.iter().enumerate() {
@@ -2759,12 +2914,7 @@ fn hydrate_vaulted_skills(
                 let Some(sub_rel) = rel.strip_prefix(&dir_prefix) else {
                     continue;
                 };
-                if sub_rel.is_empty()
-                    || sub_rel
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
-                {
+                if sub_rel.is_empty() || sub_rel.rsplit('/').next().is_some_and(is_skill_md_name) {
                     continue;
                 }
                 if let Ok(norm_sub) = normalize_skill_resource_rel_path(sub_rel) {
@@ -2788,16 +2938,23 @@ fn hydrate_vaulted_skills(
                 tags: fm.tags,
                 estimated_tokens,
             };
+            let mut inserted_or_replaced = false;
             if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
                 if inventory.skills[existing_idx].body.trim().is_empty() {
                     inventory.skills[existing_idx] = hydrated;
+                    inserted_or_replaced = true;
                 }
             } else {
                 let new_idx = inventory.skills.len();
                 inventory.skills.push(hydrated);
                 skill_idx_by_id.insert(id.clone(), new_idx);
+                inserted_or_replaced = true;
             }
-            resource_store.insert_vaulted_blobs(id, snapshot_dir.to_path_buf(), vaulted_files);
+            if !reserved_skill_ids.contains(&id)
+                && (inserted_or_replaced || !resource_store.contains(&id))
+            {
+                resource_store.insert_vaulted_blobs(id, snapshot_dir.to_path_buf(), vaulted_files);
+            }
         }
     }
 
@@ -2860,16 +3017,23 @@ fn hydrate_vaulted_skills(
             tags: fm.tags,
             estimated_tokens,
         };
+        let mut inserted_or_replaced = false;
         if let Some(&existing_idx) = skill_idx_by_id.get(&id) {
             if inventory.skills[existing_idx].body.trim().is_empty() {
                 inventory.skills[existing_idx] = hydrated;
+                inserted_or_replaced = true;
             }
         } else {
             let new_idx = inventory.skills.len();
             inventory.skills.push(hydrated);
             skill_idx_by_id.insert(id.clone(), new_idx);
+            inserted_or_replaced = true;
         }
-        resource_store.insert_disk(id, target_dir);
+        if !reserved_skill_ids.contains(&id)
+            && (inserted_or_replaced || !resource_store.contains(&id))
+        {
+            resource_store.insert_disk(id, target_dir);
+        }
     }
 }
 
@@ -3037,7 +3201,7 @@ fn collect_vault_files(
                 collect_vault_files(&path, skill_root, entry_depth, out);
             }
         } else if meta.file_type().is_file() {
-            if name_str.eq_ignore_ascii_case("SKILL.md") {
+            if is_skill_md_name(&name_str) {
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(skill_root) {
@@ -3076,10 +3240,7 @@ fn normalize_skill_resource_rel_path(rel_path: &str) -> Result<String, AgyLazyEr
         }
         segments.push(segment);
     }
-    if segments
-        .last()
-        .is_some_and(|s| s.eq_ignore_ascii_case("SKILL.md"))
-    {
+    if segments.last().is_some_and(|s| is_skill_md_name(s)) {
         return Err(AgyLazyError::new(
             ErrorCode::SchemaInvalid,
             format!("skill resource path '{rel_path}' cannot target SKILL.md"),
@@ -3390,6 +3551,7 @@ mod tests {
                     sha256: solo_sha.clone(),
                     size_bytes: solo_skill_bytes.len() as u64,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
                 VaultSnapshotEntry {
                     relative_path: "skills/solo-skill/references/guide.md".to_string(),
@@ -3397,6 +3559,7 @@ mod tests {
                     sha256: ref_sha.clone(),
                     size_bytes: ref_bytes.len() as u64,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
                 VaultSnapshotEntry {
                     relative_path: "skills/dup-skill/SKILL.md".to_string(),
@@ -3404,6 +3567,7 @@ mod tests {
                     sha256: dup_sha.clone(),
                     size_bytes: dup_bytes.len() as u64,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
                 VaultSnapshotEntry {
                     relative_path: "skills/evil-skill/SKILL.md".to_string(),
@@ -3411,6 +3575,7 @@ mod tests {
                     sha256: evil_sha.clone(),
                     size_bytes: evil_bytes.len() as u64,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
                 VaultSnapshotEntry {
                     relative_path: "skills/legacy/SKILL.md".to_string(),
@@ -3418,6 +3583,7 @@ mod tests {
                     sha256: legacy_sha.clone(),
                     size_bytes: legacy_bytes.len() as u64,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
             ],
             vault_links: vec![],
@@ -3490,7 +3656,8 @@ mod tests {
         };
 
         let mut store = RuntimeSkillResourceStore::default();
-        hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global", &mut store);
+        let empty = BTreeSet::new();
+        hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global", &mut store, &empty);
 
         assert_eq!(inventory.skills.len(), 2);
         assert_eq!(inventory.skills[0], existing_skill);
@@ -3604,6 +3771,7 @@ mod tests {
                     sha256: ok_sha.clone(),
                     size_bytes: ok_bytes.len() as u64,
                     backed_up_at: Utc::now(),
+                    unix_mode: None,
                 },
                 VaultSnapshotEntry {
                     relative_path: "skills/tampered-blob/SKILL.md".to_string(),
@@ -3611,6 +3779,7 @@ mod tests {
                     sha256: expected_bad_sha.clone(),
                     size_bytes: bad_bytes.len() as u64,
                     backed_up_at: Utc::now(),
+                    unix_mode: None,
                 },
             ],
             vault_links: vec![],
@@ -3653,7 +3822,8 @@ mod tests {
         };
 
         let mut store = RuntimeSkillResourceStore::default();
-        hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global", &mut store);
+        let empty = BTreeSet::new();
+        hydrate_vaulted_skills(&mut inventory, &snapshot_dir, "global", &mut store, &empty);
         assert_eq!(inventory.skills.len(), 1);
         assert_eq!(inventory.skills[0].id, "skill:good-blob");
     }
@@ -4017,7 +4187,7 @@ mod tests {
         let cfg_path = cfg_dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "schema_version = 1\n[discovery]\ninclude_global = false\n[lua_policy]\nenabled = true\nscript_path = \"policy.lua\"\ninstruction_limit = 100000\nmemory_limit_bytes = 4194304\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/tel.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\npromote_after_searches = 3\n",
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[lua_policy]\nenabled = true\nscript_path = \"policy.lua\"\ninstruction_limit = 100000\nmemory_limit_bytes = 4194304\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \"tel.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\npromote_after_searches = 3\n",
         )
         .unwrap();
 
@@ -4636,5 +4806,207 @@ mod tests {
         let out = fut.await;
         assert!(out.ok, "unexpected error: {:?}", out.error);
         assert_eq!(out.content, Some(json!(500500)));
+    }
+
+    #[test]
+    fn normalize_skill_resource_rel_path_blocks_ntfs_trailing_dots_and_spaces() {
+        for bad in [
+            "SKILL.md",
+            "skill.md",
+            "SKILL.md.",
+            "SKILL.md..",
+            "SKILL.md ",
+            "refs/SKILL.md .",
+        ] {
+            let err = normalize_skill_resource_rel_path(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::SchemaInvalid, "case={bad}");
+        }
+        assert_eq!(
+            normalize_skill_resource_rel_path("references/guide.md").unwrap(),
+            "references/guide.md"
+        );
+    }
+
+    #[test]
+    fn hydrate_vaulted_skills_global_does_not_overwrite_workspace_companion_blobs() {
+        use agy_lazy_contracts::{
+            VaultSnapshotEntry, VaultedSkillEntry, SNAPSHOT_MANIFEST_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_snap = tmp.path().join("ws_snap");
+        let g_snap = tmp.path().join("g_snap");
+        fs::create_dir_all(ws_snap.join("vault").join("blobs")).unwrap();
+        fs::create_dir_all(g_snap.join("vault").join("blobs")).unwrap();
+
+        let ws_md = b"---\nname: shared-skill\ndescription: ws\n---\nWS body\n";
+        let g_md = b"---\nname: shared-skill\ndescription: global\n---\nGlobal body\n";
+        let ws_ref = b"WORKSPACE-DATA";
+        let g_ref = b"GLOBAL-DATA";
+        let now = Utc::now();
+        let write_blob = |snap: &Path, rel: &str, data: &[u8]| -> VaultSnapshotEntry {
+            let sha = sha256_hex(data);
+            let vrel = format!("vault/blobs/{sha}");
+            fs::write(snap.join(&vrel), data).unwrap();
+            VaultSnapshotEntry {
+                relative_path: rel.to_string(),
+                vault_rel_path: vrel,
+                sha256: sha,
+                size_bytes: data.len() as u64,
+                backed_up_at: now,
+                unix_mode: None,
+            }
+        };
+
+        let ws_manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "ws-snap".to_string(),
+            created_at: now,
+            updated_at: now,
+            entries: vec![],
+            vault_entries: vec![
+                write_blob(&ws_snap, "skills/shared-skill/SKILL.md", ws_md),
+                write_blob(&ws_snap, "skills/shared-skill/references/note.txt", ws_ref),
+            ],
+            vault_links: vec![],
+        };
+        let g_manifest = SnapshotManifest {
+            version: SNAPSHOT_MANIFEST_VERSION,
+            snapshot_id: "g-snap".to_string(),
+            created_at: now,
+            updated_at: now,
+            entries: vec![],
+            vault_entries: vec![
+                write_blob(&g_snap, "skills/shared-skill/SKILL.md", g_md),
+                write_blob(&g_snap, "skills/shared-skill/references/note.txt", g_ref),
+            ],
+            vault_links: vec![],
+        };
+        fs::write(
+            ws_snap.join("snapshot.json"),
+            serde_json::to_vec(&ws_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            g_snap.join("snapshot.json"),
+            serde_json::to_vec(&g_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let ws_sha = sha256_hex(ws_md);
+        let g_sha = sha256_hex(g_md);
+        let mk_inv = |scope: ProjectionScope, sha: String| ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: now,
+            scope,
+            baseline_static_tokens: 0,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec![],
+            vaulted_skills: vec![VaultedSkillEntry {
+                name: "shared-skill".to_string(),
+                dir_name: "shared-skill".to_string(),
+                source_rel_path: "skills/shared-skill".to_string(),
+                vault_rel_path: "vault/blobs".to_string(),
+                file_count: 2,
+                sha256: sha,
+                description: "desc".to_string(),
+            }],
+            vaulted_links: vec![],
+        };
+
+        let mut ws_inv = mk_inv(ProjectionScope::Workspace, ws_sha);
+        let mut g_inv = mk_inv(ProjectionScope::Global, g_sha);
+        let mut store = RuntimeSkillResourceStore::default();
+        let empty = BTreeSet::new();
+        hydrate_vaulted_skills(&mut ws_inv, &ws_snap, "workspace", &mut store, &empty);
+        let ws_reserved: BTreeSet<String> = ws_inv.skills.iter().map(|s| s.id.clone()).collect();
+        hydrate_vaulted_skills(&mut g_inv, &g_snap, "global", &mut store, &ws_reserved);
+
+        let bytes = store
+            .read_skill_resource("skill:shared-skill", "references/note.txt")
+            .unwrap();
+        assert_eq!(
+            bytes, ws_ref,
+            "global vaulted blob must not overwrite workspace blob"
+        );
+    }
+
+    #[test]
+    fn load_and_validate_config_resolves_relative_telemetry_log_path_against_defining_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let cfg_dir = tmp.path().join("external-cfg");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("agy-lazy.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_workspace = false\ninclude_global = false\n[telemetry]\nenabled = true\nlog_path = \"logs/tel.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+        )
+        .unwrap();
+
+        let resolved = load_and_validate_config_detailed(&ws, Some(cfg_path), None).unwrap();
+        let expected = cfg_dir.join("logs/tel.jsonl");
+        assert_eq!(
+            PathBuf::from(resolved.loaded.config.telemetry.log_path.unwrap()),
+            expected
+        );
+    }
+
+    #[test]
+    fn untrusted_workspace_telemetry_log_path_resolves_against_config_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let agy_dir = ws.join(".agy-lazy");
+        let trust_file = tmp.path().join("trust.json");
+        fs::create_dir_all(&agy_dir).unwrap();
+
+        let ws_cfg_path = agy_dir.join("config.toml");
+        fs::write(
+            &ws_cfg_path,
+            "schema_version = 1\n[telemetry]\nlog_path = \"telemetry.jsonl\"\n",
+        )
+        .unwrap();
+
+        // Workspace-only untrusted config under .agy-lazy/config.toml must accept relative telemetry.jsonl.
+        let loaded = load_and_validate_config_detailed(&ws, None, Some(&trust_file)).unwrap();
+        assert_eq!(
+            PathBuf::from(loaded.loaded.config.telemetry.log_path.unwrap()),
+            agy_dir.join("telemetry.jsonl")
+        );
+
+        // Layered global + untrusted workspace merge must also accept relative telemetry.jsonl under .agy-lazy/.
+        let global_cfg = tmp.path().join("global-config.toml");
+        fs::write(
+            &global_cfg,
+            "schema_version = 1\n[discovery]\ninclude_global = true\n[telemetry]\nenabled = true\nlog_path = \"global-tel.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+        )
+        .unwrap();
+        let g_val: Value = toml::from_str(&fs::read_to_string(&global_cfg).unwrap()).unwrap();
+        let ws_val: Value = toml::from_str(&fs::read_to_string(&ws_cfg_path).unwrap()).unwrap();
+        let mut merged_val = g_val;
+        merge_json_objects(&mut merged_val, ws_val.clone());
+        let merged_cfg: AgyLazyConfig = serde_json::from_value(merged_val).unwrap();
+        let layered_loaded = LoadedConfig {
+            config: merged_cfg,
+            path: Some(ws_cfg_path.clone()),
+        };
+        enforce_untrusted_workspace_overlay(&ws, &ws_val, &ws_cfg_path, Some(&trust_file))
+            .expect("layered untrusted overlay telemetry.jsonl inside .agy-lazy/ must pass");
+        enforce_untrusted_workspace_config(&ws, &layered_loaded, Some(&trust_file))
+            .expect("untrusted config telemetry.jsonl inside .agy-lazy/ must pass");
+
+        // Relative telemetry.log_path escaping .agy-lazy/ (via agy-lazy.toml at workspace root) must fail closed.
+        let root_cfg_path = ws.join("agy-lazy.toml");
+        let root_overlay = serde_json::json!({ "telemetry": { "log_path": "telemetry.jsonl" } });
+        let err = enforce_untrusted_workspace_overlay(
+            &ws,
+            &root_overlay,
+            &root_cfg_path,
+            Some(&trust_file),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PolicyDenied);
     }
 }

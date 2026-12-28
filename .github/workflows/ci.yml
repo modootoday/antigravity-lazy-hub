@@ -86,8 +86,8 @@ jobs:
         shell: bash
         run: |
           python3 -c "import jsonschema, rfc3339_validator" 2>/dev/null \
-            || python3 -m pip install --quiet --break-system-packages "jsonschema[format-nongpl]" \
-            || python3 -m pip install --quiet "jsonschema[format-nongpl]"
+            || python3 -m pip install --quiet --break-system-packages "jsonschema[format-nongpl]==4.23.0" "rfc3339-validator==0.1.4" \
+            || python3 -m pip install --quiet "jsonschema[format-nongpl]==4.23.0" "rfc3339-validator==0.1.4"
 
       - name: Validate JSON files and Draft 2020-12 schemas
         shell: bash

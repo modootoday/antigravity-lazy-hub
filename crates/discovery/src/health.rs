@@ -15,7 +15,6 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 const MAX_ERROR_CHARS: usize = 240;
 static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct HealthFileLock {
     file: File,
@@ -132,7 +131,7 @@ fn unix_no_follow_flags(_read_only: bool) -> Option<i32> {
     }
 }
 
-fn open_regular_no_follow(
+pub(crate) fn open_regular_no_follow(
     path: &Path,
     opts: &mut OpenOptions,
     read_only: bool,
@@ -223,7 +222,7 @@ fn open_regular_no_follow(
     Ok((file, handle_meta))
 }
 
-fn verify_regular_file_target(
+pub(crate) fn verify_regular_file_target(
     path: &Path,
     label: &str,
 ) -> Result<Option<fs::Metadata>, AgyLazyError> {
@@ -330,45 +329,9 @@ impl ServerHealthStore {
                 })?;
             }
         }
-        verify_regular_file_target(&self.path, "server health file")?;
         let bytes = serde_json::to_vec_pretty(file)
             .map_err(|err| parse_err(format!("failed to serialize server health: {err}")))?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(SERVER_HEALTH_FILENAME);
-        let tmp_path = self
-            .path
-            .with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> Result<(), std::io::Error> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(parse_err(format!(
-                "failed to write temp server health '{}': {err}",
-                tmp_path.display()
-            )));
-        }
-        fs::rename(&tmp_path, &self.path).map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            parse_err(format!(
-                "failed to finalize server health '{}': {err}",
-                self.path.display()
-            ))
-        })
+        crate::cache::write_atomic_file(&self.path, &bytes, "server health file")
     }
 
     /// Returns `Some(entry)` when `server_name` currently has an open circuit at `now_ms`.
@@ -515,72 +478,146 @@ fn is_sensitive_key(key: &str) -> bool {
             | "client_secret"
             | "password"
             | "authorization"
+            | "key"
+            | "cookie"
+            | "auth"
+            | "session"
+            | "bearer"
+            | "basic"
     )
 }
 
-fn has_secret_prefix(raw: &str) -> bool {
-    let bare = raw.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`'
-        )
-    });
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "AIza",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AKIA",
-        "glpat-",
-        "eyJ",
-    ];
-    PREFIXES.iter().any(|p| bare.starts_with(p))
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "AKIA",
+    "glpat-",
+    "eyJ",
+];
+
+fn has_secret_prefix_at(s: &str) -> bool {
+    SECRET_PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
-fn redact_url_userinfo(tok: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut cursor = 0usize;
-    let mut modified = false;
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
 
-    while let Some(rel_scheme) = tok[cursor..].find("://") {
-        let after_scheme = cursor + rel_scheme + 3;
-        let rest = &tok[after_scheme..];
-        let delim_pos = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-        let authority = &rest[..delim_pos];
-        if let Some(at_pos) = authority.rfind('@') {
-            if at_pos > 0 {
-                if !modified {
-                    out.reserve(tok.len());
-                    out.push_str(&tok[..cursor]);
-                    modified = true;
-                }
-                out.push_str(&tok[cursor..after_scheme]);
-                out.push_str("[REDACTED]@");
-                out.push_str(&authority[at_pos + 1..]);
-                cursor = after_scheme + delim_pos;
-                continue;
-            }
+fn is_unquoted_value_delim(c: char, allow_single_quote: bool) -> bool {
+    c.is_whitespace()
+        || (!allow_single_quote && c == '\'')
+        || matches!(
+            c,
+            '&' | ';' | '#' | ',' | '"' | ')' | ']' | '}' | '>' | '<' | '`'
+        )
+}
+
+fn is_after_quote_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | ':' | '=' | '&' | '#')
+}
+
+fn is_url_authority_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '/' | '?' | '#' | '\\' | '"' | '\'' | ',' | ';' | ')' | '}' | ']' | '>' | '<'
+        )
+}
+
+fn skip_ws(s: &str, start: usize) -> usize {
+    let mut i = start;
+    for ch in s[start..].chars() {
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else {
+            break;
         }
-        if modified {
-            out.push_str(&tok[cursor..after_scheme + delim_pos]);
-        }
-        cursor = after_scheme + delim_pos;
     }
+    i
+}
 
-    if modified {
-        out.push_str(&tok[cursor..]);
-        Some(out)
+/// Matches a leading quote (`"`, `'`) or JSON/Debug-escaped quote (`\"`, `\'`).
+/// Returns `(quote_char, prefix_byte_len, is_escaped)`.
+fn match_quote_prefix(s: &str) -> Option<(char, usize, bool)> {
+    if s.starts_with('"') {
+        Some(('"', 1, false))
+    } else if s.starts_with('\'') {
+        Some(('\'', 1, false))
+    } else if s.starts_with("\\\"") {
+        Some(('"', 2, true))
+    } else if s.starts_with("\\'") {
+        Some(('\'', 2, true))
     } else {
         None
     }
 }
 
-fn find_unescaped_quote(s: &str, quote: char) -> Option<usize> {
+/// Matches a leading `Bearer` or `Basic` scheme (case-insensitive) followed by whitespace
+/// (including newlines). Returns `after_ws` relative to `s`.
+fn match_auth_scheme_ws(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let lower_len = if bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"bearer") {
+        6
+    } else if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"basic") {
+        5
+    } else {
+        return None;
+    };
+    let after_ws = skip_ws(s, lower_len);
+    if after_ws > lower_len {
+        Some(after_ws)
+    } else {
+        None
+    }
+}
+
+/// Consumes a quoted value starting immediately after the opening quote (or escaped quote).
+/// Handles backslash escapes (`\"`, `\'`, `\\`) and embedded matching quotes followed by
+/// non-delimiter continuation characters (e.g. `"Bearer part1"part2"`).
+/// Returns `(consumed_bytes_including_closing_quote, closed_with_quote)`.
+fn consume_quoted_value(s: &str, quote: char, is_escaped_quote: bool) -> (usize, bool) {
+    if is_escaped_quote {
+        let mut idx = 0usize;
+        let bytes = s.as_bytes();
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\\' {
+                if bytes.get(idx + 1) == Some(&b'\\') {
+                    idx += 2;
+                    continue;
+                }
+                if bytes.get(idx + 1) == Some(&(quote as u8)) {
+                    let after_q = idx + 2;
+                    match s[after_q..].chars().next() {
+                        None => return (after_q, true),
+                        Some(next) if is_after_quote_delimiter(next) || next == quote => {
+                            return (after_q, true);
+                        }
+                        Some(_) => {
+                            idx = after_q;
+                            continue;
+                        }
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+            if b == quote as u8 {
+                // Hit an unescaped outer string terminator before seeing closing escaped quote.
+                return (idx, false);
+            }
+            idx += s[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+        return (s.len(), false);
+    }
+
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
         if escaped {
@@ -592,240 +629,256 @@ fn find_unescaped_quote(s: &str, quote: char) -> Option<usize> {
             continue;
         }
         if ch == quote {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn is_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-fn redact_key_value_pairs(input: &str) -> (String, bool) {
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    let mut modified = false;
-    let bytes = input.as_bytes();
-
-    while pos < bytes.len() {
-        let rel_sep = input[pos..].find(['=', ':']);
-        let Some(offset) = rel_sep else {
-            out.push_str(&input[pos..]);
-            break;
-        };
-        let sep_pos = pos + offset;
-        let sep_char = input.as_bytes()[sep_pos] as char;
-
-        // Walk backwards from sep_pos over optional closing quotes (for JSON `"api_key": "val"`)
-        // to extract the candidate key identifier after a non-key boundary.
-        let mut key_end = sep_pos;
-        if sep_char == ':' && key_end > pos && matches!(bytes[key_end - 1], b'"' | b'\'') {
-            key_end -= 1;
-        }
-        let mut key_start = key_end;
-        while key_start > pos && is_key_char(bytes[key_start - 1] as char) {
-            key_start -= 1;
-        }
-        let key = input[key_start..key_end].to_ascii_lowercase();
-        let after_sep = sep_pos + 1;
-        let val_slice = &input[after_sep..];
-
-        // Skip URL scheme `http://` / `https://` colons.
-        let is_scheme = sep_char == ':' && val_slice.starts_with("//");
-        // For `:` separator, require sensitive key to start at a non-key boundary and have non-empty value.
-        let has_val =
-            !val_slice.is_empty() && !matches!(val_slice.as_bytes()[0], b'&' | b';' | b'#' | b',');
-
-        if !is_scheme && is_sensitive_key(&key) && has_val {
-            out.push_str(&input[pos..=sep_pos]);
-            let val_end = if sep_char == '=' {
-                val_slice
-                    .find(['&', ';', '#', ',', '"', '\'', ')', '}'])
-                    .map(|rel| after_sep + rel)
-                    .unwrap_or(input.len())
-            } else {
-                // Skip optional quote right after `:` when value is `"secret"`.
-                let (quote, start) = match val_slice.as_bytes().first() {
-                    Some(b'"') => (Some('"'), after_sep + 1),
-                    Some(b'\'') => (Some('\''), after_sep + 1),
-                    _ => (None, after_sep),
-                };
-                if let Some(q) = quote {
-                    out.push(q);
-                    if let Some(end_rel) = find_unescaped_quote(&input[start..], q) {
-                        out.push_str("[REDACTED]");
-                        out.push(q);
-                        pos = start + end_rel + 1;
-                        modified = true;
-                        continue;
-                    }
-                    input.len()
-                } else {
-                    val_slice
-                        .find(['&', ';', '#', ',', ')', '}'])
-                        .map(|rel| after_sep + rel)
-                        .unwrap_or(input.len())
-                }
-            };
-            // Preserve a trailing closing quote if `=` value was wrapped in quotes.
-            if sep_char == '=' && matches!(val_slice.as_bytes().first(), Some(b'"' | b'\'')) {
-                let q = val_slice.as_bytes()[0] as char;
-                out.push(q);
-                out.push_str("[REDACTED]");
-                if let Some(end_rel) = find_unescaped_quote(&input[after_sep + 1..], q) {
-                    out.push(q);
-                    pos = after_sep + 1 + end_rel + 1;
-                } else {
-                    pos = input.len();
-                }
-            } else {
-                out.push_str("[REDACTED]");
-                pos = val_end;
+            let after_q = idx + ch.len_utf8();
+            match s[after_q..].chars().next() {
+                None => return (after_q, true),
+                Some(next) if is_after_quote_delimiter(next) => return (after_q, true),
+                // Embedded matching quote followed by continuation characters; keep consuming.
+                Some(_) => continue,
             }
-            modified = true;
-            continue;
         }
-
-        out.push_str(&input[pos..=sep_pos]);
-        pos = after_sep;
     }
-
-    (out, modified)
+    (s.len(), false)
 }
 
-fn token_ends_with_sensitive_colon(tok: &str) -> bool {
-    let trimmed = tok.trim_end_matches(['"', '\'', ',']);
-    let Some(before_colon) = trimmed.strip_suffix(':') else {
-        return false;
+fn consume_unquoted_value(s: &str, allow_single_quote: bool) -> usize {
+    for (idx, ch) in s.char_indices() {
+        if is_unquoted_value_delim(ch, allow_single_quote) {
+            return idx;
+        }
+    }
+    s.len()
+}
+
+fn redact_quoted_secret(
+    raw: &str,
+    start_after_open_quote: usize,
+    quote: char,
+    is_escaped_quote: bool,
+    out: &mut String,
+) -> usize {
+    let rest = &raw[start_after_open_quote..];
+    let mut val_start = start_after_open_quote;
+    if let Some(after_ws) = match_auth_scheme_ws(rest) {
+        out.push_str(&rest[..after_ws]);
+        val_start = start_after_open_quote + after_ws;
+    }
+    let val_rest = &raw[val_start..];
+    let (consumed, closed) = consume_quoted_value(val_rest, quote, is_escaped_quote);
+    let close_len = if is_escaped_quote {
+        2
+    } else {
+        quote.len_utf8()
     };
-    let clean = before_colon.trim_end_matches(['"', '\'']);
-    let key_start = clean
-        .char_indices()
-        .rfind(|(_, c)| !is_key_char(*c))
-        .map(|(idx, c)| idx + c.len_utf8())
-        .unwrap_or(0);
-    let key = clean[key_start..].to_ascii_lowercase();
-    is_sensitive_key(&key)
+    let content_len = if closed {
+        consumed.saturating_sub(close_len)
+    } else {
+        consumed
+    };
+    if content_len > 0 {
+        out.push_str("[REDACTED]");
+    }
+    if closed {
+        if is_escaped_quote {
+            out.push('\\');
+        }
+        out.push(quote);
+    }
+    val_start + consumed
 }
 
-/// Redacts common credential patterns before truncating error text for `.server-health.json`.
+fn redact_secret_value(raw: &str, start: usize, in_double_quote: bool, out: &mut String) -> usize {
+    let ws_end = skip_ws(raw, start);
+    let rest = &raw[ws_end..];
+    let Some(first) = rest.chars().next() else {
+        return start;
+    };
+    if let Some((q, q_len, q_escaped)) = match_quote_prefix(rest) {
+        out.push_str(&raw[start..ws_end]);
+        out.push_str(&rest[..q_len]);
+        return redact_quoted_secret(raw, ws_end + q_len, q, q_escaped, out);
+    }
+    if is_unquoted_value_delim(first, in_double_quote) {
+        return start;
+    }
+    out.push_str(&raw[start..ws_end]);
+    let mut val_start = ws_end;
+    if let Some(after_ws) = match_auth_scheme_ws(rest) {
+        out.push_str(&rest[..after_ws]);
+        val_start = ws_end + after_ws;
+        let after_scheme = &raw[val_start..];
+        let Some(next_ch) = after_scheme.chars().next() else {
+            return val_start;
+        };
+        if let Some((q, q_len, q_escaped)) = match_quote_prefix(after_scheme) {
+            out.push_str(&after_scheme[..q_len]);
+            return redact_quoted_secret(raw, val_start + q_len, q, q_escaped, out);
+        }
+        if is_unquoted_value_delim(next_ch, in_double_quote) {
+            return val_start;
+        }
+    }
+    let consumed = consume_unquoted_value(&raw[val_start..], in_double_quote);
+    if consumed == 0 {
+        return val_start;
+    }
+    out.push_str("[REDACTED]");
+    val_start + consumed
+}
+
+/// Redacts common credential patterns using a single-pass, quote-aware scanner
+/// before truncating error text for `.server-health.json`.
 pub fn redact_secrets(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut tokens = raw.split_whitespace();
-    while let Some(tok) = tokens.next() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let leading_quote = tok.chars().next().filter(|c| *c == '"' || *c == '\'');
-        let stripped_scheme = tok.trim_start_matches(['"', '\'']);
-        if stripped_scheme.eq_ignore_ascii_case("bearer")
-            || stripped_scheme.eq_ignore_ascii_case("basic")
-        {
-            out.push_str(tok);
-            if let Some(next_tok) = tokens.next() {
-                out.push_str(" [REDACTED]");
-                if let Some(q) = leading_quote {
-                    if let Some(q_pos) = next_tok.rfind(q) {
-                        out.push_str(&next_tok[q_pos..]);
-                    }
+    let mut i = 0usize;
+    let mut in_double_quote = false;
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+
+        // 1. URL userinfo authority (`scheme://userinfo@host`).
+        if rest.starts_with("://") {
+            out.push_str("://");
+            i += 3;
+            let auth_slice = &raw[i..];
+            let auth_len = auth_slice
+                .char_indices()
+                .find(|(_, c)| is_url_authority_delim(*c))
+                .map(|(idx, _)| idx)
+                .unwrap_or(auth_slice.len());
+            let authority = &auth_slice[..auth_len];
+            if let Some(at_pos) = authority.rfind('@') {
+                if at_pos > 0 {
+                    out.push_str("[REDACTED]@");
+                    out.push_str(&authority[at_pos + 1..]);
+                    i += auth_len;
+                    continue;
                 }
             }
+            out.push_str(authority);
+            i += auth_len;
             continue;
         }
 
-        // Redact next token when a token ends with `<sensitive_key>:`.
-        // Still run URL userinfo & KV redaction on `tok` itself so earlier secrets in the
-        // same token (e.g., `{"password":"leak","token": "next"}`) are not leaked.
-        if token_ends_with_sensitive_colon(tok) {
-            let working = redact_url_userinfo(tok).unwrap_or_else(|| tok.to_string());
-            let (redacted_kv, kv_changed) = redact_key_value_pairs(&working);
-            if kv_changed {
-                out.push_str(&redacted_kv);
-            } else {
-                out.push_str(&working);
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        // 2. Quoted or escaped-quoted auth schemes (e.g. `error("Bearer secret123")`, `\"Bearer s\"`).
+        if let Some((q, q_len, q_escaped)) = match_quote_prefix(rest) {
+            let after_q = i + q_len;
+            if match_auth_scheme_ws(&raw[after_q..]).is_some() {
+                out.push_str(&rest[..q_len]);
+                i = redact_quoted_secret(raw, after_q, q, q_escaped, &mut out);
+                continue;
             }
-            if let Some(next_tok) = tokens.next() {
-                let next_bare = next_tok.trim_start_matches(['"', '\'']);
-                if next_bare.eq_ignore_ascii_case("bearer")
-                    || next_bare.eq_ignore_ascii_case("basic")
+            if !q_escaped && q == '"' {
+                in_double_quote = !in_double_quote;
+            }
+            out.push_str(&rest[..q_len]);
+            i = after_q;
+            continue;
+        }
+
+        // Preserve backslash escapes so `\"` or `\\` cannot corrupt `in_double_quote` parity.
+        if ch == '\\' {
+            if let Some(next_ch) = rest[1..].chars().next() {
+                let adv = 1 + next_ch.len_utf8();
+                out.push_str(&rest[..adv]);
+                i += adv;
+                continue;
+            }
+        }
+
+        // 3. ASCII key/token runs at non-key boundaries.
+        if is_key_char(ch) {
+            let run_len = rest
+                .char_indices()
+                .find(|(_, c)| !is_key_char(*c))
+                .map(|(idx, _)| idx)
+                .unwrap_or(rest.len());
+            let run = &rest[..run_len];
+            let after_run = i + run_len;
+            let lower = run.to_ascii_lowercase();
+
+            // 3a. Sensitive key followed by optional closing quote + optional ws + `=`/`:`.
+            if is_sensitive_key(&lower) {
+                let mut sep_probe = after_run;
+                let mut saw_key_quote = None;
+                if let Some((q, q_len, q_escaped)) = match_quote_prefix(&raw[sep_probe..]) {
+                    let q_end = sep_probe + q_len;
+                    let ws_after_q = skip_ws(raw, q_end);
+                    if raw[ws_after_q..].starts_with(':') || raw[ws_after_q..].starts_with('=') {
+                        sep_probe = ws_after_q;
+                        saw_key_quote = Some((q, q_escaped));
+                    }
+                }
+                if saw_key_quote.is_none() {
+                    sep_probe = skip_ws(raw, after_run);
+                }
+                if let Some(sep) = raw[sep_probe..]
+                    .chars()
+                    .next()
+                    .filter(|c| *c == '=' || *c == ':')
                 {
-                    out.push(' ');
-                    out.push_str(next_tok);
-                    if let Some(secret_tok) = tokens.next() {
-                        out.push_str(" [REDACTED]");
-                        let trail_q = secret_tok
-                            .chars()
-                            .last()
-                            .filter(|c| *c == '"' || *c == '\'');
-                        if let Some(q) = trail_q {
-                            out.push(q);
-                        }
+                    if saw_key_quote == Some(('"', false)) && in_double_quote {
+                        in_double_quote = false;
                     }
-                } else {
-                    out.push_str(" [REDACTED]");
-                    let trail = next_tok
-                        .trim_end_matches([',', ';'])
-                        .chars()
-                        .last()
-                        .filter(|c| *c == '"' || *c == '\'');
-                    if let Some(q) = trail {
-                        out.push(q);
+                    let after_sep = sep_probe + sep.len_utf8();
+                    let is_scheme = sep == ':' && raw[after_sep..].starts_with("//");
+                    if !is_scheme {
+                        out.push_str(&raw[i..after_sep]);
+                        let next_i = redact_secret_value(raw, after_sep, in_double_quote, &mut out);
+                        i = if next_i > after_sep {
+                            next_i
+                        } else {
+                            after_sep
+                        };
+                        continue;
                     }
                 }
             }
-            continue;
-        }
 
-        // Step 1: redact URL userinfo credentials (`scheme://userinfo@host`, including single-token).
-        let working = redact_url_userinfo(tok).unwrap_or_else(|| tok.to_string());
-
-        // Step 2: redact sensitive `key=val` / `key:val` anywhere after non-key boundaries
-        // (including URL query/fragment params like `?token=...&api_key=...`).
-        let (redacted_kv, kv_changed) = redact_key_value_pairs(&working);
-        if kv_changed {
-            out.push_str(&redacted_kv);
-            // Handle trailing `Bearer <token>` / `Basic <token>` split across whitespace
-            // after quoted or unquoted `authorization=Bearer ...` / `authorization:Bearer ...`.
-            let lower = working.to_ascii_lowercase();
-            let trailing_scheme = [
-                ("\"bearer", Some('"')),
-                ("'bearer", Some('\'')),
-                ("\"basic", Some('"')),
-                ("'basic", Some('\'')),
-                ("=bearer", None),
-                ("=basic", None),
-                (":bearer", None),
-                (":basic", None),
-            ]
-            .into_iter()
-            .find(|(suffix, _)| lower.ends_with(suffix));
-            if let Some((_, quote)) = trailing_scheme {
-                if let Some(next_tok) = tokens.next() {
-                    if let Some(q) = quote {
-                        if let Some(q_pos) = next_tok.rfind(q) {
-                            out.push_str(&next_tok[q_pos..]);
+            // 3b. Standalone `Bearer <secret>` / `Basic <secret>` followed by whitespace.
+            if lower == "bearer" || lower == "basic" {
+                if let Some(after_ws) = match_auth_scheme_ws(rest) {
+                    let val_pos = i + after_ws;
+                    let after_scheme = &raw[val_pos..];
+                    if let Some(next_ch) = after_scheme.chars().next() {
+                        if let Some((q, q_len, q_escaped)) = match_quote_prefix(after_scheme) {
+                            out.push_str(&rest[..after_ws]);
+                            out.push_str(&after_scheme[..q_len]);
+                            i = redact_quoted_secret(raw, val_pos + q_len, q, q_escaped, &mut out);
+                            continue;
                         }
-                    } else if let Some(p) = next_tok
-                        .chars()
-                        .last()
-                        .filter(|c| matches!(c, ',' | ';' | ')' | '}'))
-                    {
-                        out.push(p);
+                        if !is_unquoted_value_delim(next_ch, in_double_quote) {
+                            out.push_str(&rest[..after_ws]);
+                            let consumed = consume_unquoted_value(after_scheme, in_double_quote);
+                            out.push_str("[REDACTED]");
+                            i = val_pos + consumed;
+                            continue;
+                        }
                     }
                 }
             }
+
+            // 3c. Well-known secret prefixes (e.g. `sk-`, `ghp_`, `AIza`, `eyJ` including `.sig`).
+            if has_secret_prefix_at(rest) {
+                let consumed = consume_unquoted_value(rest, in_double_quote);
+                out.push_str("[REDACTED]");
+                i += consumed.max(run_len);
+                continue;
+            }
+
+            out.push_str(run);
+            i = after_run;
             continue;
         }
 
-        // Step 3: redact well-known secret token prefixes after stripping surrounding punctuation.
-        if has_secret_prefix(&working) {
-            out.push_str("[REDACTED]");
-            continue;
-        }
-
-        out.push_str(&working);
+        out.push(ch);
+        i += ch.len_utf8();
     }
+
     out
 }
 
@@ -1007,5 +1060,162 @@ mod tests {
                 .starts_with("https://one.example/?next=https://[REDACTED]@three.example/end"),
             "prefix URL dropped: {prefix_url}"
         );
+    }
+
+    #[test]
+    fn redact_secrets_single_pass_lexer_covers_h5_edge_cases() {
+        let cases = [
+            (
+                "api_key= secret123 next",
+                &["secret123"][..],
+                &["next"][..],
+            ),
+            (
+                r#"token="part1 part2" ok"#,
+                &["part1", "part2"][..],
+                &["ok"][..],
+            ),
+            (
+                r#"{"api_key": "part1 part2", "safe": 1}"#,
+                &["part1", "part2"][..],
+                &[r#""safe": 1"#][..],
+            ),
+            (
+                r#"{"Authorization":"Bearer s1, s2"}"#,
+                &["s1", "s2"][..],
+                &["Bearer"][..],
+            ),
+            (
+                "key=kval cookie=cval auth=aval session=sval bearer=bval basic=basval",
+                &["kval", "cval", "aval", "sval", "bval", "basval"][..],
+                &[][..],
+            ),
+            (
+                "https://api.example/x?key=AIzaSySECRET123&foo=sk-live999&error=ghp_abc123&id=eyJhbG.sig",
+                &["AIzaSySECRET123", "sk-live999", "ghp_abc123", "eyJhbG", "sig"][..],
+                &["api.example"][..],
+            ),
+            (
+                r#"error("Bearer secret123")"#,
+                &["secret123"][..],
+                &["error(", "Bearer"][..],
+            ),
+            (
+                "Bearer:secret123",
+                &["secret123"][..],
+                &["Bearer:"][..],
+            ),
+            (
+                r#""Bearer part1"part2""#,
+                &["part1", "part2"][..],
+                &["Bearer"][..],
+            ),
+            (
+                "한국어접두사 token=비밀값_123 끝",
+                &["비밀값_123"][..],
+                &["한국어접두사", "끝"][..],
+            ),
+        ];
+
+        for (input, forbidden, required) in cases {
+            let redacted = redact_secrets(input);
+            for leak in forbidden {
+                assert!(
+                    !redacted.contains(leak),
+                    "secret {leak:?} leaked for input {input:?} -> {redacted:?}"
+                );
+            }
+            for keep in required {
+                assert!(
+                    redacted.contains(keep),
+                    "expected {keep:?} preserved for input {input:?} -> {redacted:?}"
+                );
+            }
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "expected [REDACTED] for input {input:?} -> {redacted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_covers_escaped_quotes_newlines_quoted_eq_and_embedded_apostrophe() {
+        let cases = [
+            (
+                r#"{"msg": "token=\"secret123\""}"#,
+                &["secret123"][..],
+                &[r#"\"[REDACTED]\""#][..],
+            ),
+            (
+                r#"api_key: \"secret123\""#,
+                &["secret123"][..],
+                &[r#"api_key: \"[REDACTED]\""#][..],
+            ),
+            (
+                r#"Authorization: Bearer \"secret123\""#,
+                &["secret123"][..],
+                &[r#"Bearer \"[REDACTED]\""#][..],
+            ),
+            (
+                r#"{"msg": "token=\"part1\"part2\""}"#,
+                &["part1", "part2"][..],
+                &[r#"\"[REDACTED]\""#][..],
+            ),
+            (
+                "Authorization: Bearer\nsecret123",
+                &["secret123"][..],
+                &["Bearer\n[REDACTED]"][..],
+            ),
+            (
+                "Bearer\r\nsecret123",
+                &["secret123"][..],
+                &["Bearer\r\n[REDACTED]"][..],
+            ),
+            (
+                "token:\n  secret123",
+                &["secret123"][..],
+                &["token:\n  [REDACTED]"][..],
+            ),
+            (
+                "api_key=\nsecret123",
+                &["secret123"][..],
+                &["api_key=\n[REDACTED]"][..],
+            ),
+            (
+                r#""api_key"="secret123""#,
+                &["secret123"][..],
+                &[r#""api_key"="[REDACTED]""#][..],
+            ),
+            (
+                "'token' = 'secret123'",
+                &["secret123"][..],
+                &["'token' = '[REDACTED]'"][..],
+            ),
+            (
+                r#"err="password=p'ssw0rd""#,
+                &["p'ssw0rd", "ssw0rd"][..],
+                &[r#"err="password=[REDACTED]""#][..],
+            ),
+        ];
+
+        for (input, forbidden, required) in cases {
+            let redacted = redact_secrets(input);
+            for leak in forbidden {
+                assert!(
+                    !redacted.contains(leak),
+                    "secret {leak:?} leaked for input {input:?} -> {redacted:?}"
+                );
+            }
+            for keep in required {
+                assert!(
+                    redacted.contains(keep),
+                    "expected {keep:?} preserved for input {input:?} -> {redacted:?}"
+                );
+            }
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "expected [REDACTED] for input {input:?} -> {redacted:?}"
+            );
+        }
     }
 }

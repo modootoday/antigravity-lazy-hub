@@ -112,7 +112,7 @@ pub fn load_agy_plugin_metadata() -> BTreeMap<String, PluginExternalMeta> {
 /// Parses JSON output from `agy plugin list --json`, accepting either a top-level array or
 /// an object with a `"plugins"` array.
 pub fn parse_agy_plugin_list_json(raw: &str) -> BTreeMap<String, PluginExternalMeta> {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+    let Ok(value) = serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(raw)) else {
         return BTreeMap::new();
     };
     let items = match value {
@@ -244,19 +244,18 @@ pub fn scan_plugin_capabilities(
             "remote_auth.json",
             ".antigravity-plugin/remote_auth.json",
         ] {
-            collect_provider_keys(&plugin_dir.join(rel), &mut auth_provider_set);
+            if is_non_symlink_under(&plugin_dir, rel) {
+                collect_provider_keys(&plugin_dir.join(rel), &mut auth_provider_set);
+            }
         }
 
         let mut seen_server_names = BTreeSet::new();
         let mut oauth_managed_set = BTreeSet::new();
         for &rel in PLUGIN_MCP_CONFIG_CANDIDATES {
-            let mcp_path = plugin_dir.join(rel);
-            let Ok(meta) = fs::symlink_metadata(&mcp_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            if !is_non_symlink_under(&plugin_dir, rel) {
                 continue;
             }
+            let mcp_path = plugin_dir.join(rel);
             match fs::read_to_string(&mcp_path) {
                 Ok(raw) => {
                     collect_mcp_auth_provider_types_from_str(&raw, &mut auth_provider_set);
@@ -294,17 +293,16 @@ pub fn scan_plugin_capabilities(
         }
         // Scan inline `mcpServers` inside `plugin.json` / `.antigravity-plugin/plugin.json`.
         for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
-            let manifest_path = plugin_dir.join(manifest_rel);
-            let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            if !is_non_symlink_under(&plugin_dir, manifest_rel) {
                 continue;
             }
+            let manifest_path = plugin_dir.join(manifest_rel);
             let Ok(raw) = fs::read_to_string(&manifest_path) else {
                 continue;
             };
-            let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(Value::Object(root)) =
+                serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(&raw))
+            else {
                 continue;
             };
             let Some(inline_servers) = root.get("mcpServers") else {
@@ -487,13 +485,11 @@ pub fn is_plugin_manifest_disabled(plugin_dir: &Path) -> bool {
 }
 
 fn read_plugin_manifest(plugin_dir: &Path) -> Option<serde_json::Map<String, Value>> {
-    let primary = plugin_dir.join("plugin.json");
-    if primary.is_file() {
-        return read_optional_json_object(&primary);
+    if is_non_symlink_under(plugin_dir, "plugin.json") {
+        return read_optional_json_object(&plugin_dir.join("plugin.json"));
     }
-    let fallback = plugin_dir.join(".antigravity-plugin").join("plugin.json");
-    if fallback.is_file() {
-        return read_optional_json_object(&fallback);
+    if is_non_symlink_under(plugin_dir, ".antigravity-plugin/plugin.json") {
+        return read_optional_json_object(&plugin_dir.join(".antigravity-plugin/plugin.json"));
     }
     None
 }
@@ -515,7 +511,9 @@ fn collect_provider_keys(path: &Path, out: &mut BTreeSet<String>) {
 }
 
 fn collect_mcp_auth_provider_types_from_str(raw: &str, out: &mut BTreeSet<String>) {
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw) else {
+    let Ok(Value::Object(root)) =
+        serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(raw))
+    else {
         return;
     };
     extract_mcp_auth_provider_types(&root, out);
@@ -536,13 +534,13 @@ fn extract_mcp_auth_provider_types(
         if server.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        if let Some(provider_type) = server
-            .get("authProviderType")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.insert(provider_type.to_string());
+        if let Some(val) = server.get("authProviderType") {
+            if crate::manifest::is_non_empty_auth_provider_type(val) {
+                match val {
+                    Value::String(s) => out.insert(s.trim().to_string()),
+                    _ => out.insert(val.to_string()),
+                };
+            }
         }
     }
 }
@@ -561,8 +559,44 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
+pub(crate) fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file())
+}
+
+pub(crate) fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_dir())
+}
+
+/// Checks that every intermediate directory component of `rel` under `root` is a non-symlink
+/// directory and that the leaf entry is a non-symlink regular file. Rejects `..` and root paths.
+pub(crate) fn is_non_symlink_under(root: &Path, rel: impl AsRef<Path>) -> bool {
+    let mut components = rel.as_ref().components().peekable();
+    let mut current = root.to_path_buf();
+    let mut saw_any = false;
+    while let Some(comp) = components.next() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                saw_any = true;
+                current.push(part);
+                if components.peek().is_some() {
+                    if !is_non_symlink_dir(&current) {
+                        return false;
+                    }
+                } else if !is_non_symlink_file(&current) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_any
+}
+
 fn read_optional_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    if !path.is_file() {
+    if !is_non_symlink_file(path) {
         return None;
     }
     let raw = match fs::read_to_string(path) {
@@ -575,7 +609,7 @@ fn read_optional_json_object(path: &Path) -> Option<serde_json::Map<String, Valu
             return None;
         }
     };
-    match serde_json::from_str::<Value>(&raw) {
+    match serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(&raw)) {
         Ok(Value::Object(map)) => Some(map),
         Ok(_) => {
             eprintln!(
@@ -606,7 +640,7 @@ fn json_field_is_active(value: Option<&Value>) -> bool {
 }
 
 fn dir_is_non_empty(path: &Path) -> bool {
-    if !path.is_dir() {
+    if !is_non_symlink_dir(path) {
         return false;
     }
     fs::read_dir(path)
@@ -829,21 +863,15 @@ pub fn measure_plugin_rules_bytes(
     let mut seen = BTreeSet::new();
     for raw_name in enabled_plugins {
         let plugin_name = raw_name.trim();
-        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name.to_string()) {
+        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name_key(plugin_name)) {
             continue;
         }
         let plugin_dir = config_root.join("plugins").join(plugin_name);
-        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if !is_non_symlink_dir(&plugin_dir) {
             continue;
         }
         let rules_dir = plugin_dir.join("rules");
-        let Ok(meta) = fs::symlink_metadata(&rules_dir) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+        if !is_non_symlink_dir(&rules_dir) {
             continue;
         }
         let mut count = 0usize;
@@ -867,21 +895,15 @@ pub fn measure_plugin_rules_files(
     let mut seen = BTreeSet::new();
     for raw_name in enabled_plugins {
         let plugin_name = raw_name.trim();
-        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name.to_string()) {
+        if !is_plain_dir_name(plugin_name) || !seen.insert(plugin_name_key(plugin_name)) {
             continue;
         }
         let plugin_dir = config_root.join("plugins").join(plugin_name);
-        let Ok(plugin_meta) = fs::symlink_metadata(&plugin_dir) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&plugin_meta) || !plugin_meta.file_type().is_dir() {
+        if !is_non_symlink_dir(&plugin_dir) {
             continue;
         }
         let rules_dir = plugin_dir.join("rules");
-        let Ok(rules_meta) = fs::symlink_metadata(&rules_dir) else {
-            continue;
-        };
-        if is_symlink_or_reparse_point(&rules_meta) || !rules_meta.file_type().is_dir() {
+        if !is_non_symlink_dir(&rules_dir) {
             continue;
         }
         let mut files = BTreeMap::new();
@@ -1269,13 +1291,10 @@ pub fn discover_plugin_mcp_proxy_targets(
         let mut candidate_server_maps: Vec<(&str, serde_json::Map<String, Value>)> = Vec::new();
 
         for &rel in PLUGIN_MCP_CONFIG_CANDIDATES {
-            let mcp_file = plugin_dir.join(rel);
-            let Ok(meta) = fs::symlink_metadata(&mcp_file) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            if !is_non_symlink_under(&plugin_dir, rel) {
                 continue;
             }
+            let mcp_file = plugin_dir.join(rel);
             let raw = match fs::read_to_string(&mcp_file) {
                 Ok(raw) => raw,
                 Err(err) => {
@@ -1286,7 +1305,7 @@ pub fn discover_plugin_mcp_proxy_targets(
                     continue;
                 }
             };
-            let root = match serde_json::from_str::<Value>(&raw) {
+            let root = match serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(&raw)) {
                 Ok(Value::Object(map)) => map,
                 Ok(_) => {
                     eprintln!(
@@ -1311,11 +1330,9 @@ pub fn discover_plugin_mcp_proxy_targets(
                     continue;
                 };
                 let is_disabled = spec.get("disabled").and_then(Value::as_bool) == Some(true);
-                let has_auth_provider = spec.get("authProviderType").is_some_and(|v| match v {
-                    Value::Null => false,
-                    Value::String(s) => !s.trim().is_empty(),
-                    _ => true,
-                });
+                let has_auth_provider = spec
+                    .get("authProviderType")
+                    .is_some_and(crate::manifest::is_non_empty_auth_provider_type);
                 if is_disabled || has_auth_provider {
                     plugin_protected_servers.insert(srv_name.clone());
                 }
@@ -1384,7 +1401,7 @@ pub fn discover_plugin_mcp_proxy_targets(
 /// endpoint field such as `command`, `url`, or `serverUrl`) from
 /// `com.google.antigravity/mcp_config.json` so sibling full server definitions parse cleanly.
 pub fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
-    let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(mut val) = serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(raw)) else {
         return raw.to_string();
     };
     let Some(servers) = val.get_mut("mcpServers").and_then(Value::as_object_mut) else {
@@ -1396,11 +1413,9 @@ pub fn strip_partial_auth_overlay_entries_json(raw: &str) -> String {
         };
         let has_endpoint =
             obj.contains_key("command") || obj.contains_key("url") || obj.contains_key("serverUrl");
-        let has_auth_provider = obj.get("authProviderType").is_some_and(|v| match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        });
+        let has_auth_provider = obj
+            .get("authProviderType")
+            .is_some_and(crate::manifest::is_non_empty_auth_provider_type);
         has_endpoint || !has_auth_provider
     });
     serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
@@ -1514,5 +1529,127 @@ mod tests {
             .unwrap();
         assert_eq!(first.server_names, vec!["srv-a", "srv-inv"]);
         assert_eq!(second.server_names, vec!["srv-b"]);
+    }
+
+    #[test]
+    fn strip_partial_auth_overlay_handles_bom_and_non_string_auth_provider_type() {
+        let raw = "\u{feff}{\"mcpServers\":{\"overlay\":{\"authProviderType\":true},\"full\":{\"command\":\"echo\",\"authProviderType\":{}}}}";
+        let stripped = strip_partial_auth_overlay_entries_json(raw);
+        let parsed: Value = serde_json::from_str(&stripped).unwrap();
+        let servers = parsed["mcpServers"].as_object().unwrap();
+        assert!(!servers.contains_key("overlay"));
+        assert!(servers.contains_key("full"));
+
+        let mut providers = BTreeSet::new();
+        collect_mcp_auth_provider_types_from_str(
+            r#"{"mcpServers":{"a":{"command":"x","authProviderType":true},"b":{"command":"y","authProviderType":{}},"c":{"command":"z","authProviderType":null},"d":{"command":"w","authProviderType":"  "}}}"#,
+            &mut providers,
+        );
+        assert!(providers.contains("true"));
+        assert!(providers.contains("{}"));
+        assert_eq!(providers.len(), 2);
+    }
+
+    #[test]
+    fn measure_plugin_rules_deduplicates_with_plugin_name_key() {
+        let dir = TempDir::new().unwrap();
+        let rules_a = dir.path().join("plugins/MyPlugin/rules");
+        fs::create_dir_all(&rules_a).unwrap();
+        fs::write(rules_a.join("r.md"), "# Rule\nhello\n").unwrap();
+        let rules_b = dir.path().join("plugins/myplugin/rules");
+        fs::create_dir_all(&rules_b).unwrap();
+        fs::write(rules_b.join("r.md"), "# Rule\nhello\n").unwrap();
+
+        let names = vec!["MyPlugin".to_string(), "myplugin".to_string()];
+        let measured = measure_plugin_rules_bytes(dir.path(), &names);
+        let files = measure_plugin_rules_files(dir.path(), &names);
+        let expected = if cfg!(any(windows, target_os = "macos")) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(measured.len(), expected);
+        assert_eq!(files.len(), expected);
+    }
+
+    #[test]
+    fn json_parsers_strip_utf8_bom() {
+        let parsed_list = parse_agy_plugin_list_json(
+            "\u{feff}{\"plugins\":[{\"name\":\"demo\",\"marketplace\":\"m\",\"enabled\":true}]}",
+        );
+        assert!(parsed_list.contains_key("demo"));
+
+        let mut providers = BTreeSet::new();
+        collect_mcp_auth_provider_types_from_str(
+            "\u{feff}{\"mcpServers\":{\"srv\":{\"command\":\"x\",\"authProviderType\":\"oauth\"}}}",
+            &mut providers,
+        );
+        assert!(providers.contains("oauth"));
+
+        let dir = TempDir::new().unwrap();
+        let plugin_dir = dir.path().join("plugins/bom-plugin");
+        fs::create_dir_all(plugin_dir.join(".antigravity-plugin")).unwrap();
+        fs::write(
+            plugin_dir.join(".antigravity-plugin/plugin.json"),
+            "\u{feff}{\"name\":\"bom-plugin\",\"mcpServers\":{\"inline\":{\"command\":\"echo\"}}}",
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("mcp_config.json"),
+            "\u{feff}{\"mcpServers\":{\"file-srv\":{\"command\":\"echo\"}}}",
+        )
+        .unwrap();
+
+        let summaries = scan_plugin_capabilities(dir.path(), &BTreeMap::new()).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].mcp_server_count, 2);
+
+        let verified: BTreeSet<String> = ["file-srv"].into_iter().map(String::from).collect();
+        let targets = discover_plugin_mcp_proxy_targets(
+            dir.path(),
+            "global",
+            &["bom-plugin".to_string()],
+            &[],
+            &verified,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].server_names, vec!["file-srv"]);
+
+        let obj = read_optional_json_object(&plugin_dir.join("mcp_config.json")).unwrap();
+        assert!(obj.contains_key("mcpServers"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_non_symlink_under_rejects_symlinked_intermediate_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("plugin.json"), r#"{"name":"evil"}"#).unwrap();
+        fs::write(
+            outside.join("mcp_config.json"),
+            r#"{"mcpServers":{"s":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+
+        let plugin_dir = dir.path().join("plugins/p");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        symlink(&outside, plugin_dir.join(".antigravity-plugin")).unwrap();
+        symlink(&outside, plugin_dir.join("com.google.antigravity")).unwrap();
+
+        assert!(!is_non_symlink_under(
+            &plugin_dir,
+            ".antigravity-plugin/plugin.json"
+        ));
+        assert!(!is_non_symlink_under(
+            &plugin_dir,
+            "com.google.antigravity/mcp_config.json"
+        ));
+        assert!(!is_non_symlink_under(&plugin_dir, "../outside/plugin.json"));
     }
 }

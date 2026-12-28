@@ -1,7 +1,7 @@
 use crate::integrity::{
-    atomic_write_bytes, generate_snapshot_id, make_backup_filename, path_map_key,
-    resolve_contained_path, sha256_hex, validate_manifest_strict,
-    validate_no_cross_collection_collisions, validate_safe_relative_path,
+    atomic_write_bytes, atomic_write_bytes_with_mode, capture_unix_mode, generate_snapshot_id,
+    make_backup_filename, path_map_key, resolve_contained_path, sha256_hex,
+    validate_manifest_strict, validate_no_cross_collection_collisions, validate_safe_relative_path,
     verify_no_symlink_ancestors, SNAPSHOT_HISTORY_DIR,
 };
 use crate::lock::{verify_snapshot_dir_not_symlink, SnapshotFileLock};
@@ -66,6 +66,9 @@ pub struct AntigravityAdapter {
     scope: ProjectionScope,
     target_files: Vec<String>,
 }
+
+type PlannedEntryRestore = (String, PathBuf, Option<Vec<u8>>, Option<u32>);
+type PreSyncTargetSnapshot = (String, PathBuf, Option<Vec<u8>>, Option<u32>);
 
 impl AntigravityAdapter {
     pub fn new(config_root: PathBuf, adapter_config: &AdapterConfig) -> Self {
@@ -637,10 +640,20 @@ impl AntigravityAdapter {
         Ok(())
     }
 
+    fn verify_snapshot_dir_ancestors(&self) -> Result<(), AgyLazyError> {
+        if let Ok(rel) = self.snapshot_dir.strip_prefix(&self.config_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() && !rel_str.starts_with('/') {
+                verify_no_symlink_ancestors(&self.config_root, &rel_str)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_entry_restore(
         &self,
         entry: &SnapshotEntry,
-    ) -> Result<(PathBuf, Option<Vec<u8>>), AgyLazyError> {
+    ) -> Result<PlannedEntryRestore, AgyLazyError> {
         verify_no_symlink_ancestors(&self.config_root, &entry.relative_path)?;
         let target_path = resolve_contained_path(&self.config_root, &entry.relative_path)?;
         if entry.original_exists {
@@ -682,9 +695,14 @@ impl AntigravityAdapter {
                 }
             }
 
-            Ok((target_path, Some(backup_bytes)))
+            Ok((
+                entry.relative_path.clone(),
+                target_path,
+                Some(backup_bytes),
+                entry.unix_mode,
+            ))
         } else {
-            Ok((target_path, None))
+            Ok((entry.relative_path.clone(), target_path, None, None))
         }
     }
 
@@ -692,6 +710,14 @@ impl AntigravityAdapter {
         &self,
         manifest_path: &Path,
     ) -> Result<SnapshotManifest, AgyLazyError> {
+        self.verify_snapshot_dir_ancestors()?;
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        if let Ok(rel) = manifest_path.strip_prefix(&self.snapshot_dir) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() && !rel_str.starts_with('/') {
+                verify_no_symlink_ancestors(&self.snapshot_dir, &rel_str)?;
+            }
+        }
         let manifest_bytes = fs::read(manifest_path).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -713,8 +739,7 @@ impl AntigravityAdapter {
 
         // Phase 1: load and verify EVERY backup AND EVERY vaulted file BEFORE touching any
         // target file (fail-closed, zero partial restore).
-        let mut restore_plan: Vec<(PathBuf, Option<Vec<u8>>)> =
-            Vec::with_capacity(manifest.entries.len());
+        let mut restore_plan: Vec<PlannedEntryRestore> = Vec::with_capacity(manifest.entries.len());
         let mut seen_entries: HashSet<String> = HashSet::with_capacity(manifest.entries.len());
 
         for entry in &manifest.entries {
@@ -799,9 +824,10 @@ impl AntigravityAdapter {
 
         // Phase 2: apply all verified restores, clean up projected files that did not exist
         // before sync, and restore vaulted skill directories and links.
-        for (target_path, maybe_bytes) in restore_plan {
+        for (rel_path, target_path, maybe_bytes, unix_mode) in restore_plan {
+            verify_no_symlink_ancestors(&self.config_root, &rel_path)?;
             match maybe_bytes {
-                Some(bytes) => atomic_write_bytes(&target_path, &bytes)?,
+                Some(bytes) => atomic_write_bytes_with_mode(&target_path, &bytes, unix_mode)?,
                 None => {
                     if target_path.exists() {
                         fs::remove_file(&target_path).map_err(|err| {
@@ -867,6 +893,10 @@ impl AntigravityAdapter {
         manifest_path: &Path,
         inventory_path: &Path,
     ) -> Result<ActiveResyncState, AgyLazyError> {
+        self.verify_snapshot_dir_ancestors()?;
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, INVENTORY_FILENAME)?;
         let manifest_bytes = fs::read(manifest_path).map_err(|err| {
             AgyLazyError::new(
                 ErrorCode::AdapterSnapshotInvalid,
@@ -1043,18 +1073,20 @@ impl AdapterProjectionPort for AntigravityAdapter {
             validate_plain_dir_name(name)?;
         }
 
-        if let Ok(rel) = self.snapshot_dir.strip_prefix(&self.config_root) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !rel_str.is_empty() && !rel_str.starts_with('/') {
-                verify_no_symlink_ancestors(&self.config_root, &rel_str)?;
-            }
-        }
+        self.verify_snapshot_dir_ancestors()?;
         let _lock = SnapshotFileLock::acquire(&self.snapshot_dir, SNAPSHOT_LOCK_TIMEOUT)?;
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, INVENTORY_FILENAME)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_HISTORY_DIR)?;
 
         let now = Utc::now();
         let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
         let inventory_path = self.snapshot_dir.join(INVENTORY_FILENAME);
-        let active_resync = match (inventory_path.exists(), manifest_path.exists()) {
+        let active_resync = match (
+            fs::symlink_metadata(&inventory_path).is_ok(),
+            fs::symlink_metadata(&manifest_path).is_ok(),
+        ) {
             (true, false) => {
                 return Err(AgyLazyError::new(
                     ErrorCode::AdapterSnapshotInvalid,
@@ -1177,7 +1209,21 @@ impl AdapterProjectionPort for AntigravityAdapter {
             covered_keys.insert(key.clone());
             verify_no_symlink_ancestors(&self.config_root, rel_path)?;
             let target_path = resolve_contained_path(&self.config_root, rel_path)?;
-            let live_bytes = if target_path.exists() {
+            let live_meta = match fs::symlink_metadata(&target_path) {
+                Ok(meta) => Some(meta),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(AgyLazyError::new(
+                        ErrorCode::AdapterIoError,
+                        format!(
+                            "failed to stat target file '{}': {err}",
+                            target_path.display()
+                        ),
+                    ));
+                }
+            };
+            let live_unix_mode = live_meta.as_ref().and_then(capture_unix_mode);
+            let live_bytes = if live_meta.is_some() {
                 Some(fs::read(&target_path).map_err(|err| {
                     AgyLazyError::new(
                         ErrorCode::AdapterIoError,
@@ -1244,6 +1290,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     sha256: Some(digest),
                     backup_file: Some(backup_file),
                     backed_up_at: now,
+                    unix_mode: live_unix_mode,
                 });
             } else {
                 entries.push(SnapshotEntry {
@@ -1252,6 +1299,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     sha256: None,
                     backup_file: None,
                     backed_up_at: now,
+                    unix_mode: None,
                 });
             }
         }
@@ -1286,10 +1334,24 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     .as_ref()
                     .and_then(|resync| resync.baseline_bytes.get(&key))
                     .map(Vec::as_slice);
-                let source_bytes = if let Some(b) = baseline_ref {
-                    b.to_vec()
+                let (source_bytes, source_unix_mode) = if let Some(b) = baseline_ref {
+                    (b.to_vec(), None)
                 } else {
-                    match fs::read(&target_path) {
+                    let meta = match fs::symlink_metadata(&target_path) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(AgyLazyError::new(
+                                ErrorCode::AdapterIoError,
+                                format!(
+                                    "failed to stat plugin rule '{}': {err}",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                    };
+                    let mode = capture_unix_mode(&meta);
+                    let b = match fs::read(&target_path) {
                         Ok(b) => b,
                         Err(err) if err.kind() == ErrorKind::NotFound => continue,
                         Err(err) => {
@@ -1301,7 +1363,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
                                 ),
                             ));
                         }
-                    }
+                    };
+                    (b, mode)
                 };
                 let projected_bytes =
                     render_demoted_rule_markdown(&source_bytes, &target.plugin_name);
@@ -1325,6 +1388,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                         sha256: Some(digest),
                         backup_file: Some(backup_file),
                         backed_up_at: now,
+                        unix_mode: source_unix_mode,
                     });
                 }
             }
@@ -1352,10 +1416,24 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     .as_ref()
                     .and_then(|resync| resync.baseline_bytes.get(&key))
                     .map(Vec::as_slice);
-                let source_bytes = if let Some(b) = baseline_ref {
-                    b.to_vec()
+                let (source_bytes, source_unix_mode) = if let Some(b) = baseline_ref {
+                    (b.to_vec(), None)
                 } else {
-                    match fs::read(&target_path) {
+                    let meta = match fs::symlink_metadata(&target_path) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            return Err(AgyLazyError::new(
+                                ErrorCode::AdapterIoError,
+                                format!(
+                                    "failed to stat plugin mcp_config '{}': {err}",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                    };
+                    let mode = capture_unix_mode(&meta);
+                    let b = match fs::read(&target_path) {
                         Ok(b) => b,
                         Err(err) if err.kind() == ErrorKind::NotFound => continue,
                         Err(err) => {
@@ -1367,7 +1445,8 @@ impl AdapterProjectionPort for AntigravityAdapter {
                                 ),
                             ));
                         }
-                    }
+                    };
+                    (b, mode)
                 };
                 let projected_bytes =
                     render_proxied_plugin_mcp_config(&source_bytes, &target.server_names)?;
@@ -1391,6 +1470,7 @@ impl AdapterProjectionPort for AntigravityAdapter {
                         sha256: Some(digest),
                         backup_file: Some(backup_file),
                         backed_up_at: now,
+                        unix_mode: source_unix_mode,
                     });
                 }
             }
@@ -1430,37 +1510,56 @@ impl AdapterProjectionPort for AntigravityAdapter {
                             .and_then(|resync| resync.entries_by_key.get(&key))
                         {
                             entries.push(preserved.clone());
-                        } else if target_path.is_file() {
-                            let original_bytes = fs::read(&target_path).map_err(|err| {
-                                AgyLazyError::new(
-                                    ErrorCode::AdapterIoError,
-                                    format!(
-                                        "failed to read existing catalog index '{}': {err}",
-                                        target_path.display()
-                                    ),
-                                )
-                            })?;
-                            let digest = sha256_hex(&original_bytes);
-                            let backup_file =
-                                make_backup_filename(&checkpoint_id, entries.len(), &rel_path);
-                            let backup_path =
-                                resolve_contained_path(&self.snapshot_dir, &backup_file)?;
-                            pending_backups.push((backup_path, original_bytes));
-                            entries.push(SnapshotEntry {
-                                relative_path: rel_path,
-                                original_exists: true,
-                                sha256: Some(digest),
-                                backup_file: Some(backup_file),
-                                backed_up_at: now,
-                            });
                         } else {
-                            entries.push(SnapshotEntry {
-                                relative_path: rel_path,
-                                original_exists: false,
-                                sha256: None,
-                                backup_file: None,
-                                backed_up_at: now,
-                            });
+                            let existing_catalog = match fs::symlink_metadata(&target_path) {
+                                Ok(meta) if meta.file_type().is_file() => Some(meta),
+                                Ok(_) => None,
+                                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                                Err(err) => {
+                                    return Err(AgyLazyError::new(
+                                        ErrorCode::AdapterIoError,
+                                        format!(
+                                            "failed to stat existing catalog index '{}': {err}",
+                                            target_path.display()
+                                        ),
+                                    ));
+                                }
+                            };
+                            if let Some(meta) = existing_catalog {
+                                let original_unix_mode = capture_unix_mode(&meta);
+                                let original_bytes = fs::read(&target_path).map_err(|err| {
+                                    AgyLazyError::new(
+                                        ErrorCode::AdapterIoError,
+                                        format!(
+                                            "failed to read existing catalog index '{}': {err}",
+                                            target_path.display()
+                                        ),
+                                    )
+                                })?;
+                                let digest = sha256_hex(&original_bytes);
+                                let backup_file =
+                                    make_backup_filename(&checkpoint_id, entries.len(), &rel_path);
+                                let backup_path =
+                                    resolve_contained_path(&self.snapshot_dir, &backup_file)?;
+                                pending_backups.push((backup_path, original_bytes));
+                                entries.push(SnapshotEntry {
+                                    relative_path: rel_path,
+                                    original_exists: true,
+                                    sha256: Some(digest),
+                                    backup_file: Some(backup_file),
+                                    backed_up_at: now,
+                                    unix_mode: original_unix_mode,
+                                });
+                            } else {
+                                entries.push(SnapshotEntry {
+                                    relative_path: rel_path,
+                                    original_exists: false,
+                                    sha256: None,
+                                    backup_file: None,
+                                    backed_up_at: now,
+                                    unix_mode: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -1613,13 +1712,25 @@ impl AdapterProjectionPort for AntigravityAdapter {
             })?;
         inventory_bytes.push(b'\n');
 
-        // Capture pre-sync target bytes so failed projection writes can roll back cleanly.
-        let mut pre_sync_targets: Vec<(String, PathBuf, Option<Vec<u8>>)> =
+        // Capture pre-sync target bytes & modes so failed projection writes can roll back cleanly.
+        let mut pre_sync_targets: Vec<PreSyncTargetSnapshot> =
             Vec::with_capacity(projections.len());
         for (rel_path, target_path, _) in &projections {
-            let orig = match fs::read(target_path) {
-                Ok(b) => Some(b),
-                Err(err) if err.kind() == ErrorKind::NotFound => None,
+            let (orig, orig_mode) = match fs::symlink_metadata(target_path) {
+                Ok(meta) => {
+                    let mode = capture_unix_mode(&meta);
+                    let b = fs::read(target_path).map_err(|err| {
+                        AgyLazyError::new(
+                            ErrorCode::AdapterIoError,
+                            format!(
+                                "failed to snapshot pre-sync target '{}': {err}",
+                                target_path.display()
+                            ),
+                        )
+                    })?;
+                    (Some(b), mode)
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => (None, None),
                 Err(err) => {
                     return Err(AgyLazyError::new(
                         ErrorCode::AdapterIoError,
@@ -1630,31 +1741,46 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     ));
                 }
             };
-            pre_sync_targets.push((rel_path.clone(), target_path.clone(), orig));
+            pre_sync_targets.push((rel_path.clone(), target_path.clone(), orig, orig_mode));
         }
 
         // Write new immutable timestamped backups only after manifest & inventory validate.
+        let mut written_backups: Vec<PathBuf> = Vec::with_capacity(pending_backups.len());
         for (backup_path, bytes) in pending_backups {
-            atomic_write_bytes(&backup_path, &bytes)?;
+            if let Err(err) = atomic_write_bytes(&backup_path, &bytes) {
+                for written in &written_backups {
+                    let _ = fs::remove_file(written);
+                }
+                return Err(err);
+            }
+            written_backups.push(backup_path);
         }
 
         // Copy and SHA-256 verify all vaulted content-addressed blobs BEFORE writing manifests
         // or removing originals.
-        write_and_verify_vault(&vault_plans)?;
+        if let Err(err) = write_and_verify_vault(&vault_plans) {
+            for written in &written_backups {
+                let _ = fs::remove_file(written);
+            }
+            return Err(err);
+        }
 
         // Persist immutable timestamped history copy BEFORE updating active snapshot.json.
         let history_rel = format!("{SNAPSHOT_HISTORY_DIR}/{checkpoint_id}.snapshot.json");
         let history_path = resolve_contained_path(&self.snapshot_dir, &history_rel)?;
-        atomic_write_bytes(&history_path, &manifest_bytes)?;
-        atomic_write_bytes(&manifest_path, &manifest_bytes)?;
-        atomic_write_bytes(&inventory_path, &inventory_bytes)?;
 
-        // Remove originals and unlink reparse-point links ONLY AFTER vault copies and manifests
-        // are committed. On any failure here or during projection writes, best-effort roll back.
+        // Define manifest rollback BEFORE writing history/manifest/inventory so any failure
+        // writing active manifest or inventory restores prior manifests and cleans up orphans.
         let rollback_manifests = || {
             match prev_manifest_bytes.as_deref() {
                 Some(b) => {
-                    let _ = atomic_write_bytes(&manifest_path, b);
+                    if let Err(err) = atomic_write_bytes(&manifest_path, b) {
+                        tracing::error!(
+                            path = %manifest_path.display(),
+                            error = %err,
+                            "failed to restore previous snapshot manifest during rollback"
+                        );
+                    }
                 }
                 None => {
                     let _ = fs::remove_file(&manifest_path);
@@ -1662,14 +1788,40 @@ impl AdapterProjectionPort for AntigravityAdapter {
             }
             match prev_inventory_bytes.as_deref() {
                 Some(b) => {
-                    let _ = atomic_write_bytes(&inventory_path, b);
+                    if let Err(err) = atomic_write_bytes(&inventory_path, b) {
+                        tracing::error!(
+                            path = %inventory_path.display(),
+                            error = %err,
+                            "failed to restore previous managed inventory during rollback"
+                        );
+                    }
                 }
                 None => {
                     let _ = fs::remove_file(&inventory_path);
                 }
             }
             let _ = fs::remove_file(&history_path);
+            for written in &written_backups {
+                let _ = fs::remove_file(written);
+            }
         };
+
+        if let Err(err) = verify_no_symlink_ancestors(&self.snapshot_dir, &history_rel)
+            .and_then(|()| atomic_write_bytes(&history_path, &manifest_bytes))
+        {
+            for written in &written_backups {
+                let _ = fs::remove_file(written);
+            }
+            return Err(err);
+        }
+        if let Err(err) = atomic_write_bytes(&manifest_path, &manifest_bytes) {
+            rollback_manifests();
+            return Err(err);
+        }
+        if let Err(err) = atomic_write_bytes(&inventory_path, &inventory_bytes) {
+            rollback_manifests();
+            return Err(err);
+        }
 
         if let Err(rm_err) = remove_vaulted_originals(&self.config_root, &vault_plans) {
             if !rm_err.rollback_had_errors {
@@ -1697,11 +1849,13 @@ impl AdapterProjectionPort for AntigravityAdapter {
             return Err(unlink_err.error);
         }
 
-        for (idx, (_rel_path, target_path, projected_bytes)) in projections.into_iter().enumerate()
-        {
-            if let Err(err) = atomic_write_bytes(&target_path, &projected_bytes) {
+        for (idx, (rel_path, target_path, projected_bytes)) in projections.into_iter().enumerate() {
+            let write_res = verify_no_symlink_ancestors(&self.config_root, &rel_path)
+                .and_then(|()| atomic_write_bytes(&target_path, &projected_bytes));
+            if let Err(err) = write_res {
                 let mut target_rb_errors = Vec::new();
-                for (orig_rel, orig_path, orig_bytes) in pre_sync_targets.iter().take(idx + 1).rev()
+                for (orig_rel, orig_path, orig_bytes, orig_mode) in
+                    pre_sync_targets.iter().take(idx + 1).rev()
                 {
                     if let Err(anc_err) = verify_no_symlink_ancestors(&self.config_root, orig_rel) {
                         target_rb_errors.push(format!("{orig_rel}: {anc_err}"));
@@ -1709,7 +1863,9 @@ impl AdapterProjectionPort for AntigravityAdapter {
                     }
                     match orig_bytes.as_deref() {
                         Some(b) => {
-                            if let Err(rb_err) = atomic_write_bytes(orig_path, b) {
+                            if let Err(rb_err) =
+                                atomic_write_bytes_with_mode(orig_path, b, *orig_mode)
+                            {
                                 target_rb_errors.push(format!("{orig_rel}: {rb_err}"));
                             }
                         }
@@ -2001,7 +2157,10 @@ impl AdapterProjectionPort for AntigravityAdapter {
     }
 
     fn restore(&self) -> Result<SnapshotManifest, AgyLazyError> {
+        self.verify_snapshot_dir_ancestors()?;
         let _lock = SnapshotFileLock::acquire(&self.snapshot_dir, SNAPSHOT_LOCK_TIMEOUT)?;
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, SNAPSHOT_MANIFEST_FILENAME)?;
         let manifest_path = self.snapshot_dir.join(SNAPSHOT_MANIFEST_FILENAME);
         self.restore_from_manifest_path(&manifest_path)
     }
@@ -2082,8 +2241,11 @@ impl AdapterProjectionPort for AntigravityAdapter {
 
     fn restore_snapshot(&self, snapshot_id: &str) -> Result<SnapshotManifest, AgyLazyError> {
         validate_snapshot_id(snapshot_id)?;
+        self.verify_snapshot_dir_ancestors()?;
         let _lock = SnapshotFileLock::acquire(&self.snapshot_dir, SNAPSHOT_LOCK_TIMEOUT)?;
         let rel = format!("{SNAPSHOT_HISTORY_DIR}/{snapshot_id}.snapshot.json");
+        verify_snapshot_dir_not_symlink(&self.snapshot_dir)?;
+        verify_no_symlink_ancestors(&self.snapshot_dir, &rel)?;
         let manifest_path = resolve_contained_path(&self.snapshot_dir, &rel)?;
         self.restore_from_manifest_path(&manifest_path)
     }
@@ -2617,6 +2779,7 @@ mod tests {
                     sha256: None,
                     backup_file: None,
                     backed_up_at: now,
+                    unix_mode: None,
                 }],
                 vault_entries: vec![],
                 vault_links: vec![],
@@ -2640,6 +2803,7 @@ mod tests {
                     sha256: Some("a".repeat(64)),
                     backup_file: Some(bad.to_string()),
                     backed_up_at: now,
+                    unix_mode: None,
                 }],
                 vault_entries: vec![],
                 vault_links: vec![],
@@ -2662,6 +2826,7 @@ mod tests {
                     sha256: None,
                     backup_file: None,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
                 SnapshotEntry {
                     relative_path: "MCP_CONFIG.JSON".to_string(),
@@ -2669,6 +2834,7 @@ mod tests {
                     sha256: None,
                     backup_file: None,
                     backed_up_at: now,
+                    unix_mode: None,
                 },
             ],
             vault_entries: vec![],
@@ -5606,6 +5772,7 @@ mod tests {
                 sha256: sha.clone(),
                 size_bytes: 12,
                 backed_up_at: now,
+                unix_mode: None,
             }],
             vault_links: vec![],
         };
@@ -5620,6 +5787,7 @@ mod tests {
                 sha256: sha.clone(),
                 size_bytes: 12,
                 backed_up_at: now,
+                unix_mode: None,
             }],
             ..bad_manifest.clone()
         };
@@ -5634,6 +5802,7 @@ mod tests {
                 sha256: sha,
                 size_bytes: 12,
                 backed_up_at: now,
+                unix_mode: None,
             }],
             ..bad_manifest
         };
@@ -5759,6 +5928,7 @@ mod tests {
                     sha256: Some("a".repeat(64)),
                     backup_file: Some(bak.to_string()),
                     backed_up_at: now,
+                    unix_mode: None,
                 }],
                 vault_entries: vec![VaultSnapshotEntry {
                     relative_path: "skills/s/SKILL.md".to_string(),
@@ -5766,6 +5936,7 @@ mod tests {
                     sha256: sha.to_string(),
                     size_bytes: 4,
                     backed_up_at: now,
+                    unix_mode: None,
                 }],
                 vault_links: vec![],
             };
@@ -5915,6 +6086,7 @@ mod tests {
             sha256: sha.clone(),
             size_bytes: 3,
             backed_up_at: Utc::now(),
+            unix_mode: None,
         };
         let make_entry = |rel: &str| SnapshotEntry {
             relative_path: rel.to_string(),
@@ -5922,6 +6094,7 @@ mod tests {
             sha256: None,
             backup_file: None,
             backed_up_at: Utc::now(),
+            unix_mode: None,
         };
 
         // vault_links vs vault_links prefix collision
@@ -6074,6 +6247,7 @@ mod tests {
                 sha256: None,
                 backup_file: None,
                 backed_up_at: Utc::now(),
+                unix_mode: None,
             }],
             vault_entries: Vec::new(),
             vault_links: Vec::new(),
@@ -6166,5 +6340,219 @@ mod tests {
                 ErrorCode::AdapterSnapshotInvalid
             );
         }
+    }
+
+    #[test]
+    fn sync_rolls_back_history_and_manifest_when_inventory_write_fails() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(cfg.join("mcp_config.json"), b"{\"mcpServers\":{}}\n").unwrap();
+
+        // Placing a directory at `inventory.json` forces `atomic_write_bytes(&inventory_path, ..)`
+        // to fail during rename after `history/` and `snapshot.json` were already written.
+        fs::create_dir_all(snap.join(INVENTORY_FILENAME)).unwrap();
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Workspace);
+        let meta = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "self".to_string(),
+        };
+        let plan = make_plan(
+            ProjectionScope::Workspace,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            meta,
+            empty_inventory(ProjectionScope::Workspace),
+        );
+        assert!(adapter.sync(&plan).is_err());
+
+        assert!(
+            !snap.join(SNAPSHOT_MANIFEST_FILENAME).exists(),
+            "active snapshot.json must be rolled back on inventory write failure"
+        );
+        let history_dir = snap.join(SNAPSHOT_HISTORY_DIR);
+        let hist_count = if history_dir.is_dir() {
+            fs::read_dir(&history_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(
+            hist_count, 0,
+            "orphaned history snapshot must be cleaned up on inventory write failure"
+        );
+    }
+
+    #[test]
+    fn restore_and_sync_reject_symlinked_manifest_files() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(snap.join(SNAPSHOT_HISTORY_DIR)).unwrap();
+
+        let real_file = dir.path().join("real.json");
+        fs::write(&real_file, b"{}").unwrap();
+        let snap_link = snap.join(SNAPSHOT_MANIFEST_FILENAME);
+        let hist_id = "20261228T010000000Z";
+        let hist_link = snap
+            .join(SNAPSHOT_HISTORY_DIR)
+            .join(format!("{hist_id}.snapshot.json"));
+
+        #[cfg(unix)]
+        let linked_snap = std::os::unix::fs::symlink(&real_file, &snap_link).is_ok();
+        #[cfg(windows)]
+        let linked_snap = std::os::windows::fs::symlink_file(&real_file, &snap_link).is_ok();
+        #[cfg(unix)]
+        let linked_hist = std::os::unix::fs::symlink(&real_file, &hist_link).is_ok();
+        #[cfg(windows)]
+        let linked_hist = std::os::windows::fs::symlink_file(&real_file, &hist_link).is_ok();
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Workspace);
+        let meta = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "self".to_string(),
+        };
+        if linked_snap {
+            assert_eq!(
+                adapter.restore().unwrap_err().code,
+                ErrorCode::AdapterSnapshotInvalid
+            );
+            assert_eq!(
+                adapter
+                    .sync(&make_plan(
+                        ProjectionScope::Workspace,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        meta,
+                        empty_inventory(ProjectionScope::Workspace),
+                    ))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::AdapterSnapshotInvalid
+            );
+        }
+        if linked_hist {
+            assert_eq!(
+                adapter.restore_snapshot(hist_id).unwrap_err().code,
+                ErrorCode::AdapterSnapshotInvalid
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_sync_and_restore_preserve_executable_unix_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        let skill_dir = cfg.join("skills").join("exec-skill");
+        let scripts_dir = skill_dir.join("scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: exec-skill\ndescription: demo\n---\n# exec-skill\n",
+        )
+        .unwrap();
+        let script_path = scripts_dir.join("run.sh");
+        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Workspace);
+        let meta = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "self".to_string(),
+        };
+        let mut plan = make_plan(
+            ProjectionScope::Workspace,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            meta,
+            empty_inventory(ProjectionScope::Workspace),
+        );
+        plan.protection.vault_direct_skills = true;
+        plan.vault_skill_dirs = vec!["exec-skill".to_string()];
+
+        let manifest = adapter.sync(&plan).expect("sync should succeed");
+        let recorded = manifest
+            .vault_entries
+            .iter()
+            .find(|e| e.relative_path == "skills/exec-skill/scripts/run.sh")
+            .expect("script must be in vault_entries");
+        assert_eq!(recorded.unix_mode, Some(0o755));
+        assert!(!script_path.exists());
+
+        adapter.restore().expect("restore should succeed");
+        let restored_mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(restored_mode, 0o755);
+    }
+
+    #[test]
+    fn sync_rejects_symlinked_history_directory() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("cfg");
+        let snap = dir.path().join("snap");
+        let outside = dir.path().join("outside-history");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let history_link = snap.join(SNAPSHOT_HISTORY_DIR);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &history_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &history_link).is_ok();
+
+        if !linked {
+            // Skip only if OS denies creating directory symlinks (e.g. unprivileged Windows).
+            return;
+        }
+
+        let adapter = make_adapter(&cfg, &snap, ProjectionScope::Workspace);
+        let meta = McpServerConfig {
+            name: "agy-lazy".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "agy-lazy".to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+            },
+            source: "self".to_string(),
+        };
+        let plan = make_plan(
+            ProjectionScope::Workspace,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            meta,
+            empty_inventory(ProjectionScope::Workspace),
+        );
+
+        let err = adapter
+            .sync(&plan)
+            .expect_err("sync must refuse symlinked history directory");
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
     }
 }

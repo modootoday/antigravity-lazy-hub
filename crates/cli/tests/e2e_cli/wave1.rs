@@ -943,26 +943,36 @@ fn test_wave1_workspace_trust_gate_and_trust_cli() {
     assert_eq!(untrusted_idx_json["probed_servers"], json!(0));
     assert!(!spawn_log.exists());
 
-    // Untrusted `sync --scope workspace --config <ws>/.agy-lazy/config.toml` must NOT persist `--config` into `mcp_config.json`.
+    // Untrusted `sync --scope workspace` (and `--dry-run`) must fail closed with PolicyDenied (M5).
     let untrusted_sync = cmd_isolated(&workspace, Some(&cfg_path), &fake_home, &trust_file)
         .args(["sync", "--scope", "workspace"])
         .output()
         .expect("sync untrusted ws");
-    assert!(untrusted_sync.status.success());
+    assert!(
+        !untrusted_sync.status.success(),
+        "untrusted workspace sync must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&untrusted_sync.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied on untrusted workspace sync: {}",
+        String::from_utf8_lossy(&untrusted_sync.stderr)
+    );
+    let untrusted_dry = cmd_isolated(&workspace, Some(&cfg_path), &fake_home, &trust_file)
+        .args(["sync", "--scope", "workspace", "--dry-run"])
+        .output()
+        .expect("sync dry-run untrusted ws");
+    assert!(!untrusted_dry.status.success());
+    assert!(
+        String::from_utf8_lossy(&untrusted_dry.stderr).contains("AGY_LAZY_POLICY_DENIED"),
+        "expected PolicyDenied on untrusted workspace sync --dry-run: {}",
+        String::from_utf8_lossy(&untrusted_dry.stderr)
+    );
     let proj_mcp: Value =
         serde_json::from_slice(&fs::read(agents_dir.join("mcp_config.json")).unwrap()).unwrap();
-    let self_args = proj_mcp["mcpServers"]["agy-lazy"]["args"]
-        .as_array()
-        .unwrap();
     assert!(
-        !self_args.iter().any(|a| a == "--config"),
-        "untrusted sync must not persist --config into mcp_config.json: {proj_mcp}"
+        proj_mcp["mcpServers"].get("agy-lazy").is_none(),
+        "untrusted sync must not mutate mcp_config.json: {proj_mcp}"
     );
-    let untrusted_restore = cmd_isolated(&workspace, Some(&cfg_path), &fake_home, &trust_file)
-        .args(["restore", "--scope", "workspace"])
-        .output()
-        .expect("restore untrusted ws");
-    assert!(untrusted_restore.status.success());
 
     // 5c. `agy-lazy trust` trusts workspace -> `trust --list` shows it -> index & extra_mcp_configs work!
     fs::write(

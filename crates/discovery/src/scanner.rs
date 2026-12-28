@@ -1,6 +1,7 @@
 use crate::cache::{cache_scope_for_source, current_unix_ms, CacheLookup, SchemaCache};
 use crate::capabilities::{
-    is_plugin_manifest_disabled, is_symlink_or_reparse_point, read_disabled_plugins_from_config,
+    is_non_symlink_dir, is_non_symlink_file, is_non_symlink_under, is_plugin_manifest_disabled,
+    is_symlink_or_reparse_point, read_disabled_plugins_from_config,
     strip_partial_auth_overlay_entries_json, PLUGIN_MCP_CONFIG_CANDIDATES,
 };
 use crate::frontmatter::{parse_err, parse_skill_markdown};
@@ -303,7 +304,7 @@ impl AntigravityDiscovery {
             let plugin_source = format!("{scope_label}:plugin:{plugin_name}");
 
             let plugin_skills_dir = plugin_dir.join("skills");
-            if plugin_skills_dir.is_dir() {
+            if is_non_symlink_dir(&plugin_skills_dir) {
                 let plugin_skills_base = format!("plugins/{plugin_name}/skills");
                 for skill in scan_skills_parent(
                     &plugin_skills_dir,
@@ -319,8 +320,8 @@ impl AntigravityDiscovery {
             }
 
             for rel in PLUGIN_MCP_CONFIG_CANDIDATES {
-                let plugin_mcp_path = plugin_dir.join(rel);
-                if plugin_mcp_path.is_file() {
+                if is_non_symlink_under(&plugin_dir, rel) {
+                    let plugin_mcp_path = plugin_dir.join(rel);
                     match fs::read_to_string(&plugin_mcp_path) {
                         Ok(raw) => {
                             let effective_raw = if *rel == "com.google.antigravity/mcp_config.json"
@@ -366,14 +367,16 @@ impl AntigravityDiscovery {
 
             // Read-only check for inline `mcpServers` inside `plugin.json` / `.antigravity-plugin/plugin.json`.
             for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
-                let manifest_path = plugin_dir.join(manifest_rel);
-                if !manifest_path.is_file() {
+                if !is_non_symlink_under(&plugin_dir, manifest_rel) {
                     continue;
                 }
+                let manifest_path = plugin_dir.join(manifest_rel);
                 let Ok(raw) = fs::read_to_string(&manifest_path) else {
                     continue;
                 };
-                let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+                let Ok(Value::Object(root)) =
+                    serde_json::from_str::<Value>(crate::manifest::strip_utf8_bom(&raw))
+                else {
                     continue;
                 };
                 let Some(inline_servers) = root.get("mcpServers") else {
@@ -635,7 +638,7 @@ fn scan_skill_dir_or_root(
     filter: &ManifestFilter,
     base_path: &str,
 ) -> Result<Vec<SkillDescriptor>, AgyLazyError> {
-    if dir.join("SKILL.md").is_file() {
+    if is_non_symlink_file(&dir.join("SKILL.md")) {
         match load_skill_from_dir(dir, source, plugin_name) {
             Ok(skill) => {
                 if filter.allows_for_path(base_path, &skill.name, Some(&skill.id)) {
@@ -666,7 +669,7 @@ fn scan_skills_parent(
     let mut skills = Vec::new();
     // Support flat-root plugin skills directory (e.g. `plugins/android-cli-plugin/skills/SKILL.md`)
     // in addition to nested child skill directories.
-    if parent_dir.join("SKILL.md").is_file() {
+    if is_non_symlink_file(&parent_dir.join("SKILL.md")) {
         match load_skill_from_dir(parent_dir, source, plugin_name) {
             Ok(skill) => {
                 if filter.allows_for_path(base_path, &skill.name, Some(&skill.id)) {
@@ -683,7 +686,7 @@ fn scan_skills_parent(
         }
     }
     for subdir in sorted_subdirectories(parent_dir)? {
-        if !subdir.join("SKILL.md").is_file() {
+        if !is_non_symlink_file(&subdir.join("SKILL.md")) {
             continue;
         }
         let folder_name = subdir.file_name().and_then(|n| n.to_str());
@@ -1155,5 +1158,52 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_and_capabilities_both_skip_symlinked_plugin_files_and_skill_md() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let ext_mcp = outside.join("mcp_config.json");
+        fs::write(&ext_mcp, r#"{"mcpServers":{"sym_srv":{"command":"echo"}}}"#).unwrap();
+        let ext_manifest = outside.join("plugin.json");
+        fs::write(
+            &ext_manifest,
+            r#"{"name":"sym","mcpServers":{"inline_sym":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+        let ext_skill = outside.join("SKILL.md");
+        fs::write(&ext_skill, "---\nname: sym-skill\ndescription: d\n---\nb\n").unwrap();
+
+        let config_root = dir.path().join("config");
+        let plugin_dir = config_root.join("plugins/sym");
+        let skill_dir = plugin_dir.join("skills/s1");
+        fs::create_dir_all(&skill_dir).unwrap();
+        symlink(&ext_mcp, plugin_dir.join("mcp_config.json")).unwrap();
+        symlink(&ext_manifest, plugin_dir.join("plugin.json")).unwrap();
+        symlink(&ext_skill, skill_dir.join("SKILL.md")).unwrap();
+
+        let discovery = AntigravityDiscovery::new(DiscoveryOptions {
+            config: DiscoveryConfig {
+                include_workspace: false,
+                include_global: true,
+                ..DiscoveryConfig::default()
+            },
+            global_config_dir: Some(config_root.clone()),
+            ..DiscoveryOptions::default()
+        });
+        let bundle = discovery.discover_sync().unwrap();
+        assert!(bundle.servers.is_empty());
+        assert!(bundle.skills.is_empty());
+
+        let caps =
+            crate::capabilities::scan_plugin_capabilities(&config_root, &BTreeMap::new()).unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].mcp_server_count, 0);
+        assert_eq!(caps[0].skill_count, 0);
     }
 }

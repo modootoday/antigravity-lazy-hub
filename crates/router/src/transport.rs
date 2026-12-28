@@ -33,6 +33,7 @@ const MAX_TOOL_TTL_MS: u64 = 86_400_000;
 const LIST_CHANGED_METHOD: &str = "notifications/tools/list_changed";
 const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 4096;
 const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_RING_CAPACITY: usize = 4096;
 const STDERR_EXCERPT_MAX_CHARS: usize = 512;
@@ -48,6 +49,7 @@ pub struct LazyMcpTransport {
     http_client: reqwest::Client,
     pool: Mutex<HashMap<String, PoolEntry>>,
     draining: Mutex<Vec<PoolEntry>>,
+    eviction_epochs: std::sync::Mutex<HashMap<String, u64>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     oauth_broker: Option<Arc<OAuthBroker>>,
@@ -266,6 +268,112 @@ fn is_word_prefix_char(prev: Option<char>) -> bool {
     prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn match_json_secret_key(rest: &str) -> Option<usize> {
+    const JSON_SECRET_KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "api-key",
+        "client_secret",
+        "password",
+        "secret",
+        "token",
+        "authorization",
+    ];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after_open = &rest[quote.len_utf8()..];
+    for key in JSON_SECRET_KEYS {
+        if let Some(head) = after_open.get(..key.len()) {
+            if head.eq_ignore_ascii_case(key) {
+                let mut pos = quote.len_utf8() + key.len();
+                let after_key = &rest[pos..];
+                let Some(close) = after_key.chars().next() else {
+                    continue;
+                };
+                if close != quote {
+                    continue;
+                }
+                pos += close.len_utf8();
+                while let Some(ch) = rest[pos..].chars().next() {
+                    if ch == ' ' || ch == '\t' {
+                        pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !rest[pos..].starts_with(':') {
+                    continue;
+                }
+                pos += 1;
+                while let Some(ch) = rest[pos..].chars().next() {
+                    if ch == ' ' || ch == '\t' {
+                        pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+fn consume_redacted_value(raw: &str, mut idx: usize, out: &mut String, json_value: bool) -> usize {
+    let len = raw.len();
+    if let Some(quote @ ('"' | '\'')) = raw[idx..].chars().next() {
+        out.push(quote);
+        idx += quote.len_utf8();
+        let val_start = idx;
+        let mut escaped = false;
+        let mut closed = false;
+        while idx < len {
+            let Some(ch) = raw[idx..].chars().next() else {
+                break;
+            };
+            idx += ch.len_utf8();
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                closed = true;
+                break;
+            }
+        }
+        let content_end = if closed { idx - quote.len_utf8() } else { idx };
+        if content_end > val_start {
+            out.push_str("[REDACTED]");
+        }
+        if closed {
+            out.push(quote);
+        }
+    } else {
+        let val_start = idx;
+        while idx < len {
+            let Some(ch) = raw[idx..].chars().next() else {
+                break;
+            };
+            if is_secret_boundary_char(ch) || (json_value && matches!(ch, ',' | '}' | ']')) {
+                break;
+            }
+            idx += ch.len_utf8();
+        }
+        if idx > val_start {
+            out.push_str("[REDACTED]");
+        }
+    }
+    idx
+}
+
 /// Redacts common credential/token patterns from downstream MCP stderr output.
 pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
     const KV_PATTERNS: &[&str] = &["bearer ", "token=", "api_key=", "password=", "secret="];
@@ -283,6 +391,13 @@ pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
     while idx < len {
         let rest = &raw[idx..];
         let prev_char = raw[..idx].chars().next_back();
+
+        // JSON-quoted secret keys: keep `"key": `, redact the value.
+        if let Some(prefix_len) = match_json_secret_key(rest) {
+            out.push_str(&rest[..prefix_len]);
+            idx = consume_redacted_value(raw, idx + prefix_len, &mut out, true);
+            continue;
+        }
 
         // Case-insensitive prefix matches: keep the prefix label, redact its value.
         let mut matched_kv = None;
@@ -311,52 +426,7 @@ pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
                     }
                 }
             }
-            if let Some(quote @ ('"' | '\'')) = raw[idx..].chars().next() {
-                out.push(quote);
-                idx += quote.len_utf8();
-                let val_start = idx;
-                let mut escaped = false;
-                let mut closed = false;
-                while idx < len {
-                    let Some(ch) = raw[idx..].chars().next() else {
-                        break;
-                    };
-                    idx += ch.len_utf8();
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if ch == '\\' {
-                        escaped = true;
-                        continue;
-                    }
-                    if ch == quote {
-                        closed = true;
-                        break;
-                    }
-                }
-                let content_end = if closed { idx - quote.len_utf8() } else { idx };
-                if content_end > val_start {
-                    out.push_str("[REDACTED]");
-                }
-                if closed {
-                    out.push(quote);
-                }
-            } else {
-                let val_start = idx;
-                while idx < len {
-                    let Some(ch) = raw[idx..].chars().next() else {
-                        break;
-                    };
-                    if is_secret_boundary_char(ch) {
-                        break;
-                    }
-                    idx += ch.len_utf8();
-                }
-                if idx > val_start {
-                    out.push_str("[REDACTED]");
-                }
-            }
+            idx = consume_redacted_value(raw, idx, &mut out, false);
             continue;
         }
 
@@ -1414,11 +1484,8 @@ impl HttpSession {
                 .with_details(details));
             }
             let raw_err_bytes =
-                read_bounded_http_body(response, MAX_HTTP_BODY_BYTES, deadline, &self.server_name)
-                    .await
-                    .unwrap_or_default();
-            let raw_err_body = String::from_utf8_lossy(&raw_err_bytes);
-            let err_body: String = raw_err_body.chars().take(240).collect();
+                read_http_error_body_prefix(response, MAX_HTTP_ERROR_BODY_BYTES, deadline).await;
+            let err_body = format_http_error_body(&raw_err_bytes);
             return Err(AgyLazyError::new(
                 ErrorCode::RouterTransportError,
                 format!(
@@ -1689,6 +1756,7 @@ impl LazyMcpTransport {
             http_client,
             pool: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
+            eviction_epochs: std::sync::Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             pending_spawns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oauth_broker: None,
@@ -1891,6 +1959,24 @@ impl LazyMcpTransport {
         Ok(PendingSpawnGuard(Arc::clone(&self.pending_spawns)))
     }
 
+    fn current_eviction_epoch(&self, server_name: &str) -> u64 {
+        self.eviction_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_eviction_epoch(&self, server_name: &str) {
+        let mut epochs = self
+            .eviction_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = epochs.entry(server_name.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     async fn get_or_spawn(
         &self,
         server: &McpServerConfig,
@@ -1902,6 +1988,7 @@ impl LazyMcpTransport {
             return Ok((session, false, pool_key, in_flight));
         }
 
+        let spawn_epoch = self.current_eviction_epoch(&server.name);
         let lock = self.spawn_lock_for(&pool_key).await;
         let _guard = lock.lock().await;
 
@@ -1949,6 +2036,19 @@ impl LazyMcpTransport {
         let in_flight_guard = InFlightGuard::acquire(&in_flight_counter);
         let displaced_to_shutdown = {
             let mut pool = self.pool.lock().await;
+            if self.current_eviction_epoch(&server.name) != spawn_epoch {
+                drop(_pending_guard);
+                drop(pool);
+                session.shutdown().await;
+                return Err(AgyLazyError::new(
+                    ErrorCode::RouterTransportError,
+                    format!(
+                        "session spawn for server '{}' was discarded due to concurrent eviction",
+                        server.name
+                    ),
+                )
+                .with_retryable(true));
+            }
             let displaced = pool.insert(
                 pool_key.clone(),
                 PoolEntry {
@@ -1958,6 +2058,7 @@ impl LazyMcpTransport {
                     tainted: false,
                 },
             );
+            drop(_pending_guard);
             if let Some(mut old) = displaced {
                 old.tainted = true;
                 if old.in_flight.load(Ordering::Acquire) == 0 {
@@ -1970,7 +2071,6 @@ impl LazyMcpTransport {
                 None
             }
         };
-        drop(_pending_guard);
         if let Some(old_session) = displaced_to_shutdown {
             old_session.shutdown().await;
         }
@@ -2108,9 +2208,14 @@ impl LazyMcpTransport {
 
     /// Evicts and shuts down all warm sessions belonging to `server_name`
     /// (both direct keys and cwd-scoped stdio keys), preserving unaffected servers.
+    /// Sessions with in-flight calls are tainted and moved to `draining` so they are
+    /// never shut down mid-flight or dropped from `active_count()`.
     pub async fn evict_server(&self, server_name: &str) {
         let removed: Vec<Arc<ServerSession>> = {
+            let mut out = Vec::new();
             let mut pool = self.pool.lock().await;
+            self.bump_eviction_epoch(server_name);
+            let mut draining = self.draining.lock().await;
             let keys: Vec<String> = pool
                 .keys()
                 .filter(|key| {
@@ -2121,9 +2226,25 @@ impl LazyMcpTransport {
                 })
                 .cloned()
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| pool.remove(&key).map(|entry| entry.session))
-                .collect()
+            for key in keys {
+                if let Some(mut entry) = pool.remove(&key) {
+                    if entry.in_flight.load(Ordering::Acquire) == 0 {
+                        out.push(entry.session);
+                    } else {
+                        entry.tainted = true;
+                        draining.push(entry);
+                    }
+                }
+            }
+            let mut idx = 0;
+            while idx < draining.len() {
+                if draining[idx].in_flight.load(Ordering::Acquire) == 0 {
+                    out.push(draining.swap_remove(idx).session);
+                } else {
+                    idx += 1;
+                }
+            }
+            out
         };
         for session in removed {
             session.shutdown().await;
@@ -2353,19 +2474,12 @@ fn resolve_command_with_env(
     use std::path::Path;
 
     let cmd_path = Path::new(command);
-    if cmd_path.components().count() > 1
-        || command.contains('/')
-        || command.contains('\\')
-        || cmd_path.is_file()
-    {
+    let has_sep =
+        cmd_path.components().count() > 1 || command.contains('/') || command.contains('\\');
+    if has_sep {
         return OsString::from(command);
     }
 
-    let Some(path_val) = path_var else {
-        return OsString::from(command);
-    };
-
-    let has_ext = cmd_path.extension().is_some();
     let default_pathext = ".COM;.EXE;.BAT;.CMD";
     let pathext_str = pathext_var
         .and_then(|v| v.to_str())
@@ -2377,21 +2491,43 @@ fn resolve_command_with_env(
         .filter(|s| !s.is_empty())
         .collect();
 
-    for dir in std::env::split_paths(path_val) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let direct = dir.join(command);
-        if direct.is_file() {
-            return direct.into_os_string();
-        }
-        if !has_ext {
+    let has_ext = cmd_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|cmd_ext| {
+            extensions
+                .iter()
+                .any(|ext| ext.trim_start_matches('.').eq_ignore_ascii_case(cmd_ext))
+        });
+    if has_ext && cmd_path.is_file() {
+        return OsString::from(command);
+    }
+
+    let Some(path_val) = path_var else {
+        return OsString::from(command);
+    };
+
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path_val)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+
+    // Pass 1: prefer PATHEXT matches across ALL PATH directories before any direct match.
+    if !has_ext {
+        for dir in &dirs {
             for ext in &extensions {
                 let candidate = dir.join(format!("{command}{ext}"));
                 if candidate.is_file() {
                     return candidate.into_os_string();
                 }
             }
+        }
+    }
+
+    // Pass 2: fall back to direct matches only if no PATHEXT match existed in any PATH dir.
+    for dir in &dirs {
+        let direct = dir.join(command);
+        if direct.is_file() {
+            return direct.into_os_string();
         }
     }
 
@@ -2610,6 +2746,36 @@ where
         "method": "notifications/initialized"
     });
     write_json_line(writer, &initialized_note).await
+}
+
+async fn read_http_error_body_prefix(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let Ok(Ok(Some(chunk))) = tokio::time::timeout(rem, response.chunk()).await else {
+            break;
+        };
+        let remaining_cap = max_bytes - buf.len();
+        let take_len = chunk.len().min(remaining_cap);
+        buf.extend_from_slice(&chunk[..take_len]);
+        if chunk.len() >= remaining_cap {
+            break;
+        }
+    }
+    buf
+}
+
+fn format_http_error_body(raw_err_bytes: &[u8]) -> String {
+    let raw_err_body = String::from_utf8_lossy(raw_err_bytes);
+    let redacted = redact_stderr_secrets(&raw_err_body);
+    redacted.chars().take(240).collect()
 }
 
 async fn read_bounded_http_body(
@@ -5991,6 +6157,310 @@ rl.on("line", (line) => {
             .lock()
             .unwrap()
             .contains(&"sid-busy".to_string()));
+        server_task.abort();
+    }
+
+    #[test]
+    fn resolve_command_with_env_prefers_pathext_over_extensionless_file() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let bare = dir1.path().join("npx");
+        let cmd = dir2.path().join("npx.cmd");
+        let dotted_cmd = dir1.path().join("my.cli.cmd");
+        std::fs::write(&bare, b"#!/bin/sh\necho bare\n").unwrap();
+        std::fs::write(&cmd, b"@echo off\r\necho cmd\r\n").unwrap();
+        std::fs::write(&dotted_cmd, b"@echo off\r\necho dotted\r\n").unwrap();
+
+        let path_var = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        let pathext_var = std::ffi::OsStr::new(".com;.exe;.bat;.cmd");
+        let resolved =
+            resolve_command_with_env("npx", Some(path_var.as_os_str()), Some(pathext_var));
+        assert_eq!(resolved, cmd.as_os_str());
+
+        let resolved_dotted =
+            resolve_command_with_env("my.cli", Some(path_var.as_os_str()), Some(pathext_var));
+        assert_eq!(resolved_dotted, dotted_cmd.as_os_str());
+
+        std::fs::remove_file(&cmd).unwrap();
+        let fallback =
+            resolve_command_with_env("npx", Some(path_var.as_os_str()), Some(pathext_var));
+        assert_eq!(fallback, bare.as_os_str());
+    }
+
+    #[tokio::test]
+    async fn evict_server_moves_in_flight_session_to_draining() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let deleted_sessions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted_sessions);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted = Arc::clone(&deleted_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        for line in req.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case(MCP_SESSION_HEADER) {
+                                    deleted.lock().unwrap().push(v.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let transport = LazyMcpTransport::new(McpProxyConfig::default()).unwrap();
+        let make_http_session = |name: &str, sid: &str| {
+            Arc::new(ServerSession::StreamableHttp(HttpSession {
+                server_name: name.to_string(),
+                url: format!("{base_url}/mcp"),
+                headers: BTreeMap::new(),
+                is_workspace: false,
+                protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                client: transport.http_client.clone(),
+                session_id: Mutex::new(Some(sid.to_string())),
+                next_id: AtomicU64::new(1),
+                oauth_broker: None,
+                list_changed_cb: None,
+            }))
+        };
+
+        let busy_in_flight = Arc::new(AtomicUsize::new(0));
+        let busy_guard = InFlightGuard::acquire(&busy_in_flight);
+        let busy_sess = make_http_session("svc", "sid-busy");
+        {
+            let mut pool = transport.pool.lock().await;
+            pool.insert(
+                "svc".to_string(),
+                PoolEntry {
+                    session: Arc::clone(&busy_sess),
+                    last_used: Instant::now(),
+                    in_flight: Arc::clone(&busy_in_flight),
+                    tainted: false,
+                },
+            );
+            pool.insert(
+                "svc\0/tmp/ws".to_string(),
+                PoolEntry {
+                    session: make_http_session("svc", "sid-idle-ws"),
+                    last_used: Instant::now(),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    tainted: false,
+                },
+            );
+            pool.insert(
+                "other".to_string(),
+                PoolEntry {
+                    session: make_http_session("other", "sid-other"),
+                    last_used: Instant::now(),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    tainted: false,
+                },
+            );
+        }
+
+        transport.evict_server("svc").await;
+        assert_eq!(transport.active_count().await, 2);
+        assert!(transport.lookup_and_touch("svc").await.is_none());
+        {
+            let deleted = deleted_sessions.lock().unwrap();
+            assert_eq!(*deleted, vec!["sid-idle-ws".to_string()]);
+        }
+
+        drop(busy_guard);
+        transport.reap_if_tainted_idle("svc", &busy_sess).await;
+        assert_eq!(transport.active_count().await, 1);
+        assert!(deleted_sessions
+            .lock()
+            .unwrap()
+            .contains(&"sid-busy".to_string()));
+        assert!(!deleted_sessions
+            .lock()
+            .unwrap()
+            .contains(&"sid-other".to_string()));
+
+        transport.shutdown_all().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_error_body_caps_read_and_redacts_secrets_before_truncation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf).await;
+            let secret = "super_secret_token_value_123456";
+            let padding = "x".repeat(8192);
+            let body = format!("error: Authorization: Bearer {secret} {padding}");
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::new();
+        let session = HttpSession {
+            server_name: "err-svc".to_string(),
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+            is_workspace: false,
+            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            client,
+            session_id: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            oauth_broker: None,
+            list_changed_cb: None,
+        };
+        let err = session
+            .post_jsonrpc(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+                Some(1),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("500 response must fail");
+        assert!(!err.message.contains("super_secret_token_value_123456"));
+        assert!(err.message.contains("[REDACTED]"));
+        let prefix = "Streamable HTTP server 'err-svc' returned HTTP 500 Internal Server Error: ";
+        let snippet = err.message.strip_prefix(prefix).unwrap_or(&err.message);
+        assert!(snippet.chars().count() <= 240);
+        server_task.abort();
+    }
+
+    #[test]
+    fn format_http_error_body_redacts_json_quoted_secrets_before_truncation() {
+        let raw = format!(
+            r#"{{"access_token":"tok_json_secret_987","api_key": "key_json_secret_654","refresh_token":"rt_secret_321","note":"{}"}}"#,
+            "z".repeat(500)
+        );
+        let formatted = format_http_error_body(raw.as_bytes());
+        assert!(!formatted.contains("tok_json_secret_987"), "{formatted}");
+        assert!(!formatted.contains("key_json_secret_654"), "{formatted}");
+        assert!(!formatted.contains("rt_secret_321"), "{formatted}");
+        assert!(
+            formatted.contains(r#""access_token":"[REDACTED]""#),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(r#""api_key": "[REDACTED]""#),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(r#""refresh_token":"[REDACTED]""#),
+            "{formatted}"
+        );
+        assert!(formatted.chars().count() <= 240);
+    }
+
+    #[tokio::test]
+    async fn get_or_spawn_discards_stale_session_when_evicted_mid_spawn() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                let deleted_clone = Arc::clone(&deleted_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("DELETE ") {
+                        deleted_clone.lock().unwrap().push(req);
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if req.contains("\"method\":\"initialize\"") {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let body = format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-stale\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let transport = Arc::new(LazyMcpTransport::new(McpProxyConfig::default()).unwrap());
+        let server = McpServerConfig {
+            name: "race-svc".to_string(),
+            transport: McpTransportKind::StreamableHttp {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            source: "test".to_string(),
+        };
+
+        let t_spawn = Arc::clone(&transport);
+        let s_spawn = server.clone();
+        let spawn_task = tokio::spawn(async move {
+            t_spawn
+                .get_or_spawn(&s_spawn, Duration::from_secs(5), None)
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        transport.evict_server("race-svc").await;
+        let _ = release_tx.send(());
+
+        let result = spawn_task.await.unwrap();
+        let err = match result {
+            Ok(_) => panic!("stale session spawned across eviction must be discarded"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::RouterTransportError);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("concurrent eviction"),
+            "{}",
+            err.message
+        );
+        assert_eq!(transport.active_count().await, 0);
+        assert!(deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| req.contains("sid-stale")));
+
         server_task.abort();
     }
 }

@@ -21,7 +21,7 @@ function findOnPathStandalone({
   platform = process.platform,
 } = {}) {
   const rawPath =
-    platform === "win32" ? (env.PATH || env.Path || "") : (env.PATH ?? "");
+    platform === "win32" ? (env.PATH ?? env.Path ?? "") : (env.PATH ?? "");
   if (!rawPath) {
     return null;
   }
@@ -398,7 +398,7 @@ function parseJsonObjectSafe(line) {
   }
 }
 
-const MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
+export const MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
 
 function createNdjsonSplitter(onLine, onOverflow = null) {
   const decoder = new StringDecoder("utf8");
@@ -513,12 +513,113 @@ function createNdjsonSplitter(onLine, onOverflow = null) {
   };
 }
 
-function writeLineSafe(stream, line) {
+export const MAX_BACKPRESSURE_QUEUE_BYTES = MAX_NDJSON_LINE_BYTES * 2;
+const backpressureState = new WeakMap();
+
+function getBackpressureState(stream) {
+  let state = backpressureState.get(stream);
+  if (!state) {
+    state = {
+      waiting: false,
+      pausedSources: new Map(),
+      queuedBytes: 0,
+      onDrain: null,
+      onClose: null,
+    };
+    backpressureState.set(stream, state);
+  }
+  return state;
+}
+
+function ensureDrainListener(stream, bp) {
+  if (bp.waiting) {
+    return;
+  }
+  bp.waiting = true;
+  const resumeSources = () => {
+    bp.waiting = false;
+    bp.queuedBytes = 0;
+    const sources = [...bp.pausedSources.entries()];
+    bp.pausedSources.clear();
+    if (bp.onDrain && typeof stream.removeListener === "function") {
+      stream.removeListener("drain", bp.onDrain);
+    }
+    if (bp.onClose && typeof stream.removeListener === "function") {
+      stream.removeListener("close", bp.onClose);
+      stream.removeListener("error", bp.onClose);
+    }
+    bp.onDrain = null;
+    bp.onClose = null;
+    for (const [src, canResume] of sources) {
+      if (
+        src &&
+        !src.destroyed &&
+        typeof src.resume === "function" &&
+        (typeof canResume !== "function" || canResume())
+      ) {
+        src.resume();
+      }
+    }
+  };
+  bp.onDrain = resumeSources;
+  bp.onClose = resumeSources;
+  stream.once("drain", bp.onDrain);
+  stream.once("close", bp.onClose);
+  stream.once("error", bp.onClose);
+}
+
+export function writeLineSafe(
+  stream,
+  line,
+  {
+    source = null,
+    canResume = null,
+    maxQueuedBytes = MAX_BACKPRESSURE_QUEUE_BYTES,
+  } = {},
+) {
   if (!stream || stream.destroyed || stream.writableEnded) {
     return false;
   }
+  const payload = `${line}\n`;
+  const payloadBytes = Buffer.byteLength(payload, "utf8");
+  const bp = getBackpressureState(stream);
+  const bufferedBytes =
+    typeof stream.writableLength === "number"
+      ? stream.writableLength
+      : bp.queuedBytes;
+  if (
+    maxQueuedBytes > 0 &&
+    bufferedBytes > 0 &&
+    bufferedBytes + payloadBytes > maxQueuedBytes &&
+    typeof stream.once === "function"
+  ) {
+    const canExpectDrain =
+      stream.writableNeedDrain === true ||
+      (stream.writableNeedDrain === undefined && bufferedBytes > 0);
+    if (
+      canExpectDrain &&
+      source &&
+      typeof source.pause === "function" &&
+      !source.destroyed
+    ) {
+      source.pause();
+      bp.pausedSources.set(source, canResume);
+      ensureDrainListener(stream, bp);
+    }
+    return false;
+  }
   try {
-    stream.write(`${line}\n`);
+    const ok = stream.write(payload);
+    if (ok === false && typeof stream.once === "function") {
+      bp.queuedBytes = bufferedBytes + payloadBytes;
+      if (source && typeof source.pause === "function" && !source.destroyed) {
+        source.pause();
+        bp.pausedSources.set(source, canResume);
+      }
+      ensureDrainListener(stream, bp);
+    } else if (ok !== false) {
+      bp.queuedBytes = 0;
+    }
     return true;
   } catch {
     return false;
@@ -918,16 +1019,56 @@ export async function runHmrSession({
       typeof msg.method === "string"
     ) {
       const key = JSON.stringify(msg.id);
+      const hadSuppressed = suppressedFailedIds.has(key);
       suppressedFailedIds.delete(key);
+      const hadInFlight = inFlightIds.has(key);
+      const prevInFlightId = inFlightIds.get(key);
       inFlightIds.set(key, msg.id);
-      if (msg.method === "tools/list") {
+      let addedToolsList = false;
+      if (msg.method === "tools/list" && !toolsListRequestIds.has(key)) {
         toolsListRequestIds.add(key);
+        addedToolsList = true;
         while (toolsListRequestIds.size > 1024) {
           const oldest = toolsListRequestIds.values().next().value;
           toolsListRequestIds.delete(oldest);
         }
       }
+      return {
+        key,
+        hadInFlight,
+        prevInFlightId,
+        addedToolsList,
+        hadSuppressed,
+      };
     }
+    return null;
+  };
+
+  const sendToWorker = (workerState, line, context) => {
+    const tracked = trackOutgoingRequest(line);
+    if (!writeLineSafe(workerState?.child?.stdin, line)) {
+      if (tracked) {
+        if (tracked.hadInFlight) {
+          inFlightIds.set(tracked.key, tracked.prevInFlightId);
+        } else {
+          inFlightIds.delete(tracked.key);
+        }
+        if (tracked.addedToolsList) {
+          toolsListRequestIds.delete(tracked.key);
+        }
+        if (tracked.hadSuppressed) {
+          rememberSuppressedFailedId(tracked.key);
+        }
+        if (inFlightIds.size === 0) {
+          notifyDrainWaiters();
+        }
+      }
+      logStderr(
+        `[agy-lazy] dropped outgoing frame during ${context}: worker stdin unavailable or backpressured`,
+      );
+      return false;
+    }
+    return true;
   };
 
   const failInFlightRequests = (reason) => {
@@ -984,7 +1125,20 @@ export async function runHmrSession({
         notifyDrainWaiters();
       }
     }
-    writeLineSafe(stdout, line);
+    if (
+      !writeLineSafe(stdout, line, {
+        source: workerState.child?.stdout ?? null,
+        canResume: () =>
+          !workerState.retired &&
+          !sessionEnded &&
+          workerState === activeState &&
+          Boolean(workerState.stdoutDataHandler),
+      })
+    ) {
+      logStderr(
+        "[agy-lazy] dropped outgoing worker stdout line: client stdout unavailable or backpressured",
+      );
+    }
   };
 
   const detachChildStdout = (
@@ -1067,6 +1221,7 @@ export async function runHmrSession({
       child,
       retired: false,
       exitHandled: false,
+      exitDispatched: false,
       stdoutDataHandler: null,
       stdoutErrorHandler: null,
       splitter: null,
@@ -1135,7 +1290,21 @@ export async function runHmrSession({
       child.once("error", onError);
     }
     if (child && (child.exitCode !== null || child.signalCode !== null)) {
-      queueMicrotask(() => onExit(child.exitCode, child.signalCode));
+      workerState.retired = true;
+      workerState.exitHandled = true;
+      queueMicrotask(() => {
+        if (
+          workerState.exitDispatched ||
+          workerState !== activeState ||
+          swapping ||
+          reloadingHmr ||
+          shuttingDown ||
+          sessionEnded
+        ) {
+          return;
+        }
+        void handleUnexpectedExit(workerState, child.exitCode, child.signalCode);
+      });
     }
     return workerState;
   };
@@ -1162,8 +1331,7 @@ export async function runHmrSession({
       } else if (msg && msg.method === "notifications/initialized") {
         cachedInitializedFrame = line;
       }
-      trackOutgoingRequest(line);
-      writeLineSafe(workerState.child?.stdin, line);
+      sendToWorker(workerState, line, "pending queue flush");
     }
   };
 
@@ -1323,7 +1491,10 @@ export async function runHmrSession({
             timer = null;
           }
           probingTools = true;
-          probeTimer = setTimeout(() => succeed(null), toolsListProbeTimeoutMs);
+          probeTimer = setTimeout(() => {
+            rememberSuppressedFailedId(JSON.stringify(probeId));
+            succeed(null);
+          }, toolsListProbeTimeoutMs);
           if (typeof probeTimer.unref === "function") {
             probeTimer.unref();
           }
@@ -1590,10 +1761,15 @@ export async function runHmrSession({
       if (!shuttingDown && !sessionEnded && !reloadingHmr) {
         if (
           activeState &&
-          (activeState.retired || activeState.exitHandled)
+          (activeState.retired || activeState.exitHandled) &&
+          !activeState.exitDispatched
         ) {
-          void handleUnexpectedExit(activeState, null, null);
-        } else {
+          void handleUnexpectedExit(
+            activeState,
+            activeState.child?.exitCode ?? null,
+            activeState.child?.signalCode ?? null,
+          );
+        } else if (activeState && !activeState.retired) {
           flushPendingQueue(activeState);
         }
       }
@@ -1609,9 +1785,16 @@ export async function runHmrSession({
   }
 
   async function handleUnexpectedExit(deadState, code, signal) {
-    if (shuttingDown || sessionEnded || swapping || reloadingHmr) {
+    if (
+      shuttingDown ||
+      sessionEnded ||
+      swapping ||
+      reloadingHmr ||
+      deadState.exitDispatched
+    ) {
       return;
     }
+    deadState.exitDispatched = true;
     deadState.retired = true;
     detachChildStdout(deadState, { keepErrorHandler: true });
     detachLifecycleHandlers(deadState);
@@ -1709,10 +1892,15 @@ export async function runHmrSession({
       if (!shuttingDown && !sessionEnded && !reloadingHmr) {
         if (
           activeState &&
-          (activeState.retired || activeState.exitHandled)
+          (activeState.retired || activeState.exitHandled) &&
+          !activeState.exitDispatched
         ) {
-          void handleUnexpectedExit(activeState, null, null);
-        } else {
+          void handleUnexpectedExit(
+            activeState,
+            activeState.child?.exitCode ?? null,
+            activeState.child?.signalCode ?? null,
+          );
+        } else if (activeState && !activeState.retired) {
           flushPendingQueue(activeState);
         }
       }
@@ -1797,7 +1985,11 @@ export async function runHmrSession({
       if (cancelId !== undefined && cancelId !== null) {
         const cancelKey = JSON.stringify(cancelId);
         if (inFlightIds.has(cancelKey)) {
-          writeLineSafe(activeState.child?.stdin, line);
+          if (!writeLineSafe(activeState.child?.stdin, line)) {
+            logStderr(
+              `[agy-lazy] dropped notifications/cancelled for request ${cancelKey}: worker stdin unavailable or backpressured`,
+            );
+          }
           return;
         }
       }
@@ -1814,13 +2006,23 @@ export async function runHmrSession({
       return;
     }
 
-    trackOutgoingRequest(line);
-    writeLineSafe(activeState.child?.stdin, line);
+    sendToWorker(activeState, line, "request forwarding");
   };
 
   onShutdownRegister((code = 0) => shutdown(code));
 
   // Re-adopt an existing live worker across HMR-layer reloads, or spawn initial worker.
+  if (isShuttingDown() || shuttingDown || sessionEnded) {
+    if (
+      state.activeChild &&
+      state.activeChild.exitCode === null &&
+      state.activeChild.signalCode === null
+    ) {
+      await stopChildGracefully(state.activeChild, 500, platform);
+    }
+    await shutdown(0);
+    return donePromise;
+  }
   if (
     state.activeChild &&
     state.activeChild.exitCode === null &&
@@ -1880,8 +2082,15 @@ export async function runHmrSession({
     updateLastKnownVersion(currentFingerprint);
   }
 
+  if (isShuttingDown() || shuttingDown || sessionEnded) {
+    await shutdown(0);
+    return donePromise;
+  }
+
   // Flush frames queued prior to detach before subscribing so FIFO order holds across reload.
-  flushPendingQueue(activeState);
+  if (activeState && !activeState.retired) {
+    flushPendingQueue(activeState);
+  }
 
   // Subscribe to Layer 1's persistent line bus (drains any lines buffered during reload).
   if (lineBus) {

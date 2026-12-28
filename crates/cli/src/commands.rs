@@ -1,8 +1,8 @@
 use crate::runtime::{
     build_policy_engine, default_global_config_dir, default_global_config_path,
     default_workspace_config_path, load_and_validate_config, load_single_config_file,
-    resolve_oauth_auth_dir, resolve_telemetry_path_for_scope, AppRuntime, DEFAULT_CACHE_REL,
-    DEFAULT_CONFIG_ROOT_REL, DEFAULT_OFFLOAD_REL,
+    plugin_name_key, resolve_oauth_auth_dir, resolve_telemetry_path_for_scope, AppRuntime,
+    DEFAULT_CACHE_REL, DEFAULT_CONFIG_ROOT_REL, DEFAULT_OFFLOAD_REL,
 };
 use agy_lazy_contracts::{
     AdapterProjectionPort, AgyLazyConfig, AgyLazyError, AuthServerStatus, CatalogItem,
@@ -20,8 +20,10 @@ use agy_lazy_discovery::{
     is_plugin_manifest_disabled, is_self_server, load_agy_plugin_metadata,
     measure_plugin_rules_bytes, measure_plugin_rules_files, measure_rule_file_effective_bytes,
     parse_mcp_config_detailed, parse_skill_markdown, prune_orphaned_cache_files,
-    read_disabled_plugins_from_config, scan_plugin_capabilities, CacheLookup, SchemaCache,
-    ServerHealthStore, INDEX_STAMP_FILENAME, PLUGIN_MCP_CONFIG_CANDIDATES, SERVER_HEALTH_FILENAME,
+    read_disabled_plugins_from_config, scan_plugin_capabilities,
+    strip_partial_auth_overlay_entries_json, AntigravityDiscovery, CacheLookup, DiscoveryOptions,
+    SchemaCache, ServerHealthStore, INDEX_STAMP_FILENAME, PLUGIN_MCP_CONFIG_CANDIDATES,
+    SERVER_HEALTH_FILENAME,
 };
 use agy_lazy_router::{estimate_tokens_conservative, meta_tool_definitions, OAuthBroker};
 use agy_lazy_telemetry::{
@@ -190,11 +192,29 @@ pub async fn run_index(
     Ok(summary)
 }
 
+pub(crate) fn ensure_workspace_trusted_for_sync(
+    app: &AppRuntime,
+    scope: ProjectionScope,
+) -> Result<(), AgyLazyError> {
+    if scope == ProjectionScope::Workspace && !app.workspace_trusted {
+        return Err(AgyLazyError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "refusing to run workspace sync in untrusted workspace '{}'; run `agy-lazy trust --workspace \"{}\"` first",
+                app.workspace.display(),
+                app.workspace.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_sync(
     app: &AppRuntime,
     scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<SnapshotManifest, AgyLazyError> {
+    ensure_workspace_trusted_for_sync(app, scope)?;
     let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
     let config_root = app.resolve_config_root(scope, config_root_override)?;
     let adapter = app.adapter(config_root.clone(), scope);
@@ -214,6 +234,7 @@ pub fn run_sync_dry_run(
     scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<SyncDryRunReport, AgyLazyError> {
+    ensure_workspace_trusted_for_sync(app, scope)?;
     let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
     let config_root = app.resolve_config_root(scope, config_root_override)?;
     let adapter = app.adapter(config_root.clone(), scope);
@@ -235,6 +256,7 @@ pub fn compute_sync_index_allowed_servers(
     scope: ProjectionScope,
     config_root_override: Option<PathBuf>,
 ) -> Result<BTreeSet<String>, AgyLazyError> {
+    ensure_workspace_trusted_for_sync(app, scope)?;
     let use_external_meta = config_root_override.is_none() && scope == ProjectionScope::Global;
     let config_root = app.resolve_config_root(scope, config_root_override)?;
     let adapter = app.adapter(config_root.clone(), scope);
@@ -261,26 +283,38 @@ pub fn compute_sync_index_allowed_servers(
             ProjectionScope::Global => "global",
             ProjectionScope::Workspace => "workspace",
         };
-        let pre_disabled = read_disabled_plugins_from_config(&config_root);
-        let prev_disabled: BTreeSet<&str> = prev_inventory
+        let pre_disabled: BTreeSet<String> = read_disabled_plugins_from_config(&config_root)
+            .into_iter()
+            .map(|s| plugin_name_key(&s))
+            .collect();
+        let prev_disabled: BTreeSet<String> = prev_inventory
             .as_ref()
-            .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
+            .map(|inv| {
+                inv.disabled_plugins
+                    .iter()
+                    .map(|s| plugin_name_key(s))
+                    .collect()
+            })
             .unwrap_or_default();
-        let disabled_by_sync: BTreeSet<&str> = protection
+        let disabled_by_sync: BTreeSet<String> = protection
             .disable_plugins
             .iter()
-            .map(String::as_str)
+            .map(|s| plugin_name_key(s))
             .collect();
-        let protected_plugin_blocklist = protected_plugin_blocklist_from_eval(&protection);
+        let protected_plugin_blocklist: BTreeSet<String> =
+            protected_plugin_blocklist_from_eval(&protection)
+                .into_iter()
+                .map(|s| plugin_name_key(&s))
+                .collect();
         let active_candidates: Vec<String> = plan
             .plugin_capabilities
             .iter()
             .map(|c| c.plugin_name.clone())
             .filter(|name| {
+                let key = plugin_name_key(name);
                 !name.eq_ignore_ascii_case("agy-lazy")
-                    && !protected_plugin_blocklist.contains(name.as_str())
-                    && !(pre_disabled.contains(name.as_str())
-                        && !prev_disabled.contains(name.as_str()))
+                    && !protected_plugin_blocklist.contains(&key)
+                    && !(pre_disabled.contains(&key) && !prev_disabled.contains(&key))
             })
             .collect();
 
@@ -321,7 +355,7 @@ pub fn compute_sync_index_allowed_servers(
             prev_inv_servers,
         );
         for target in targets {
-            if disabled_by_sync.contains(target.plugin_name.as_str()) {
+            if disabled_by_sync.contains(&plugin_name_key(&target.plugin_name)) {
                 continue;
             }
             for srv in target.server_names {
@@ -408,16 +442,25 @@ fn build_projection_plan(
         Vec::new()
     };
 
-    let pre_disabled = read_disabled_plugins_from_config(config_root);
-    let prev_disabled: BTreeSet<&str> = prev_inventory
-        .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
+    let pre_disabled: BTreeSet<String> = read_disabled_plugins_from_config(config_root)
+        .into_iter()
+        .map(|s| plugin_name_key(&s))
+        .collect();
+    let prev_disabled: BTreeSet<String> = prev_inventory
+        .map(|inv| {
+            inv.disabled_plugins
+                .iter()
+                .map(|s| plugin_name_key(s))
+                .collect()
+        })
         .unwrap_or_default();
     let active_candidates: Vec<String> = plugin_capabilities
         .iter()
         .map(|c| c.plugin_name.clone())
         .filter(|name| {
+            let key = plugin_name_key(name);
             !name.eq_ignore_ascii_case("agy-lazy")
-                && !(pre_disabled.contains(name.as_str()) && !prev_disabled.contains(name.as_str()))
+                && !(pre_disabled.contains(&key) && !prev_disabled.contains(&key))
         })
         .collect();
     let vault_plugin_skill_targets = if app.config.adapter.protection.vault_plugin_skills {
@@ -558,10 +601,14 @@ fn build_projection_plan(
 
     if app.config.adapter.protection.proxy_plugin_mcp_servers {
         let protection_eval = agy_lazy_adapter::evaluate_protection(&plan);
-        let protected_plugin_blocklist = protected_plugin_blocklist_from_eval(&protection_eval);
+        let protected_plugin_blocklist: BTreeSet<String> =
+            protected_plugin_blocklist_from_eval(&protection_eval)
+                .into_iter()
+                .map(|s| plugin_name_key(&s))
+                .collect();
         let proxy_active_candidates: Vec<String> = active_candidates
             .into_iter()
-            .filter(|name| !protected_plugin_blocklist.contains(name.as_str()))
+            .filter(|name| !protected_plugin_blocklist.contains(&plugin_name_key(name)))
             .collect();
         let plugins_with_auth = collect_plugins_with_auth(config_root, &proxy_active_candidates);
         let prev_inv_servers = prev_inventory
@@ -619,32 +666,44 @@ fn collect_disabled_plugins(
     pinned_items: &[CatalogItem],
     prev_inventory: Option<&ManagedInventory>,
 ) -> Vec<String> {
-    let pre_disabled = read_disabled_plugins_from_config(config_root);
-    let prev_disabled: BTreeSet<&str> = prev_inventory
+    let pre_disabled: BTreeSet<String> = read_disabled_plugins_from_config(config_root)
+        .into_iter()
+        .map(|s| plugin_name_key(&s))
+        .collect();
+    let prev_disabled_names: Vec<&str> = prev_inventory
         .map(|inv| inv.disabled_plugins.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let prev_disabled_keys: BTreeSet<String> = prev_disabled_names
+        .iter()
+        .map(|s| plugin_name_key(s))
+        .collect();
 
-    let mut candidates = BTreeSet::new();
+    let mut candidates: BTreeMap<String, String> = BTreeMap::new();
     let plugins_dir = config_root.join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if pre_disabled.contains(name) && !prev_disabled.contains(name) {
+                    let key = plugin_name_key(name);
+                    if pre_disabled.contains(&key) && !prev_disabled_keys.contains(&key) {
                         continue;
                     }
-                    candidates.insert(name.to_string());
+                    if is_plugin_manifest_disabled(&path) {
+                        continue;
+                    }
+                    candidates.entry(key).or_insert_with(|| name.to_string());
                 }
             }
         }
     }
-    for name in prev_disabled {
-        candidates.insert(name.to_string());
+    for name in prev_disabled_names {
+        let key = plugin_name_key(name);
+        candidates.entry(key).or_insert_with(|| name.to_string());
     }
 
     candidates
-        .into_iter()
+        .into_values()
         .filter(|plugin| !plugin.trim().is_empty() && !plugin.eq_ignore_ascii_case("agy-lazy"))
         .filter(|plugin| !plugin_has_pinned_item(plugin, servers, pinned_items))
         .collect()
@@ -655,17 +714,18 @@ fn plugin_has_pinned_item(
     servers: &[McpServerConfig],
     pinned_items: &[CatalogItem],
 ) -> bool {
-    let source_suffix = format!(":plugin:{plugin}");
-    let skill_prefix = format!("skill:{plugin}:");
+    let p_key = plugin_name_key(plugin);
+    let source_suffix = format!(":plugin:{p_key}");
+    let skill_prefix = format!("skill:{p_key}:");
     let plugin_servers: HashSet<&str> = servers
         .iter()
-        .filter(|server| server.source.ends_with(&source_suffix))
+        .filter(|server| plugin_name_key(&server.source).ends_with(&source_suffix))
         .map(|server| server.name.as_str())
         .collect();
 
     pinned_items.iter().any(|item| {
-        item.source.ends_with(&source_suffix)
-            || item.id.starts_with(&skill_prefix)
+        plugin_name_key(&item.source).ends_with(&source_suffix)
+            || plugin_name_key(&item.id).starts_with(&skill_prefix)
             || item
                 .server_name
                 .as_deref()
@@ -859,6 +919,31 @@ pub fn run_gc(
             let cs = cache_scope_for_source(&server.source);
             valid_keys.insert(cache_entry_key(&cs, &server.name));
             known_servers.insert(server.name.clone());
+        }
+    }
+    // If the caller passed an AppRuntime that included workspace discovery while GCing
+    // global scope, union active global-only servers so a same-named workspace server
+    // can never shadow a live global server and cause its cache/health files to be pruned.
+    if scope == ProjectionScope::Global && app.include_workspace {
+        let mut g_cfg = app.config.discovery.clone().unwrap_or_default();
+        g_cfg.include_workspace = false;
+        g_cfg.include_global = true;
+        g_cfg.extra_mcp_configs.clear();
+        g_cfg.extra_skill_dirs.clear();
+        let g_opts = DiscoveryOptions {
+            config: g_cfg,
+            global_config_dir: Some(config_root.clone()),
+            global_cache_dir: Some(cache_dir.clone()),
+            ..DiscoveryOptions::default()
+        };
+        let g_inv = adapter.load_inventory()?;
+        let g_bundle = AntigravityDiscovery::new(g_opts).discover_with_inventory(g_inv.as_ref())?;
+        for server in g_bundle.servers {
+            if !is_self_server(&server) && source_matches_scope(&server.source, scope) {
+                let cs = cache_scope_for_source(&server.source);
+                valid_keys.insert(cache_entry_key(&cs, &server.name));
+                known_servers.insert(server.name);
+            }
         }
     }
 
@@ -1731,22 +1816,29 @@ pub fn run_audit(
     };
 
     let live_mcp_path = config_root.join("mcp_config.json");
-    if let Ok(raw) = fs::read_to_string(&live_mcp_path) {
-        match parse_mcp_config_detailed(&raw, scope_prefix, None) {
-            Ok(parsed) => {
-                for srv in parsed {
-                    if is_self_server(&srv.config) {
-                        continue;
+    if let Ok(meta) = fs::symlink_metadata(&live_mcp_path) {
+        if !is_symlink_or_reparse(&meta) && meta.file_type().is_file() {
+            if let Ok(raw) = fs::read_to_string(&live_mcp_path) {
+                match parse_mcp_config_detailed(&raw, scope_prefix, None) {
+                    Ok(parsed) => {
+                        for srv in parsed {
+                            if is_self_server(&srv.config) {
+                                continue;
+                            }
+                            record_active_server(
+                                &srv.config.name,
+                                "eagerly loaded top-level MCP server",
+                            );
+                        }
                     }
-                    record_active_server(&srv.config.name, "eagerly loaded top-level MCP server");
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %live_mcp_path.display(),
+                            error = %err.message,
+                            "failed to parse top-level mcp_config.json while auditing active MCP servers"
+                        );
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %live_mcp_path.display(),
-                    error = %err.message,
-                    "failed to parse top-level mcp_config.json while auditing active MCP servers"
-                );
             }
         }
     }
@@ -1756,17 +1848,26 @@ pub fn run_audit(
             continue;
         }
         let pdir = plugins_dir.join(pname);
+        let plugin_source = format!("{scope_prefix}:plugin:{pname}");
         for rel in PLUGIN_MCP_CONFIG_CANDIDATES {
             let mcp_file = pdir.join(rel);
-            if !mcp_file.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&mcp_file) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             if let Ok(raw) = fs::read_to_string(&mcp_file) {
-                if let Ok(parsed) = parse_mcp_config_detailed(
-                    &raw,
-                    &format!("{scope_prefix}:plugin:{pname}"),
-                    Some(&pdir),
-                ) {
+                let effective = if mcp_file
+                    .ends_with(Path::new("com.google.antigravity").join("mcp_config.json"))
+                {
+                    strip_partial_auth_overlay_entries_json(&raw)
+                } else {
+                    raw
+                };
+                if let Ok(parsed) =
+                    parse_mcp_config_detailed(&effective, &plugin_source, Some(&pdir))
+                {
                     for srv in parsed {
                         if is_self_server(&srv.config) {
                             continue;
@@ -1776,6 +1877,39 @@ pub fn run_audit(
                             &format!("active plugin '{pname}' MCP server (not proxied)"),
                         );
                     }
+                }
+            }
+        }
+        for manifest_rel in ["plugin.json", ".antigravity-plugin/plugin.json"] {
+            let manifest_path = pdir.join(manifest_rel);
+            let Ok(m_meta) = fs::symlink_metadata(&manifest_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&m_meta) || !m_meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(inline_servers) = root.get("mcpServers") else {
+                continue;
+            };
+            if inline_servers.is_null() {
+                continue;
+            }
+            let wrapped = json!({ "mcpServers": inline_servers }).to_string();
+            if let Ok(parsed) = parse_mcp_config_detailed(&wrapped, &plugin_source, Some(&pdir)) {
+                for srv in parsed {
+                    if is_self_server(&srv.config) {
+                        continue;
+                    }
+                    record_active_server(
+                        &srv.config.name,
+                        &format!("active plugin '{pname}' inline MCP server (not proxied)"),
+                    );
                 }
             }
         }
@@ -2311,7 +2445,7 @@ mod tests {
         let cfg_path = cfg_dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:stale-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+            "schema_version = 1\n\n[discovery]\ninclude_global = false\n\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:stale-skill\"]\nexcluded = []\nmax_pinned_tokens = 2000\n\n[telemetry]\nenabled = true\nlog_path = \"telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
         let trust_file = tmp.path().join("trust.json");
@@ -2428,6 +2562,7 @@ mod tests {
                 sha256: Some("a".repeat(64)),
                 backup_file: Some(backup_name.to_string()),
                 backed_up_at: Utc::now(),
+                unix_mode: None,
             }],
             vault_entries: vec![],
             vault_links: vec![],
@@ -2700,7 +2835,7 @@ mod tests {
         let cfg_path = cfg_dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:keep-me\"]\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = [\"skill:keep-me\"]\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \"telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
         let trust_file = tmp.path().join("trust.json");
@@ -2798,7 +2933,7 @@ mod tests {
         let cfg_path = cfg_dir.join("config.toml");
         fs::write(
             &cfg_path,
-            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[telemetry]\nenabled = true\nlog_path = \"telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n[storage]\nhistory_max_snapshots = 1\noffload_ttl_hours = 24\noffload_max_bytes = 1048576\ntelemetry_max_bytes = 65536\n",
         )
         .unwrap();
         let trust_file = tmp.path().join("trust.json");
@@ -3111,7 +3246,7 @@ mod tests {
         let ws_cfg = cfg_dir.join("config.toml");
         fs::write(
             &ws_cfg,
-            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \".agy-lazy/telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
+            "schema_version = 1\n[discovery]\ninclude_global = false\n[pinning]\ndefault_tier = \"lazy\"\npinned = []\nexcluded = []\nmax_pinned_tokens = 2000\n[telemetry]\nenabled = true\nlog_path = \"telemetry.jsonl\"\nbaseline_turns = 5\nmin_net_savings_ratio = 0.3\n",
         )
         .unwrap();
         let trust_file = tmp.path().join("trust.json");
@@ -3241,5 +3376,369 @@ mod tests {
         let report = run_audit(&app, ProjectionScope::Global, Some(global_root), None).unwrap();
         assert_eq!(report.before_per_turn.mcp_schema_tokens, 0);
         assert_eq!(report.after_per_turn.mcp_schema_tokens, 0);
+    }
+
+    #[test]
+    fn run_sync_and_dry_run_reject_untrusted_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("untrusted-ws");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        let trust_file = tmp.path().join("trust.json");
+        let app = AppRuntime::load_with_trust_file(ws.clone(), None, None, None, Some(trust_file))
+            .unwrap();
+        assert!(!app.workspace_trusted);
+
+        let err_sync = run_sync(&app, ProjectionScope::Workspace, None).unwrap_err();
+        assert_eq!(err_sync.code, ErrorCode::PolicyDenied);
+        let err_dry = run_sync_dry_run(&app, ProjectionScope::Workspace, None).unwrap_err();
+        assert_eq!(err_dry.code, ErrorCode::PolicyDenied);
+        let err_allowed =
+            compute_sync_index_allowed_servers(&app, ProjectionScope::Workspace, None).unwrap_err();
+        assert_eq!(err_allowed.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn run_gc_global_does_not_prune_shadowed_global_server_cache_or_health() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::create_dir_all(global_root.join(".agy-lazy").join("cache")).unwrap();
+        fs::write(
+            ws.join(".agents").join("mcp_config.json"),
+            r#"{"mcpServers":{"shared-srv":{"command":"node","args":["ws.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            global_root.join("mcp_config.json"),
+            r#"{"mcpServers":{"shared-srv":{"command":"node","args":["global.js"]}}}"#,
+        )
+        .unwrap();
+        let cache_dir = global_root.join(DEFAULT_CACHE_REL);
+        let cache_key = cache_entry_key("global", "shared-srv");
+        let active_cache = cache_dir.join(format!("{cache_key}.json"));
+        let orphan_cache = cache_dir.join("global__stale-srv.json");
+        fs::write(&active_cache, r#"{"tools":[]}"#).unwrap();
+        fs::write(&orphan_cache, r#"{"tools":[]}"#).unwrap();
+        let health = ServerHealthStore::new(cache_dir);
+        let _ = health.record_failure("shared-srv", "transient", 1_000, 3, 60);
+        let _ = health.record_failure("stale-srv", "gone", 1_000, 3, 60);
+
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
+
+        // Even when loaded WITH workspace discovery enabled, global GC must preserve shared-srv.
+        let app = AppRuntime::load_with_trust_file(
+            ws.clone(),
+            None,
+            None,
+            Some(global_root.clone()),
+            Some(trust_file.clone()),
+        )
+        .unwrap();
+        assert!(
+            app.servers
+                .iter()
+                .any(|s| s.name == "shared-srv" && s.source == "workspace"),
+            "precondition: workspace shadows global in merged app"
+        );
+        let report = run_gc(
+            &app,
+            ProjectionScope::Global,
+            Some(global_root.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.cache_files_pruned, 1);
+        assert_eq!(report.health_entries_pruned, 1);
+        assert!(active_cache.exists());
+        assert!(!orphan_cache.exists());
+
+        // Global-only load option must keep global server unshadowed.
+        let g_app = AppRuntime::load_with_options(
+            ws,
+            crate::runtime::AppRuntimeLoadOptions {
+                global_config_root_override: Some(global_root),
+                include_workspace: false,
+                trust_file_override: Some(trust_file),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            g_app
+                .servers
+                .iter()
+                .any(|s| s.name == "shared-srv" && s.source == "global"),
+            "global-only load must retain global server"
+        );
+    }
+
+    #[test]
+    fn run_audit_strips_partial_auth_overlay_and_scans_inline_manifest_mcp_servers() {
+        use agy_lazy_contracts::McpToolDescriptor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let p_overlay = global_root.join("plugins").join("overlay-plug");
+        let p_inline = global_root.join("plugins").join("inline-plug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(p_overlay.join("com.google.antigravity")).unwrap();
+        fs::create_dir_all(p_inline.join(".antigravity-plugin")).unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(
+            p_overlay.join("com.google.antigravity").join("mcp_config.json"),
+            r#"{"mcpServers":{"partial-auth":{"authProviderType":"google"},"real-overlay":{"command":"node","args":["s.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            p_inline.join(".antigravity-plugin").join("plugin.json"),
+            r#"{"name":"inline-plug","mcpServers":{"inline-srv":{"command":"node","args":["i.js"]}}}"#,
+        )
+        .unwrap();
+
+        let mut app =
+            AppRuntime::load_with_overrides(ws, None, None, Some(global_root.clone())).unwrap();
+        let mk_item = |id: &str, srv: &str, src: &str| {
+            CatalogItem::from_mcp_tool(
+                McpToolDescriptor {
+                    id: id.to_string(),
+                    server_name: srv.to_string(),
+                    name: "op".to_string(),
+                    source: src.to_string(),
+                    summary: "desc".to_string(),
+                    description: "Detailed tool schema description for audit accounting"
+                        .to_string(),
+                    input_schema: json!({"type":"object"}),
+                    tags: vec![],
+                    estimated_tokens: 40,
+                    ttl_ms: None,
+                    cache_scope: None,
+                },
+                PinTier::Lazy,
+            )
+        };
+        app.catalog_items = vec![
+            mk_item(
+                "mcp:real-overlay:op",
+                "real-overlay",
+                "global:plugin:overlay-plug",
+            ),
+            mk_item(
+                "mcp:inline-srv:op",
+                "inline-srv",
+                "global:plugin:inline-plug",
+            ),
+        ];
+
+        let report = run_audit(&app, ProjectionScope::Global, Some(global_root), None).unwrap();
+        let hog_names: BTreeSet<&str> = report
+            .top_remaining_hogs
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert!(hog_names.contains("real-overlay"));
+        assert!(hog_names.contains("inline-srv"));
+        assert!(
+            !hog_names.contains("partial-auth"),
+            "partial auth overlay entry must be stripped before audit: {hog_names:?}"
+        );
+        assert!(report.after_per_turn.mcp_schema_tokens > 0);
+    }
+
+    #[test]
+    fn collect_disabled_plugins_normalizes_case_and_skips_manifest_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plugins_dir = root.join("plugins");
+        let p_normal = plugins_dir.join("normal-plug");
+        let p_manifest_off = plugins_dir.join("manifest-off");
+        let p_cfg_off = plugins_dir.join("MixedCaseOff");
+        fs::create_dir_all(&p_normal).unwrap();
+        fs::create_dir_all(&p_manifest_off).unwrap();
+        fs::create_dir_all(&p_cfg_off).unwrap();
+        fs::write(
+            p_manifest_off.join("plugin.json"),
+            r#"{"name":"manifest-off","enabled":false}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("config.json"),
+            r#"{"plugins":{"mixedcaseoff":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let disabled = collect_disabled_plugins(root, &[], &[], None);
+        assert!(disabled.contains(&"normal-plug".to_string()));
+        assert!(!disabled.contains(&"manifest-off".to_string()));
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(!disabled.contains(&"MixedCaseOff".to_string()));
+        }
+    }
+
+    #[test]
+    fn build_projection_plan_normalizes_mixed_case_protected_plugin_blocklist() {
+        use agy_lazy_contracts::McpToolDescriptor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        let excl_plugin = global_root.join("plugins").join("MixedExclPlug");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&excl_plugin).unwrap();
+        fs::write(global_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+        fs::write(
+            excl_plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"mixed-excl-srv":{"command":"mock-bin","args":[]}}}"#,
+        )
+        .unwrap();
+
+        let excl_srv = McpServerConfig {
+            name: "mixed-excl-srv".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "mock-bin".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:MixedExclPlug".to_string(),
+        };
+        let cache = SchemaCache::new(global_root.join(DEFAULT_CACHE_REL), 3600);
+        cache
+            .store_scoped(
+                &excl_srv,
+                "global",
+                &[McpToolDescriptor {
+                    id: "mcp:mixed-excl-srv:op".to_string(),
+                    server_name: "mixed-excl-srv".to_string(),
+                    name: "op".to_string(),
+                    source: "global:plugin:MixedExclPlug".to_string(),
+                    summary: "Op".to_string(),
+                    description: "Op".to_string(),
+                    input_schema: json!({"type": "object"}),
+                    tags: vec![],
+                    estimated_tokens: 15,
+                    ttl_ms: None,
+                    cache_scope: None,
+                }],
+                current_unix_ms(),
+                None,
+            )
+            .unwrap();
+
+        let cfg_path = tmp.path().join("cfg.toml");
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\n[discovery]\ninclude_workspace = false\ninclude_global = true\n[adapter]\nmode = \"projection\"\nsnapshot_dir = \".agy-lazy/snapshots\"\n[adapter.protection]\nprotected_plugins = [\"mixedexclplug\"]\n",
+        )
+        .unwrap();
+
+        let app =
+            AppRuntime::load_with_overrides(ws, Some(cfg_path), None, Some(global_root.clone()))
+                .unwrap();
+        let plan = build_projection_plan(&app, ProjectionScope::Global, &global_root, None, false)
+            .unwrap();
+        let proxied_servers: BTreeSet<String> = plan
+            .proxy_plugin_mcp_targets
+            .iter()
+            .flat_map(|t| t.server_names.iter().cloned())
+            .collect();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                !proxied_servers.contains("mixed-excl-srv"),
+                "mixed-case protected plugin server must never be proxied: {proxied_servers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_gc_global_propagates_global_discovery_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let global_root = tmp.path().join("global");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::create_dir_all(global_root.join(".agy-lazy").join("cache")).unwrap();
+        fs::write(global_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let trust_file = tmp.path().join("trust.json");
+        crate::trust::trust_workspace(&ws, &trust_file).unwrap();
+
+        let app = AppRuntime::load_with_trust_file(
+            ws,
+            None,
+            None,
+            Some(global_root.clone()),
+            Some(trust_file),
+        )
+        .unwrap();
+        assert!(app.include_workspace);
+
+        // Put an orphaned cache entry and corrupt global inventory.json after loading app.
+        let orphan_cache = global_root
+            .join(DEFAULT_CACHE_REL)
+            .join("global__keep-me.json");
+        fs::write(&orphan_cache, r#"{"tools":[]}"#).unwrap();
+        let snap_dir = app
+            .adapter(global_root.clone(), ProjectionScope::Global)
+            .snapshot_dir()
+            .to_path_buf();
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("inventory.json"), "{not-valid-json").unwrap();
+
+        let err = run_gc(&app, ProjectionScope::Global, Some(global_root), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AdapterSnapshotInvalid);
+        assert!(
+            orphan_cache.exists(),
+            "run_gc must fail closed before pruning cache when global inventory fails to parse"
+        );
+    }
+
+    #[test]
+    fn collect_disabled_plugins_dedupes_case_and_matches_pinned_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let p_dir = root.join("plugins").join("MixedPin");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let prev_inv = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Global,
+            baseline_static_tokens: 0,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec!["mixedpin".to_string()],
+            vaulted_skills: vec![],
+            vaulted_links: vec![],
+        };
+        let disabled = collect_disabled_plugins(root, &[], &[], Some(&prev_inv));
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(
+                disabled
+                    .iter()
+                    .filter(|p| p.eq_ignore_ascii_case("mixedpin"))
+                    .count(),
+                1,
+                "candidates must be deduplicated by plugin_name_key: {disabled:?}"
+            );
+            let pinned_skill = CatalogItem {
+                id: "skill:mixedpin:foo".to_string(),
+                kind: CatalogItemKind::Skill,
+                name: "foo".to_string(),
+                source: "global:plugin:mixedpin".to_string(),
+                server_name: None,
+                summary: "s".to_string(),
+                description: "d".to_string(),
+                input_schema: None,
+                skill_body: None,
+                references: vec![],
+                tags: vec![],
+                estimated_tokens: 10,
+                tier: PinTier::Pinned,
+                search_hits: 0,
+            };
+            assert!(plugin_has_pinned_item("MixedPin", &[], &[pinned_skill]));
+        }
     }
 }
