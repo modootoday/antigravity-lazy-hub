@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [string]$Version = "1.1.0",
+  [string]$Version = "1.1.1",
   [string]$InstallDir = "",
   [string]$PluginDir = "",
   [string]$BaseUrl = "",
@@ -153,8 +153,19 @@ try {
   New-Item -ItemType Directory -Path $tempDir | Out-Null
 
   if ($hasArchiveOverride) {
-    $archiveFile = $ArchivePath
-    $sumsFile = $Sha256SumsPath
+    function Resolve-OfflineFileSystemPath {
+      param(
+        [Parameter(Mandatory = $true)][string]$LiteralPath,
+        [Parameter(Mandatory = $true)][string]$Label
+      )
+      $resolved = Resolve-Path -LiteralPath $LiteralPath
+      if ($resolved.Provider.Name -ne "FileSystem" -or -not [System.IO.Path]::IsPathRooted($resolved.ProviderPath)) {
+        throw "Offline $Label must resolve to an absolute FileSystem path: '$LiteralPath'."
+      }
+      return $resolved.ProviderPath
+    }
+    $archiveFile = Resolve-OfflineFileSystemPath -LiteralPath $ArchivePath -Label "-ArchivePath"
+    $sumsFile = Resolve-OfflineFileSystemPath -LiteralPath $Sha256SumsPath -Label "-Sha256SumsPath"
     Write-Host "Using offline archive $archiveFile..."
   } else {
     function Invoke-HttpsDownload {
@@ -280,7 +291,19 @@ try {
     throw "SHA256SUMS does not contain an entry for '$archive'."
   }
 
-  $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archiveFile).Hash.ToLowerInvariant()
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $archiveStream = [System.IO.File]::OpenRead($archiveFile)
+    try {
+      $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($archiveStream))).Replace("-", "").ToLowerInvariant()
+    }
+    finally {
+      $archiveStream.Dispose()
+    }
+  }
+  finally {
+    $sha256.Dispose()
+  }
   if ($actual -ne $expected) {
     throw "SHA-256 verification failed for '$archive': expected $expected, got $actual."
   }
@@ -292,7 +315,7 @@ try {
   try {
     foreach ($entry in $zip.Entries) {
       $entryName = $entry.FullName
-      if ($entryName -match '[\x00-\x1f\x7f]') {
+      if ($entryName -match '[\x00-\x1f\x7f-\x9f]') {
         throw "Archive '$archive' contains control characters in entry '$entryName'."
       }
       if ($entryName -match '^[\\/]' -or $entryName -match '^[A-Za-z]:' -or $entryName -match ':') {
@@ -316,7 +339,7 @@ try {
   }
 
   $extractDir = Join-Path $tempDir "extract"
-  Expand-Archive -LiteralPath $archiveFile -DestinationPath $extractDir -Force
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($archiveFile, $extractDir)
 
   $binParent = Join-Path $extractDir $dirName
   $binSrc = Join-Path $binParent "agy-lazy.exe"
