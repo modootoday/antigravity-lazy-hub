@@ -683,22 +683,31 @@ fn collect_disabled_plugins(
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    let key = plugin_name_key(name);
-                    if pre_disabled.contains(&key) && !prev_disabled_keys.contains(&key) {
-                        continue;
-                    }
-                    if is_plugin_manifest_disabled(&path) {
-                        continue;
-                    }
-                    candidates.entry(key).or_insert_with(|| name.to_string());
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let key = plugin_name_key(name);
+                if pre_disabled.contains(&key) && !prev_disabled_keys.contains(&key) {
+                    continue;
                 }
+                if is_plugin_manifest_disabled(&path) {
+                    continue;
+                }
+                candidates.entry(key).or_insert_with(|| name.to_string());
             }
         }
     }
     for name in prev_disabled_names {
         let key = plugin_name_key(name);
+        if let Ok(meta) = fs::symlink_metadata(plugins_dir.join(name)) {
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+        }
         candidates.entry(key).or_insert_with(|| name.to_string());
     }
 
@@ -3740,5 +3749,59 @@ mod tests {
             };
             assert!(plugin_has_pinned_item("MixedPin", &[], &[pinned_skill]));
         }
+    }
+
+    #[test]
+    fn collect_disabled_plugins_skips_symlink_and_junction_plugins_and_drops_from_prev_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plugins_dir = root.join("plugins");
+        let real_plugin = plugins_dir.join("real-plugin");
+        let external_target = tmp.path().join("external-linked-plugin");
+        let link_plugin = plugins_dir.join("linked-plugin");
+        fs::create_dir_all(&real_plugin).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_plugin.to_string_lossy(),
+                    &external_target.to_string_lossy(),
+                ])
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_target, &link_plugin)
+                .expect("create plugin symlink");
+        }
+
+        let prev_inv = ManagedInventory {
+            schema_version: INVENTORY_SCHEMA_VERSION,
+            created_at: Utc::now(),
+            scope: ProjectionScope::Global,
+            baseline_static_tokens: 0,
+            servers: vec![],
+            skills: vec![],
+            disabled_plugins: vec!["linked-plugin".to_string(), "real-plugin".to_string()],
+            vaulted_skills: vec![],
+            vaulted_links: vec![],
+        };
+        let disabled = collect_disabled_plugins(root, &[], &[], Some(&prev_inv));
+        assert!(
+            disabled.iter().any(|p| p == "real-plugin"),
+            "regular plugin must remain disabled: {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|p| p == "linked-plugin"),
+            "symlink/junction plugin must not be disabled or retained from prev_inventory: {disabled:?}"
+        );
     }
 }

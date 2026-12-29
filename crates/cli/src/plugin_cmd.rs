@@ -729,7 +729,9 @@ pub(crate) fn run_plugin_status_fast(
             let (active_map, auth_protected) =
                 read_plugin_active_servers_with_auth(&plugin_dir, &plugin_source);
             for (srv_name, srv_cfg) in active_map {
-                all_eval_servers.push(srv_cfg.clone());
+                if !is_reparse_or_symlink(&meta) {
+                    all_eval_servers.push(srv_cfg.clone());
+                }
                 if !has_auth
                     && !is_reparse_or_symlink(&meta)
                     && !auth_protected.contains(&srv_name)
@@ -784,7 +786,7 @@ pub(crate) fn run_plugin_status_fast(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.file_type().is_dir() {
+            if is_reparse_or_symlink(&meta) || !meta.file_type().is_dir() {
                 continue;
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -804,6 +806,11 @@ pub(crate) fn run_plugin_status_fast(
     if let Some(ref inv) = inv_opt {
         for name in &inv.disabled_plugins {
             let key = plugin_name_key(name);
+            if let Ok(meta) = fs::symlink_metadata(plugins_dir.join(name)) {
+                if is_reparse_or_symlink(&meta) {
+                    continue;
+                }
+            }
             disable_candidates
                 .entry(key)
                 .or_insert_with(|| name.clone());

@@ -5,7 +5,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 - **SoT count:** <!-- spec:count find type=sot -->8<!-- /spec:count -->
 - **ADR count:** <!-- spec:count find type=adr -->9<!-- /spec:count -->
 - **Evidence count:** <!-- spec:count find type=evidence -->6<!-- /spec:count -->
-- **Change count:** <!-- spec:count find type=change -->17<!-- /spec:count -->
+- **Change count:** <!-- spec:count find type=change -->18<!-- /spec:count -->
 - **Plan count:** <!-- spec:count find type=plan -->2<!-- /spec:count -->
 
 ## 1. Canonical Sources of Truth (`.spec/sot/`)
@@ -64,6 +64,7 @@ Central registry mapping every canonical specification, ADR, plan, and machine-r
 | [[change:agy-lazy/20261228100052]] | `v1.1.0` Immutable Minor Promotion |
 | [[change:agy-lazy/20261228115435]] | `v1.1.1` Windows ZipFile Extraction Hardening |
 | [[change:agy-lazy/20261228221831]] | `v1.1.2` Full 4-Track Zero-Bug Hardening Sweep |
+| [[change:agy-lazy/20261229103600]] | `v1.1.3` Junction Plugin Black Hole, Multi-MCP & `.mdc` Flip-Flop, and Catalog-Index Proxied MCPs |
 
 ## 4. Machine-Readable Contracts (`schemas/`)
 

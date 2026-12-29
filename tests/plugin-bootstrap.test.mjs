@@ -73,7 +73,7 @@ test("plugin.json satisfies schema fields, Cargo.toml version SSOT, and plugin I
   assert.equal(plugin.name.startsWith("antigravity-"), false);
   assert.equal(plugin.displayName, "Antigravity Lazy Hub");
   assert.equal(plugin.version, workspaceVersion);
-  assert.equal(plugin.version, "1.1.2");
+  assert.equal(plugin.version, "1.1.3");
   assert.equal(
     plugin.description,
     "Hybrid lazy-loading hub for Google Antigravity skills and MCP tools via lazy_find, lazy_inspect, and lazy_call.",
@@ -4493,7 +4493,7 @@ test("install.ps1 extracts relative offline archive via powershell.exe 5.1", asy
     const installDir = path.join(tmpDir, "install-bin");
     await fsp.mkdir(pkgDir, { recursive: true });
     await fsp.mkdir(relDir, { recursive: true });
-    const expectedBytes = Buffer.from("stub-agy-lazy-binary-v1.1.2");
+    const expectedBytes = Buffer.from("stub-agy-lazy-binary-v1.1.3");
     await fsp.writeFile(path.join(pkgDir, "agy-lazy.exe"), expectedBytes);
 
     const archiveAbs = path.join(relDir, archiveName);
@@ -4690,7 +4690,7 @@ test(
       const testScript = [
         '$ErrorActionPreference = "Stop"',
         "Set-StrictMode -Version Latest",
-        '$Version = "1.1.2"',
+        '$Version = "1.1.3"',
         fnBlock,
         // Verify HttpWebRequest creation options work on PS 5.1 / .NET Framework
         '$req = [System.Net.HttpWebRequest]::Create("https://example.com/test.zip")',
@@ -5276,7 +5276,7 @@ test(
       const testScript = [
         '$ErrorActionPreference = "Stop"',
         "Set-StrictMode -Version Latest",
-        '$Version = "1.1.2"',
+        '$Version = "1.1.3"',
         loopbackFnBlock,
         `$base = '${base}'`,
         `$tmp = '${tmpDir.replaceAll("'", "''")}'`,

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-29
+
+Patch release fixing the junction/symlink plugin black hole, multi-MCP config and `.mdc` rule demotion re-sync flip-flops, and missing rule-protected proxied MCP entries in `catalog-index.md` (`[[change:agy-lazy/20261229103600]]`).
+
+### Fixed
+- **Junction/Symlink Plugin Black Hole (`crates/cli/src/commands.rs`):** Updated `collect_disabled_plugins` to inspect entries with `fs::symlink_metadata` and reject symlink/reparse directories (both during directory traversal and when re-reading `prev_inventory.disabled_plugins`), preventing linked plugins skipped by discovery from being disabled in `config.json` and lost from both Antigravity and `agy-lazy`.
+- **Multi-MCP File Re-Sync Flip-Flop (`crates/discovery/src/capabilities.rs`):** Updated `discover_plugin_mcp_proxy_targets` to track `was_empty_on_disk` per candidate file and reassign eligible previously proxied `inventory_servers` to every empty candidate (including half-restored states such as `mcp_config.json` empty + `mcp.json` populated), falling back to the first candidate only when no candidate is empty on disk. Untouched empty candidates are never backed up on fresh sync.
+- **`.mdc` Rule Demotion Re-Sync Flip-Flop (`crates/agy-adapter/src/adapter.rs`):** Extended `keep_already_demoted_rule` to match both `.md` and `.mdc` (case-insensitive) so already-demoted plugin rules such as `cloudflare/rules/workers.mdc` remain tracked and demoted across re-syncs.
+- **Catalog-Index Proxied MCPs (`crates/agy-adapter/src/projection.rs`):** Split `is_kept_or_self` into `is_self_or_explicitly_kept` (self, pinned, explicit allowlist, `OAuthManagedMcp`, `AuthProvider`) and `is_kept_or_whitelisted` so actively proxied MCP servers owned by rule/hook-protected plugins (e.g., `arks` with `ProtectionReason::HasRules`) appear under `- **Proxied MCPs:**` in `catalog-index.md`.
+
 ## [1.1.2] - 2026-12-29
 
 Full 4-track Zero-Bug hardening patch release resolving all 53 findings (`8 High`, `22 Medium`, `23 Low`) from the `v1.1.1` deep audit across Rust core, router/adapter, CLI, JS launchers/HMR, shell installers, CI/release workflows, and test suites (`[[change:agy-lazy/20261228221831]]`).
