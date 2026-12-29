@@ -1,7 +1,7 @@
 use crate::protection::{extract_source_plugin, plugin_name_key};
 use agy_lazy_contracts::{
     AgyLazyError, CatalogItem, CatalogItemKind, ErrorCode, ManagedInventory, McpServerConfig,
-    McpTransportKind, PinTier, ProjectionPlan,
+    McpTransportKind, PinTier, ProjectionPlan, ProtectionReason, WhitelistedServerRecord,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -790,6 +790,7 @@ const CATALOG_INDEX_MCP_BUDGET_WITH_SKILLS: usize = 480;
 pub(crate) fn render_catalog_index_markdown(
     plan: &ProjectionPlan,
     keep_server_names: &BTreeSet<String>,
+    whitelisted_servers: &[WhitelistedServerRecord],
     effective_disable_plugins: &[String],
 ) -> Vec<u8> {
     let mut omit_skill_ids: BTreeSet<&str> = BTreeSet::new();
@@ -869,16 +870,41 @@ pub(crate) fn render_catalog_index_markdown(
             .insert(leaf);
     }
 
-    let whitelisted_names: BTreeSet<&str> = plan
-        .whitelisted_servers
+    let whitelisted_names: BTreeSet<&str> = whitelisted_servers
         .iter()
         .map(|w| w.server_name.as_str())
         .collect();
-    let is_kept_or_self = |name: &str| -> bool {
+    let explicit_server_keep: BTreeSet<&str> = plan
+        .pinned_servers
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(plan.protection.protected_servers.iter().map(String::as_str))
+        .chain(whitelisted_servers.iter().filter_map(|w| {
+            w.reasons
+                .iter()
+                .any(|r| {
+                    matches!(
+                        r,
+                        ProtectionReason::SelfPlugin
+                            | ProtectionReason::ExplicitPluginAllowlist
+                            | ProtectionReason::OfficialMarketplace
+                            | ProtectionReason::OAuthManagedMcp
+                            | ProtectionReason::AuthProvider
+                            | ProtectionReason::ExplicitServerAllowlist
+                    )
+                })
+                .then_some(w.server_name.as_str())
+        }))
+        .collect();
+    let is_self_or_explicitly_kept = |name: &str| -> bool {
         name.is_empty()
             || name.eq_ignore_ascii_case("agy-lazy")
             || name.eq_ignore_ascii_case("agy-lazy_hub")
             || name == plan.meta_server.name
+            || explicit_server_keep.contains(name)
+    };
+    let is_kept_or_whitelisted = |name: &str| -> bool {
+        is_self_or_explicitly_kept(name)
             || keep_server_names.contains(name)
             || whitelisted_names.contains(name)
     };
@@ -886,7 +912,7 @@ pub(crate) fn render_catalog_index_markdown(
     let mut proxied_servers: BTreeSet<String> = BTreeSet::new();
     for srv in &plan.inventory.servers {
         let name = srv.name.trim();
-        if !is_kept_or_self(name) {
+        if !is_kept_or_whitelisted(name) {
             proxied_servers.insert(name.to_string());
         }
     }
@@ -903,7 +929,7 @@ pub(crate) fn render_catalog_index_markdown(
             }
             for srv_name in &target.server_names {
                 let name = srv_name.trim();
-                if !is_kept_or_self(name) {
+                if !is_self_or_explicitly_kept(name) {
                     proxied_servers.insert(name.to_string());
                 }
             }

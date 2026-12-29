@@ -1495,12 +1495,13 @@ impl AdapterProjectionPort for AntigravityAdapter {
                         verify_no_symlink_ancestors(&self.config_root, &rel_path)?;
                         let target_path = resolve_contained_path(&self.config_root, &rel_path)?;
                         let mut keep_names = protection.keep_server_names.clone();
-                        for w in &plan.whitelisted_servers {
+                        for w in &protection.whitelisted_servers {
                             keep_names.insert(w.server_name.clone());
                         }
                         let catalog_bytes = render_catalog_index_markdown(
                             plan,
                             &keep_names,
+                            &protection.whitelisted_servers,
                             &protection.disable_plugins,
                         );
                         covered_keys.insert(key.clone());
@@ -1593,8 +1594,13 @@ impl AdapterProjectionPort for AntigravityAdapter {
                                 .iter()
                                 .any(|ex| plugin_name_key(ex.trim()) == plugin_name_key(pname));
                             let is_disabled = disabled_plugin_set.contains(&plugin_name_key(pname));
-                            if subdir == "rules"
-                                && norm_rel.to_ascii_lowercase().ends_with(".md")
+                            let is_rule_file =
+                                Path::new(file_name).extension().is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("md")
+                                        || ext.eq_ignore_ascii_case("mdc")
+                                });
+                            if subdir.eq_ignore_ascii_case("rules")
+                                && is_rule_file
                                 && !is_always_on_name
                                 && !pname.eq_ignore_ascii_case("agy-lazy")
                                 && !is_excluded
@@ -5639,7 +5645,7 @@ mod tests {
         keep.insert("stitch".to_string());
         keep.insert("agy-lazy".to_string());
 
-        let bytes = render_catalog_index_markdown(&plan, &keep, &[]);
+        let bytes = render_catalog_index_markdown(&plan, &keep, &plan.whitelisted_servers, &[]);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.chars().count() <= 2200);
         assert!(text.contains("- **Proxied MCPs:** cloudflare\n"));
@@ -5647,6 +5653,236 @@ mod tests {
         assert!(!text.contains("alpha-plug-sk-00"));
         assert!(!text.contains("alpha-plug-sk-01"));
         assert!(text.contains("`zeta-plug`"));
+    }
+
+    #[test]
+    fn catalog_index_includes_proxied_mcp_from_rule_protected_plugin() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        fs::create_dir_all(config_root.join("plugins/agy-lazy")).unwrap();
+        fs::create_dir_all(config_root.join("plugins/arks/rules")).unwrap();
+        fs::write(
+            config_root.join("plugins/arks/rules/AGENTS.md"),
+            b"# Arks Rules\n",
+        )
+        .unwrap();
+        fs::write(
+            config_root.join("plugins/arks/mcp_config.json"),
+            r#"{"mcpServers":{"arks":{"command":"arks"}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(config_root.join("plugins/oauth-plug")).unwrap();
+        fs::write(
+            config_root.join("plugins/oauth-plug/mcp_config.json"),
+            r#"{"mcpServers":{"oauth-srv":{"command":"oauth","authProviderType":"google"}}}"#,
+        )
+        .unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let make_srv = |name: &str, source: &str| McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransportKind::Stdio {
+                command: name.to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: source.to_string(),
+        };
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            ManagedInventory {
+                schema_version: INVENTORY_SCHEMA_VERSION,
+                created_at: Utc::now(),
+                scope: ProjectionScope::Global,
+                baseline_static_tokens: 1000,
+                servers: vec![
+                    make_srv("arks", "global:plugin:arks"),
+                    make_srv("oauth-srv", "global:plugin:oauth-plug"),
+                ],
+                skills: vec![],
+                disabled_plugins: vec![],
+                vaulted_skills: vec![],
+                vaulted_links: vec![],
+            },
+        );
+        plan.protection.proxy_plugin_mcp_servers = true;
+        plan.plugin_capabilities = vec![
+            agy_lazy_contracts::PluginCapabilitySummary {
+                plugin_name: "arks".to_string(),
+                has_rules: true,
+                ..agy_lazy_contracts::PluginCapabilitySummary::default()
+            },
+            agy_lazy_contracts::PluginCapabilitySummary {
+                plugin_name: "oauth-plug".to_string(),
+                has_auth_providers: true,
+                ..agy_lazy_contracts::PluginCapabilitySummary::default()
+            },
+        ];
+        // Leave `plan.whitelisted_servers` empty to match production `build_projection_plan()`.
+        assert!(plan.whitelisted_servers.is_empty());
+        plan.proxy_plugin_mcp_targets = vec![
+            agy_lazy_contracts::PluginMcpProxyTarget {
+                plugin_name: "arks".to_string(),
+                mcp_config_rel_path: "plugins/arks/mcp_config.json".to_string(),
+                server_names: vec!["arks".to_string()],
+            },
+            agy_lazy_contracts::PluginMcpProxyTarget {
+                plugin_name: "oauth-plug".to_string(),
+                mcp_config_rel_path: "plugins/oauth-plug/mcp_config.json".to_string(),
+                server_names: vec!["oauth-srv".to_string()],
+            },
+        ];
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        adapter.sync(&plan).expect("sync ok");
+        let text = fs::read_to_string(config_root.join("plugins/agy-lazy/rules/catalog-index.md"))
+            .expect("catalog-index.md written");
+        assert!(
+            text.contains("- **Proxied MCPs:** arks\n"),
+            "rule-protected proxied MCP must appear in catalog-index via adapter.sync(): {text}"
+        );
+        assert!(
+            !text.contains("oauth-srv"),
+            "AuthProvider/OAuth-protected MCP must stay excluded from catalog-index via adapter.sync(): {text}"
+        );
+    }
+
+    #[test]
+    fn resync_preserves_already_demoted_mdc_rule() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        let rule_dir = config_root.join("plugins/cloudflare/rules");
+        fs::create_dir_all(&rule_dir).unwrap();
+        let rule_path = rule_dir.join("workers.mdc");
+        let original = b"---\ntrigger: always_on\ndescription: workers\n---\n# Workers\n";
+        fs::write(&rule_path, original).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan1 = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            empty_inventory(ProjectionScope::Global),
+        );
+        plan1.protection.demote_plugin_rules = true;
+        plan1.demote_plugin_rule_targets = vec![agy_lazy_contracts::PluginRuleDemoteTarget {
+            plugin_name: "cloudflare".to_string(),
+            rel_path: "plugins/cloudflare/rules/workers.mdc".to_string(),
+        }];
+        let m1 = adapter.sync(&plan1).expect("first sync ok");
+        assert!(
+            m1.entries
+                .iter()
+                .any(|e| e.relative_path == "plugins/cloudflare/rules/workers.mdc"),
+            "workers.mdc must be tracked in snapshot entries"
+        );
+        let after_first = fs::read_to_string(&rule_path).unwrap();
+        assert!(after_first.contains("trigger: model_decision"));
+
+        let mut plan2 = plan1.clone();
+        plan2.demote_plugin_rule_targets.clear();
+        let m2 = adapter.sync(&plan2).expect("second sync ok");
+        assert!(
+            m2.entries
+                .iter()
+                .any(|e| e.relative_path == "plugins/cloudflare/rules/workers.mdc"),
+            "already-demoted workers.mdc must remain tracked on re-sync"
+        );
+        let after_second = fs::read_to_string(&rule_path).unwrap();
+        assert!(
+            after_second.contains("trigger: model_decision"),
+            "workers.mdc must stay demoted on re-sync, got: {after_second}"
+        );
+    }
+
+    #[test]
+    fn resync_preserves_multi_mcp_files_and_skips_untouched_empty_candidate() {
+        let dir = TempDir::new().unwrap();
+        let config_root = dir.path().join("global");
+        let snapshot_dir = dir.path().join("snap");
+        let plugin_dir = config_root.join("plugins/arks");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let cfg_a = plugin_dir.join("mcp_config.json");
+        let cfg_b = plugin_dir.join("mcp.json");
+        fs::write(&cfg_a, r#"{"mcpServers":{"arks":{"command":"arks"}}}"#).unwrap();
+        fs::write(&cfg_b, r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(config_root.join("config.json"), r#"{"plugins":{}}"#).unwrap();
+
+        let adapter = make_adapter(&config_root, &snapshot_dir, ProjectionScope::Global);
+        let mut plan = make_plan(
+            ProjectionScope::Global,
+            vec![],
+            vec![],
+            vec![],
+            meta_server(),
+            ManagedInventory {
+                schema_version: INVENTORY_SCHEMA_VERSION,
+                created_at: Utc::now(),
+                scope: ProjectionScope::Global,
+                baseline_static_tokens: 0,
+                servers: vec![McpServerConfig {
+                    name: "arks".to_string(),
+                    transport: McpTransportKind::Stdio {
+                        command: "arks".to_string(),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                    },
+                    source: "global:plugin:arks".to_string(),
+                }],
+                skills: vec![],
+                disabled_plugins: vec![],
+                vaulted_skills: vec![],
+                vaulted_links: vec![],
+            },
+        );
+        plan.protection.proxy_plugin_mcp_servers = true;
+        plan.proxy_plugin_mcp_targets = vec![
+            agy_lazy_contracts::PluginMcpProxyTarget {
+                plugin_name: "arks".to_string(),
+                mcp_config_rel_path: "plugins/arks/mcp_config.json".to_string(),
+                server_names: vec!["arks".to_string()],
+            },
+            agy_lazy_contracts::PluginMcpProxyTarget {
+                plugin_name: "arks".to_string(),
+                mcp_config_rel_path: "plugins/arks/mcp.json".to_string(),
+                server_names: vec!["arks".to_string()],
+            },
+        ];
+
+        let m1 = adapter.sync(&plan).expect("first sync ok");
+        assert!(m1
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "plugins/arks/mcp_config.json"));
+        assert!(
+            !m1.entries
+                .iter()
+                .any(|e| e.relative_path == "plugins/arks/mcp.json"),
+            "untouched empty mcp.json must not be backed up on fresh sync"
+        );
+
+        let m2 = adapter.sync(&plan).expect("second sync ok");
+        assert!(m2
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "plugins/arks/mcp_config.json"));
+        assert_eq!(
+            fs::read_to_string(&cfg_a).unwrap(),
+            "{\n  \"mcpServers\": {}\n}\n"
+        );
+        assert_eq!(fs::read_to_string(&cfg_b).unwrap(), r#"{"mcpServers":{}}"#);
     }
 
     #[test]

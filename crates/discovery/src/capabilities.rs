@@ -1341,10 +1341,11 @@ pub fn discover_plugin_mcp_proxy_targets(
         }
 
         let expected_source = format!("{scope_prefix}:plugin:{plugin_name}");
-        let mut per_candidate_servers: Vec<(&str, BTreeSet<String>)> =
+        let mut per_candidate_servers: Vec<(&str, BTreeSet<String>, bool)> =
             Vec::with_capacity(candidate_server_maps.len());
         let mut assigned_in_plugin = BTreeSet::new();
         for (rel, servers_obj) in &candidate_server_maps {
+            let was_empty_on_disk = servers_obj.is_empty();
             let mut server_names = BTreeSet::new();
             for (name, spec_val) in servers_obj {
                 let Some(spec) = spec_val.as_object() else {
@@ -1362,27 +1363,50 @@ pub fn discover_plugin_mcp_proxy_targets(
                 assigned_in_plugin.insert(name.clone());
                 server_names.insert(name.clone());
             }
-            per_candidate_servers.push((*rel, server_names));
+            per_candidate_servers.push((*rel, server_names, was_empty_on_disk));
         }
 
-        // Assign previously proxied inventory servers once (to the first candidate file)
-        // so re-sync stays idempotent without duplicating them across multiple candidates.
-        if let Some((_, first_servers)) = per_candidate_servers.first_mut() {
-            for srv in inventory_servers {
-                if srv.source == expected_source
+        // Reassign previously proxied inventory servers to every candidate file that is
+        // currently empty on disk (already projected to `{"mcpServers":{}}`), including
+        // when a sibling candidate was half-restored, so multi-file plugins such as
+        // `mcp_config.json` + `mcp.json` converge without flip-flopping on re-sync.
+        // Fall back to the first candidate only when none were empty on disk.
+        let eligible_inventory_servers: Vec<String> = inventory_servers
+            .iter()
+            .filter(|srv| {
+                srv.source == expected_source
                     && !plugin_protected_servers.contains(&srv.name)
                     && !srv.name.eq_ignore_ascii_case("agy-lazy")
                     && !srv.name.eq_ignore_ascii_case("agy-lazy_hub")
                     && !keep_servers.contains(&srv.name)
                     && verified_cached_servers.contains(&srv.name)
-                    && assigned_in_plugin.insert(srv.name.clone())
-                {
-                    first_servers.insert(srv.name.clone());
+            })
+            .map(|srv| srv.name.clone())
+            .collect();
+
+        if !eligible_inventory_servers.is_empty() {
+            let has_empty_candidate = per_candidate_servers
+                .iter()
+                .any(|(_, _, was_empty)| *was_empty);
+            if has_empty_candidate {
+                for (_, server_names, was_empty) in &mut per_candidate_servers {
+                    if *was_empty {
+                        server_names.extend(eligible_inventory_servers.iter().cloned());
+                    }
+                }
+            }
+            // Still fall back to the first candidate for any previously proxied server
+            // not yet assigned to a non-empty file (e.g. partial overwrite + empty sibling).
+            if let Some((_, first_servers, _)) = per_candidate_servers.first_mut() {
+                for srv_name in eligible_inventory_servers {
+                    if assigned_in_plugin.insert(srv_name.clone()) {
+                        first_servers.insert(srv_name);
+                    }
                 }
             }
         }
 
-        for (rel, server_names) in per_candidate_servers {
+        for (rel, server_names, _) in per_candidate_servers {
             if !server_names.is_empty() {
                 targets.push(PluginMcpProxyTarget {
                     plugin_name: plugin_name.to_string(),
@@ -1529,6 +1553,146 @@ mod tests {
             .unwrap();
         assert_eq!(first.server_names, vec!["srv-a", "srv-inv"]);
         assert_eq!(second.server_names, vec!["srv-b"]);
+    }
+
+    #[test]
+    fn discover_plugin_mcp_proxy_targets_reassigns_inventory_to_all_empty_candidates() {
+        let dir = TempDir::new().unwrap();
+        let plugin_dir = dir.path().join("plugins/arks");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(plugin_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let verified: BTreeSet<String> = ["arks"].into_iter().map(String::from).collect();
+        let inventory = vec![McpServerConfig {
+            name: "arks".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "arks".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:arks".to_string(),
+        }];
+
+        let targets = discover_plugin_mcp_proxy_targets(
+            dir.path(),
+            "global",
+            &["arks".to_string()],
+            &[],
+            &verified,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &inventory,
+        );
+        assert_eq!(targets.len(), 2);
+        for rel in ["plugins/arks/mcp_config.json", "plugins/arks/mcp.json"] {
+            let t = targets
+                .iter()
+                .find(|t| t.mcp_config_rel_path == rel)
+                .unwrap();
+            assert_eq!(t.server_names, vec!["arks"]);
+        }
+    }
+
+    #[test]
+    fn discover_plugin_mcp_proxy_targets_recovers_half_restored_empty_candidate() {
+        let dir = TempDir::new().unwrap();
+        let plugin_dir = dir.path().join("plugins/arks");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(
+            plugin_dir.join("mcp.json"),
+            r#"{"mcpServers":{"arks":{"command":"arks"}}}"#,
+        )
+        .unwrap();
+
+        let verified: BTreeSet<String> = ["arks"].into_iter().map(String::from).collect();
+        let inventory = vec![McpServerConfig {
+            name: "arks".to_string(),
+            transport: McpTransportKind::Stdio {
+                command: "arks".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            source: "global:plugin:arks".to_string(),
+        }];
+
+        let targets = discover_plugin_mcp_proxy_targets(
+            dir.path(),
+            "global",
+            &["arks".to_string()],
+            &[],
+            &verified,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &inventory,
+        );
+        assert_eq!(targets.len(), 2);
+        for rel in ["plugins/arks/mcp_config.json", "plugins/arks/mcp.json"] {
+            let t = targets
+                .iter()
+                .find(|t| t.mcp_config_rel_path == rel)
+                .unwrap();
+            assert_eq!(t.server_names, vec!["arks"]);
+        }
+    }
+
+    #[test]
+    fn discover_plugin_mcp_proxy_targets_falls_back_when_partially_overwritten_with_empty_sibling()
+    {
+        let dir = TempDir::new().unwrap();
+        let plugin_dir = dir.path().join("plugins/multi");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"srv-a":{"command":"a"}}}"#,
+        )
+        .unwrap();
+        fs::write(plugin_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let verified: BTreeSet<String> = ["srv-a", "srv-b"].into_iter().map(String::from).collect();
+        let inventory = vec![
+            McpServerConfig {
+                name: "srv-a".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "a".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:multi".to_string(),
+            },
+            McpServerConfig {
+                name: "srv-b".to_string(),
+                transport: McpTransportKind::Stdio {
+                    command: "b".to_string(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                source: "global:plugin:multi".to_string(),
+            },
+        ];
+
+        let targets = discover_plugin_mcp_proxy_targets(
+            dir.path(),
+            "global",
+            &["multi".to_string()],
+            &[],
+            &verified,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &inventory,
+        );
+        assert_eq!(targets.len(), 2);
+        let first = targets
+            .iter()
+            .find(|t| t.mcp_config_rel_path == "plugins/multi/mcp_config.json")
+            .unwrap();
+        let second = targets
+            .iter()
+            .find(|t| t.mcp_config_rel_path == "plugins/multi/mcp.json")
+            .unwrap();
+        assert_eq!(first.server_names, vec!["srv-a", "srv-b"]);
+        assert_eq!(second.server_names, vec!["srv-a", "srv-b"]);
     }
 
     #[test]
