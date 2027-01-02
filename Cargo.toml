@@ -35,7 +35,7 @@ jsonschema = { version = "0.28", default-features = false }
 hex = "0.4"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
-base64 = "0.22"
+base64 = "0.23"
 url = "2.5"
 getrandom = "0.4"
 
